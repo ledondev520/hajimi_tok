@@ -270,9 +270,9 @@ async function main(action) {
     }
     await new Promise((r) => setTimeout(r, 600));
     console.log(`✓ 已注册并启动常驻服务 ${LABEL} (${PLIST_PATH})`);
-    // 1.1.1. 若本机装有 agy CLI，顺手无侵入接入官方 statusLine 配额桥接（无 agy 时静默跳过）
+    // 1.1.1. 若本机装有 agy CLI 且未设置 AGY_SKIP_STATUSLINE_INSTALL=1，顺手无侵入接入官方 statusLine 配额桥接
     const bridgeScript = path.join(ROOT, "scripts", "statusline-bridge.mjs");
-    if (fs.existsSync(bridgeScript)) {
+    if (process.env.AGY_SKIP_STATUSLINE_INSTALL !== "1" && fs.existsSync(bridgeScript)) {
       try {
         execFileSync(process.execPath, [bridgeScript, "--install"], {
           stdio: "inherit",

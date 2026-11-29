@@ -34,9 +34,11 @@ Linux / Windows 用户构建后执行 `npm start` 启动；若使用 `systemd` �
 npm run dev              # 本地开发热更新（前端 :5173 + 后端 :4318）
 npm run update           # 立即手动检查更新（旧版本升级或自定义时机用；设 AGY_DISABLE_AUTO_UPDATE=1 可关闭后台自动更新）
 npm run service:status   # 查看常驻状态（另有 service:restart / service:stop）
-npm run statusline:login -- "账号名"   # 为额外 T3 账号开启官方 agy 周剩自动同步
+npm run statusline:login -- "账号名"   # 可选实验能力：为额外 T3 账号配置官方 agy statusLine 周剩同步（仅建议本人合法账号，遵守上游条款）
 npm run hook:compact:install           # 手动安装 400K 压缩提醒 Hook（卸载用 hook:compact:uninstall）
 ```
+
+> 可选扩展与静默开关：`service:install` 与常驻启动仅在检测到 `~/.gemini` 且未自定义同名配置时，才通过官方支持的 `settings.json`（`statusLine`）与 `hooks.json` 注册可选桥接/软提醒；若希望严格零写入 `~/.gemini` 或禁用后台按需配额刷新，可在环境变量中设置 `AGY_SKIP_STATUSLINE_INSTALL=1`、`AGY_SKIP_COMPACT_HOOK=1`、`MITOK_DISABLE_QUOTA_POLL=1`（默认仅在有新消耗或跨越重置时刻时才触发带 ±15% 抖动的刷新，空闲/夜间零请求）。
 
 ## 核心能力
 
@@ -59,3 +61,9 @@ npm run remote:shortcut           # macOS 一键生成并签名 iPhone 浮窗快
 ```
 
 详细架构、权限配置、**iPhone 快捷指令浮窗秒看指南**（控制中心 / 轻点背面 / 操作按钮原地弹出，不切出当前 App）与安全说明见 [docs/cloud-board.md](docs/cloud-board.md)。所有访问口令、Token、个人域名与生成的 `.shortcut` 均仅保存在仓库外 `~/.config/mitok/`（`chmod 600`），绝不进入 Git。
+
+## 合规与开源协议
+
+- **非官方关联声明**：MiTok 为独立开源社区工具，与 Google、Anthropic 或任何模型/客户端厂商无官方隶属或背书关系；Google、Gemini、AntiGravity、Claude 等名称与图标归各自权利人所有。
+- **使用边界**：核心看板仅本地只读解析本机遥测文件，不内置代理、不读取或转发 OAuth 凭据；请勿将其与违反上游服务条款的自动化滥用行为搭配使用。
+- **开源协议**：基于 [MIT License](LICENSE) 开源。

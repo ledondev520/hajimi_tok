@@ -12,6 +12,12 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createTelemetryHttpServer } from "../server/app";
+import {
+  computeJitteredDelayMs,
+  extractQuotaSyncSignal,
+  resolveQuotaSyncIntervalMs,
+  shouldRunQuotaSync,
+} from "../server/index";
 import { createCalibrationStore } from "../server/resetStore";
 import type { ConversationDetail, ConversationUsageSummary, DashboardSummaryPayload, DataSourceHealth, TelemetryFilterOptions, TelemetryProvider } from "../src/types/telemetry";
 
@@ -515,5 +521,99 @@ describe("HTTP Telemetry Server (server/app.ts)", () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
       fs.rmSync(outsideFile, { force: true });
     }
+  });
+
+  it("gates background agy quota sync on actual usage or reset boundary with jitter and env opt-out", () => {
+    expect(resolveQuotaSyncIntervalMs({})).toBe(30 * 60_000);
+    expect(resolveQuotaSyncIntervalMs({ MITOK_DISABLE_QUOTA_POLL: "1" })).toBe(0);
+    expect(resolveQuotaSyncIntervalMs({ AGY_DISABLE_QUOTA_SYNC: "1" })).toBe(0);
+    expect(resolveQuotaSyncIntervalMs({ AGY_QUOTA_SYNC_INTERVAL_MS: String(45 * 60_000) })).toBe(45 * 60_000);
+    expect(resolveQuotaSyncIntervalMs({ AGY_QUOTA_SYNC_INTERVAL_MS: "1000" })).toBe(30 * 60_000);
+
+    expect(computeJitteredDelayMs(30 * 60_000, 0)).toBe(Math.round(30 * 60_000 * 0.85));
+    expect(computeJitteredDelayMs(30 * 60_000, 0.5)).toBe(30 * 60_000);
+    expect(computeJitteredDelayMs(30 * 60_000, 1)).toBe(Math.round(30 * 60_000 * 1.15));
+
+    const sig = extractQuotaSyncSignal([
+      {
+        id: "t3:a",
+        label: "A",
+        kind: "t3",
+        dataDir: "",
+        exists: true,
+        conversationCount: 1,
+        callCount: 10,
+        totalTokens: 5000,
+        estimatedCostUsd: 1,
+        todayTotalTokens: 5000,
+        todayEstimatedCostUsd: 1,
+        cacheHitRate: 0.9,
+        lastActiveAt: "2026-11-30T09:50:00.000Z",
+        weeklyQuota: {
+          gemini: { remainingPct: 80, source: "live", resetTime: "2026-11-30T12:00:00.000Z" },
+        },
+      },
+    ]);
+    const tBefore = Date.parse("2026-11-30T10:00:00.000Z");
+    const tIdle = Date.parse("2026-11-30T11:00:00.000Z");
+    const tAfterReset = Date.parse("2026-11-30T12:05:00.000Z");
+
+    // 首次启动允许同步一次
+    expect(
+      shouldRunQuotaSync({
+        hasSyncedOnce: false,
+        lastSyncedAtMs: 0,
+        lastUsageSig: "",
+        currentUsageSig: sig.usageSig,
+        resetTimestampsMs: sig.resetTimestampsMs,
+        nowMs: tBefore,
+      })
+    ).toBe(true);
+
+    // 消费指纹未变且未跨重置边界：空闲跳过（零夜间心跳）
+    expect(
+      shouldRunQuotaSync({
+        hasSyncedOnce: true,
+        lastSyncedAtMs: tBefore,
+        lastUsageSig: sig.usageSig,
+        currentUsageSig: sig.usageSig,
+        resetTimestampsMs: sig.resetTimestampsMs,
+        nowMs: tIdle,
+      })
+    ).toBe(false);
+
+    // 发生真实新消耗：触发同步
+    expect(
+      shouldRunQuotaSync({
+        hasSyncedOnce: true,
+        lastSyncedAtMs: tBefore,
+        lastUsageSig: sig.usageSig,
+        currentUsageSig: "t3:a:11:6200",
+        resetTimestampsMs: sig.resetTimestampsMs,
+        nowMs: tIdle,
+      })
+    ).toBe(true);
+
+    // 跨越重置时间点：触发同步一次，同步完成后不再对同一旧重置时刻重复触发
+    expect(
+      shouldRunQuotaSync({
+        hasSyncedOnce: true,
+        lastSyncedAtMs: tBefore,
+        lastUsageSig: sig.usageSig,
+        currentUsageSig: sig.usageSig,
+        resetTimestampsMs: sig.resetTimestampsMs,
+        nowMs: tAfterReset,
+      })
+    ).toBe(true);
+    expect(
+      shouldRunQuotaSync({
+        hasSyncedOnce: true,
+        lastSyncedAtMs: tAfterReset,
+        lastUsageSig: sig.usageSig,
+        currentUsageSig: sig.usageSig,
+        resetTimestampsMs: sig.resetTimestampsMs,
+        nowMs: tAfterReset + 30 * 60_000,
+      })
+    ).toBe(false);
   });
 });

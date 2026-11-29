@@ -1,6 +1,6 @@
 /**
- * Input: node:child_process、node:fs、node:http、node:os、node:path、./multiSource、./app 与 ./sources。
- * Output: 启动本地只读 HTTP API 与生产态静态页面常驻托管服务（监听 IPv4/IPv6 loopback 4318，自动兼容 T3 Code 多账号、每 10 分钟静默自更新与多账号 agy 官方周剩定时刷新）。
+ * Input: node:child_process、node:fs、node:http、node:os、node:path、node:url、./multiSource、./app 与 ./sources。
+ * Output: 启动本地只读 HTTP API 与生产态静态页面常驻托管服务，并导出可单测的按需配额刷新策略函数（监听 loopback 4318、空闲零心跳、±15% 抖动与开关退订）。
  * Pos: 服务端主进程启动入口（launchd 常驻服务 / npm start / npm run dev 后端子进程）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -9,6 +9,8 @@ import fs from "node:fs";
 import type { Server } from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
+import type { DataSourceInfo, TelemetryProvider } from "../src/types/telemetry";
 import { createTelemetryHttpServer } from "./app";
 import { createMultiSourceTelemetryService } from "./multiSource";
 import { discoverLocalDataSources } from "./sources";
@@ -20,7 +22,10 @@ const STATIC_DIR = path.resolve(REPO_ROOT, "dist"); // 生产构建前端产物�
 const UPDATE_SCRIPT = path.join(REPO_ROOT, "scripts", "update.mjs"); // 后台静默自更新脚本路径
 const SERVICE_SCRIPT = path.join(REPO_ROOT, "scripts", "service.mjs"); // 常驻重启脚本路径
 const AGY_SETTINGS_PATH = path.join(os.homedir(), ".gemini", "antigravity-cli", "settings.json");
-const LIVE_QUOTA_SYNC_INTERVAL_MS = 10 * 60_000; // 每 10 分钟零 Token 刷新已启用桥接账号的官方周剩配额
+const DEFAULT_QUOTA_SYNC_INTERVAL_MS = 30 * 60_000; // 默认每 30 分钟按需检查一次（仅在有新消耗或跨越重置时刻时执行 agy models）
+const MIN_QUOTA_SYNC_INTERVAL_MS = 10 * 60_000;
+const MAX_QUOTA_SYNC_INTERVAL_MS = 24 * 60 * 60_000;
+const QUOTA_SYNC_JITTER_RATIO = 0.15; // ±15% 随机抖动，避免机械整点心跳
 const rawAutoUpdateMs = Number(process.env.AGY_AUTO_UPDATE_INTERVAL_MS);
 const AUTO_UPDATE_INTERVAL_MS =
   Number.isFinite(rawAutoUpdateMs) && rawAutoUpdateMs >= 60_000 && rawAutoUpdateMs <= 86_400_000
@@ -28,6 +33,61 @@ const AUTO_UPDATE_INTERVAL_MS =
     : 10 * 60_000; // 每 10 分钟静默检查远端更新（支持环境变量自定义）
 const IS_CANONICAL_PROD_INSTANCE = HOST === "127.0.0.1" && PORT === 4318;
 const AUTO_UPDATE_ENABLED = IS_CANONICAL_PROD_INSTANCE && process.env.AGY_DISABLE_AUTO_UPDATE !== "1";
+
+/** 解析后台官方配额同步基础间隔（返回 0 表示已通过环境变量禁用）。 */
+export function resolveQuotaSyncIntervalMs(env: NodeJS.ProcessEnv = process.env): number {
+  if (env.MITOK_DISABLE_QUOTA_POLL === "1" || env.AGY_DISABLE_QUOTA_SYNC === "1") {
+    return 0;
+  }
+  const raw = Number(env.AGY_QUOTA_SYNC_INTERVAL_MS);
+  if (Number.isFinite(raw) && raw >= MIN_QUOTA_SYNC_INTERVAL_MS && raw <= MAX_QUOTA_SYNC_INTERVAL_MS) {
+    return Math.floor(raw);
+  }
+  return DEFAULT_QUOTA_SYNC_INTERVAL_MS;
+}
+
+/** 为基础间隔叠加 ±15% 随机抖动，消除固定整点机械轮询特征。 */
+export function computeJitteredDelayMs(baseMs: number, randomValue = Math.random()): number {
+  const clamped = Math.max(0, Math.min(1, Number.isFinite(randomValue) ? randomValue : 0.5));
+  const factor = 1 + (clamped * 2 - 1) * QUOTA_SYNC_JITTER_RATIO;
+  return Math.max(60_000, Math.round(baseMs * factor));
+}
+
+/** 提取本机各账号消费指纹与全部已知配额重置时间戳，用于按需门控。 */
+export function extractQuotaSyncSignal(sources: DataSourceInfo[]): {
+  usageSig: string;
+  resetTimestampsMs: number[];
+} {
+  const usageSig = sources
+    .map((s) => `${s.id}:${s.callCount}:${s.totalTokens}`)
+    .sort()
+    .join("|");
+  const resetTimestampsMs: number[] = [];
+  for (const s of sources) {
+    for (const badge of [s.weeklyQuota?.gemini, s.weeklyQuota?.claude]) {
+      const ts = badge?.resetTime ? Date.parse(badge.resetTime) : Number.NaN;
+      if (Number.isFinite(ts)) resetTimestampsMs.push(ts);
+    }
+  }
+  return { usageSig, resetTimestampsMs };
+}
+
+/**
+ * 职责：判定当前是否需要触发一次 `agy models` 官方配额刷新。
+ * 规则：启动后首次允许同步一次；此后仅当本地消费指纹变化（实际产生了新调用）或跨越了上次同步之后的重置时刻时才执行，空闲/夜间零请求。
+ */
+export function shouldRunQuotaSync(state: {
+  hasSyncedOnce: boolean;
+  lastSyncedAtMs: number;
+  lastUsageSig: string;
+  currentUsageSig: string;
+  resetTimestampsMs: number[];
+  nowMs: number;
+}): boolean {
+  if (!state.hasSyncedOnce) return true;
+  if (state.currentUsageSig && state.currentUsageSig !== state.lastUsageSig) return true;
+  return state.resetTimestampsMs.some((ts) => ts > state.lastSyncedAtMs && state.nowMs >= ts);
+}
 
 /** 查找本机可用的官方 agy CLI 路径（优先 ~/.local/bin/agy，再扫 PATH）。 */
 function findAgyBinary(): string | null {
@@ -98,28 +158,66 @@ function resolveAgyQuotaSyncTargets(): Array<{ env: NodeJS.ProcessEnv }> {
   return targets;
 }
 
-/** 每 10 分钟串行运行 `agy models` 触发官方 statusLine 刷新各账号周剩配额（零 Token 消耗）。 */
-function startAgyQuotaSyncLoop(): () => void {
-  if (!IS_CANONICAL_PROD_INSTANCE) return () => undefined;
+/** 按需且带随机抖动地串行运行 `agy models` 触发官方 statusLine 刷新周剩配额（空闲/夜间零请求，零 Token 消耗）。 */
+function startAgyQuotaSyncLoop(provider: TelemetryProvider): () => void {
+  const intervalMs = resolveQuotaSyncIntervalMs();
+  if (!IS_CANONICAL_PROD_INSTANCE || intervalMs <= 0) return () => undefined;
   let running = false;
+  let disposed = false;
+  let hasSyncedOnce = false;
+  let lastSyncedAtMs = 0;
+  let lastUsageSig = "";
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const scheduleNext = (delayMs: number) => {
+    if (disposed) return;
+    timer = setTimeout(runOnce, delayMs);
+    timer.unref();
+  };
+
   const runOnce = () => {
-    if (running) return;
+    if (disposed || running) return;
     const agyBin = findAgyBinary();
-    if (!agyBin) return;
-    const targets = resolveAgyQuotaSyncTargets();
-    if (targets.length === 0) return;
+    const targets = agyBin ? resolveAgyQuotaSyncTargets() : [];
+    if (!agyBin || targets.length === 0) {
+      scheduleNext(computeJitteredDelayMs(intervalMs));
+      return;
+    }
+    const signal = extractQuotaSyncSignal(provider.getSources ? provider.getSources() : []);
+    const nowMs = Date.now();
+    if (
+      !shouldRunQuotaSync({
+        hasSyncedOnce,
+        lastSyncedAtMs,
+        lastUsageSig,
+        currentUsageSig: signal.usageSig,
+        resetTimestampsMs: signal.resetTimestampsMs,
+        nowMs,
+      })
+    ) {
+      scheduleNext(computeJitteredDelayMs(intervalMs));
+      return;
+    }
     running = true;
     const step = (idx: number) => {
-      if (idx >= targets.length) { running = false; return; }
+      if (disposed || idx >= targets.length) {
+        running = false;
+        hasSyncedOnce = true;
+        lastSyncedAtMs = Date.now();
+        lastUsageSig = signal.usageSig;
+        scheduleNext(computeJitteredDelayMs(intervalMs));
+        return;
+      }
       execFile(agyBin, ["models"], { cwd: os.tmpdir(), env: targets[idx].env, timeout: 25_000, maxBuffer: 512 * 1024 }, () => step(idx + 1));
     };
     step(0);
   };
-  const initTimer = setTimeout(runOnce, 20_000);
-  const pollTimer = setInterval(runOnce, LIVE_QUOTA_SYNC_INTERVAL_MS);
-  initTimer.unref();
-  pollTimer.unref();
-  return () => { clearTimeout(initTimer); clearInterval(pollTimer); };
+
+  scheduleNext(20_000);
+  return () => {
+    disposed = true;
+    if (timer) clearTimeout(timer);
+  };
 }
 
 /** 判断当前进程是否由 systemd / pm2 / 显式守护环境变量托管（非 macOS 场景更新后退出以触发自动拉起）。 */
@@ -255,7 +353,7 @@ function bootstrapServer(): void {
   };
 
   ensureCompactReminderHookOnBoot();
-  const stopQuotaSync = startAgyQuotaSyncLoop();
+  const stopQuotaSync = startAgyQuotaSyncLoop(provider);
   const stopAutoUpdate = startSilentAutoUpdateLoop(shutdown);
   const stopBootHook = scheduleBootPostUpdateHook();
   for (const sig of ["SIGINT", "SIGTERM"] as const) {
@@ -263,4 +361,9 @@ function bootstrapServer(): void {
   }
 }
 
-bootstrapServer();
+const isDirectEntry =
+  typeof process.argv[1] === "string" && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+
+if (isDirectEntry) {
+  bootstrapServer();
+}
