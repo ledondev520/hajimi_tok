@@ -1,6 +1,6 @@
 /**
- * Input: node:child_process、node:fs、node:http、node:os、node:path、node:url、./multiSource、./app 与 ./sources。
- * Output: 启动本地只读 HTTP API 与生产态静态页面常驻托管服务，并导出可单测的按需配额刷新策略函数（监听 loopback 4318、空闲零心跳、±15% 抖动与开关退订）。
+ * Input: node:child_process、node:fs、node:http、node:os、node:path、node:url、./multiSource、./app、./resetStore 与 ./sources。
+ * Output: 启动本地只读 HTTP API 与生产态静态页面常驻托管服务，并导出可单测的按需配额刷新策略、单/多账号信号采集、失败重试状态机与符号链接安全的入口判定函数。
  * Pos: 服务端主进程启动入口（launchd 常驻服务 / npm start / npm run dev 后端子进程）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -9,10 +9,11 @@ import fs from "node:fs";
 import type { Server } from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import type { DataSourceInfo, TelemetryProvider } from "../src/types/telemetry";
 import { createTelemetryHttpServer } from "./app";
 import { createMultiSourceTelemetryService } from "./multiSource";
+import { readLiveQuotaSnapshots } from "./resetStore";
 import { discoverLocalDataSources } from "./sources";
 
 const PORT = Number(process.env.PORT || 4318); // 主 HTTP 监听端口
@@ -72,6 +73,50 @@ export function extractQuotaSyncSignal(sources: DataSourceInfo[]): {
   return { usageSig, resetTimestampsMs };
 }
 
+/** 后台按需配额同步游标状态 */
+export interface QuotaSyncLoopState {
+  hasSyncedOnce: boolean;
+  lastSyncedAtMs: number;
+  lastUsageSig: string;
+  consecutiveFailures: number;
+}
+
+export const MAX_CONSECUTIVE_QUOTA_SYNC_FAILURES = 2; // 全目标失败时最多在后续 2 个抖动周期重试，避免断网丢刷新或未登录死循环
+
+/** 收集单账号或多账号消费指纹与全部已知配额重置时间戳（兼顾单源降级路径与跨重置时刻的原始 live-quota.json）。 */
+export function collectQuotaSyncSignal(
+  provider: TelemetryProvider,
+  liveQuotaPaths: string[] = [],
+  nowMs = Date.now()
+): { usageSig: string; resetTimestampsMs: number[] } {
+  const resetSet = new Set<number>();
+  let usageSig = "";
+
+  if (provider.getSources) {
+    const base = extractQuotaSyncSignal(provider.getSources());
+    usageSig = base.usageSig;
+    for (const ts of base.resetTimestampsMs) resetSet.add(ts);
+  } else {
+    const summary = provider.getSummary({ cycle: "all", nodeLimit: 0 });
+    usageSig = `single:${summary.totals.callCount}:${summary.totals.totalTokens}`;
+    for (const snap of Object.values(summary.liveQuota ?? {})) {
+      const ts = snap?.resetTime ? Date.parse(snap.resetTime) : Number.NaN;
+      if (Number.isFinite(ts)) resetSet.add(ts);
+    }
+  }
+
+  const resetLookupNowMs = Math.max(0, nowMs - 86_400_000); // 放宽 1 天宽限期，确保空闲满 7 天刚跨过 resetTime 时仍能读到原快照中的重置时刻
+  for (const filePath of liveQuotaPaths) {
+    if (!filePath) continue;
+    for (const snap of Object.values(readLiveQuotaSnapshots(filePath, resetLookupNowMs))) {
+      const ts = snap.resetTime ? Date.parse(snap.resetTime) : Number.NaN;
+      if (Number.isFinite(ts)) resetSet.add(ts);
+    }
+  }
+
+  return { usageSig, resetTimestampsMs: [...resetSet] };
+}
+
 /**
  * 职责：判定当前是否需要触发一次 `agy models` 官方配额刷新。
  * 规则：启动后首次允许同步一次；此后仅当本地消费指纹变化（实际产生了新调用）或跨越了上次同步之后的重置时刻时才执行，空闲/夜间零请求。
@@ -87,6 +132,49 @@ export function shouldRunQuotaSync(state: {
   if (!state.hasSyncedOnce) return true;
   if (state.currentUsageSig && state.currentUsageSig !== state.lastUsageSig) return true;
   return state.resetTimestampsMs.some((ts) => ts > state.lastSyncedAtMs && state.nowMs >= ts);
+}
+
+/**
+ * 职责：根据本次串行同步的成功目标数推进状态机。
+ * 规则：至少 1 个目标成功即提交游标；全目标失败时保留旧游标最多重试 MAX_CONSECUTIVE_QUOTA_SYNC_FAILURES 个抖动周期，超限后提交游标转为空闲静默。
+ */
+export function advanceQuotaSyncState(
+  prev: QuotaSyncLoopState,
+  outcome: { succeededCount: number; usageSig: string; nowMs: number }
+): QuotaSyncLoopState {
+  if (outcome.succeededCount > 0) {
+    return {
+      hasSyncedOnce: true,
+      lastSyncedAtMs: outcome.nowMs,
+      lastUsageSig: outcome.usageSig,
+      consecutiveFailures: 0,
+    };
+  }
+  const nextFailures = prev.consecutiveFailures + 1;
+  if (nextFailures <= MAX_CONSECUTIVE_QUOTA_SYNC_FAILURES) {
+    return { ...prev, consecutiveFailures: nextFailures };
+  }
+  return {
+    hasSyncedOnce: true,
+    lastSyncedAtMs: outcome.nowMs,
+    lastUsageSig: outcome.usageSig,
+    consecutiveFailures: 0,
+  };
+}
+
+/** 归一化真实物理路径（兼容符号链接目录如 macOS /tmp -> /private/tmp）。 */
+function normalizeRealPath(filePath: string): string {
+  try {
+    return fs.realpathSync(filePath);
+  } catch {
+    return path.resolve(filePath);
+  }
+}
+
+/** 判定当前模块是否为直接执行的入口文件（安全兼容 tsx 与符号链接路径）。 */
+export function isDirectEntryModule(argvEntry: string | undefined, metaUrl: string): boolean {
+  if (typeof argvEntry !== "string" || !argvEntry.trim()) return false;
+  return normalizeRealPath(argvEntry) === normalizeRealPath(fileURLToPath(metaUrl));
 }
 
 /** 查找本机可用的官方 agy CLI 路径（优先 ~/.local/bin/agy，再扫 PATH）。 */
@@ -129,31 +217,34 @@ function ensureIsolatedAgyHome(stateDir: string, profileDir: string): string {
 }
 
 /** 收集全部已启用 statusline-bridge 的同步目标（原生钥匙串 + 隔离 CLI 登录的 T3 账号）。 */
-function resolveAgyQuotaSyncTargets(): Array<{ env: NodeJS.ProcessEnv }> {
-  const targets: Array<{ env: NodeJS.ProcessEnv }> = [];
+function resolveAgyQuotaSyncTargets(): Array<{ env: NodeJS.ProcessEnv; liveQuotaPath: string }> {
+  const targets: Array<{ env: NodeJS.ProcessEnv; liveQuotaPath: string }> = [];
+  const rootLiveQuotaPath =
+    process.env.AGY_LIVE_QUOTA_FILE?.trim() || path.join(os.homedir(), ".hamiji-sta", "live-quota.json");
   if (isAgyBridgeEnabled(AGY_SETTINGS_PATH)) {
     const env: NodeJS.ProcessEnv = { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" };
     delete env.GEMINI_HOME;
     delete env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE;
     delete env.AGY_ACP_FORCE_FILE_STORAGE;
-    targets.push({ env });
+    targets.push({ env, liveQuotaPath: rootLiveQuotaPath });
   }
   for (const src of discoverLocalDataSources({ customDataDir: process.env.AGY_DATA_DIR })) {
     if (src.kind !== "t3" || !src.profileDir || !src.stateDir) continue;
     if (!isAgyBridgeEnabled(path.join(src.profileDir, "antigravity-cli", "settings.json"))) continue;
     let isolatedHome: string;
     try { isolatedHome = ensureIsolatedAgyHome(src.stateDir, src.profileDir); } catch { continue; }
+    const liveQuotaPath = path.join(src.stateDir, "live-quota.json");
     const env: NodeJS.ProcessEnv = {
       ...process.env,
       HOME: isolatedHome,
       AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
       AGY_CLI_DISABLE_AUTO_UPDATE: "true",
-      AGY_LIVE_QUOTA_FILE: path.join(src.stateDir, "live-quota.json"),
+      AGY_LIVE_QUOTA_FILE: liveQuotaPath,
     };
     delete env.GEMINI_HOME;
     delete env.SSH_CONNECTION;
     delete env.AGY_ACP_FORCE_FILE_STORAGE;
-    targets.push({ env });
+    targets.push({ env, liveQuotaPath });
   }
   return targets;
 }
@@ -164,9 +255,12 @@ function startAgyQuotaSyncLoop(provider: TelemetryProvider): () => void {
   if (!IS_CANONICAL_PROD_INSTANCE || intervalMs <= 0) return () => undefined;
   let running = false;
   let disposed = false;
-  let hasSyncedOnce = false;
-  let lastSyncedAtMs = 0;
-  let lastUsageSig = "";
+  let syncState: QuotaSyncLoopState = {
+    hasSyncedOnce: false,
+    lastSyncedAtMs: 0,
+    lastUsageSig: "",
+    consecutiveFailures: 0,
+  };
   let timer: ReturnType<typeof setTimeout> | null = null;
 
   const scheduleNext = (delayMs: number) => {
@@ -177,38 +271,67 @@ function startAgyQuotaSyncLoop(provider: TelemetryProvider): () => void {
 
   const runOnce = () => {
     if (disposed || running) return;
-    const agyBin = findAgyBinary();
-    const targets = agyBin ? resolveAgyQuotaSyncTargets() : [];
-    if (!agyBin || targets.length === 0) {
+    let agyBin: string | null = null;
+    let targets: Array<{ env: NodeJS.ProcessEnv; liveQuotaPath: string }> = [];
+    let startedAtMs = Date.now();
+    let signal: { usageSig: string; resetTimestampsMs: number[] };
+    try {
+      agyBin = findAgyBinary();
+      targets = agyBin ? resolveAgyQuotaSyncTargets() : [];
+      if (!agyBin || targets.length === 0) {
+        scheduleNext(computeJitteredDelayMs(intervalMs));
+        return;
+      }
+      startedAtMs = Date.now();
+      signal = collectQuotaSyncSignal(
+        provider,
+        targets.map((t) => t.liveQuotaPath),
+        startedAtMs
+      );
+    } catch {
+      // 防止瞬时扫盘/文件系统竞态异常从 setTimeout 冒泡导致常驻进程退出或调度停摆
       scheduleNext(computeJitteredDelayMs(intervalMs));
       return;
     }
-    const signal = extractQuotaSyncSignal(provider.getSources ? provider.getSources() : []);
-    const nowMs = Date.now();
     if (
       !shouldRunQuotaSync({
-        hasSyncedOnce,
-        lastSyncedAtMs,
-        lastUsageSig,
+        hasSyncedOnce: syncState.hasSyncedOnce,
+        lastSyncedAtMs: syncState.lastSyncedAtMs,
+        lastUsageSig: syncState.lastUsageSig,
         currentUsageSig: signal.usageSig,
         resetTimestampsMs: signal.resetTimestampsMs,
-        nowMs,
+        nowMs: startedAtMs,
       })
     ) {
       scheduleNext(computeJitteredDelayMs(intervalMs));
       return;
     }
     running = true;
+    let succeededCount = 0;
     const step = (idx: number) => {
-      if (disposed || idx >= targets.length) {
+      if (disposed) {
         running = false;
-        hasSyncedOnce = true;
-        lastSyncedAtMs = Date.now();
-        lastUsageSig = signal.usageSig;
+        return;
+      }
+      if (idx >= targets.length) {
+        running = false;
+        syncState = advanceQuotaSyncState(syncState, {
+          succeededCount,
+          usageSig: signal.usageSig,
+          nowMs: startedAtMs,
+        });
         scheduleNext(computeJitteredDelayMs(intervalMs));
         return;
       }
-      execFile(agyBin, ["models"], { cwd: os.tmpdir(), env: targets[idx].env, timeout: 25_000, maxBuffer: 512 * 1024 }, () => step(idx + 1));
+      execFile(
+        agyBin,
+        ["models"],
+        { cwd: os.tmpdir(), env: targets[idx].env, timeout: 25_000, maxBuffer: 512 * 1024 },
+        (err) => {
+          if (!err) succeededCount += 1;
+          step(idx + 1);
+        }
+      );
     };
     step(0);
   };
@@ -361,9 +484,6 @@ function bootstrapServer(): void {
   }
 }
 
-const isDirectEntry =
-  typeof process.argv[1] === "string" && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
-
-if (isDirectEntry) {
+if (isDirectEntryModule(process.argv[1], import.meta.url)) {
   bootstrapServer();
 }

@@ -1,6 +1,6 @@
 /**
  * Input: node:child_process、node:fs、node:os、node:path，管理 macOS launchd 用户级 LaunchAgent。
- * Output: 提供 install / restart / stop / status 子命令，使本地 4318 统计服务开机自启并崩溃自愈常驻（plist 内置完整 PATH/HOME 保障后台自更新可用，支持旧版 plist 自动迁移与启动失败回退）。
+ * Output: 提供 install / restart / stop / status 子命令，使本地 4318 统计服务开机自启并崩溃自愈常驻（plist 内置完整 PATH/HOME 与显式传入的守护策略/退订开关，支持旧版 plist 自动迁移、AGY_SKIP_STATUSLINE_INSTALL=1 与启动失败回退）。
  * Pos: macOS 常驻守护进程编排脚本（scripts/service.mjs）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -42,6 +42,14 @@ function findCmdDirInPath(cmdName) {
 }
 
 const SYSTEM_FALLBACK_DIRS = new Set(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]);
+const PERSISTED_DAEMON_ENV_KEYS = [
+  "AGY_SKIP_STATUSLINE_INSTALL",
+  "AGY_SKIP_COMPACT_HOOK",
+  "MITOK_DISABLE_QUOTA_POLL",
+  "AGY_DISABLE_QUOTA_SYNC",
+  "AGY_QUOTA_SYNC_INTERVAL_MS",
+  "AGY_DISABLE_AUTO_UPDATE",
+]; // install 时若用户在命令行显式传入这些守护策略/退订开关，则持久写入 plist 供 launchd 子进程及后续 restart/重装延续生效
 
 /**
  * 职责：构造精简且自包含的 launchd PATH，确保 nvm/fnm/Homebrew 及旧 plist 自定义工具目录在后台自更新中均可解析。
@@ -119,6 +127,12 @@ function buildPlistXml(prevPlistXml = null) {
     HOME: prevEnv.HOME || os.homedir(),
     PATH: buildLaunchdPath(prevEnv.PATH || ""),
   };
+  for (const key of PERSISTED_DAEMON_ENV_KEYS) {
+    const val = process.env[key];
+    if (typeof val === "string" && val.trim() !== "") {
+      mergedEnv[key] = val.trim();
+    }
+  }
   const envEntries = Object.entries(mergedEnv)
     .map(([k, v]) => `    <key>${escapeXml(k)}</key>\n    <string>${escapeXml(v)}</string>`)
     .join("\n");
@@ -198,11 +212,29 @@ async function bootoutAndVerify() {
   return { unloaded: !final.loaded, wasLoaded: true, error: bootoutErr };
 }
 
-/** 幂等自动注册 400K 压缩软提醒 Hook（尊重用户退订与 AGY_SKIP_COMPACT_HOOK=1，不阻塞服务启停） */
-function ensureCompactReminderHook() {
+/** 读取既有 plist 中持久化的 EnvironmentVariables，供 restart/重装延续用户已设置的退订开关。 */
+function readPersistedPlistEnv() {
+  if (!fs.existsSync(PLIST_PATH)) return {};
+  try {
+    return extractPlistEnvVars(fs.readFileSync(PLIST_PATH, "utf8"));
+  } catch {
+    return {};
+  }
+}
+
+/** 优先取当前 shell 显式传入的环境变量，未传入时回退读取既有 plist 中的持久化值。 */
+function resolveEffectiveEnvFlag(key, persistedEnv) {
+  if (typeof process.env[key] === "string" && process.env[key].trim() !== "") {
+    return process.env[key].trim();
+  }
+  return typeof persistedEnv[key] === "string" ? persistedEnv[key].trim() : "";
+}
+
+/** 幂等自动注册 400K 压缩软提醒 Hook（尊重用户退订、当前 shell 或 plist 中持久化的 AGY_SKIP_COMPACT_HOOK=1，不阻塞服务启停） */
+function ensureCompactReminderHook(persistedEnv = readPersistedPlistEnv()) {
   const compactHookScript = path.join(ROOT, "scripts", "compact-reminder-hook.mjs");
   if (
-    process.env.AGY_SKIP_COMPACT_HOOK === "1" ||
+    resolveEffectiveEnvFlag("AGY_SKIP_COMPACT_HOOK", persistedEnv) === "1" ||
     !fs.existsSync(compactHookScript) ||
     !fs.existsSync(path.join(os.homedir(), ".gemini"))
   ) {
@@ -270,9 +302,10 @@ async function main(action) {
     }
     await new Promise((r) => setTimeout(r, 600));
     console.log(`✓ 已注册并启动常驻服务 ${LABEL} (${PLIST_PATH})`);
-    // 1.1.1. 若本机装有 agy CLI 且未设置 AGY_SKIP_STATUSLINE_INSTALL=1，顺手无侵入接入官方 statusLine 配额桥接
+    // 1.1.1. 若本机装有 agy CLI 且未设置（含 plist 持久化）AGY_SKIP_STATUSLINE_INSTALL=1，顺手无侵入接入官方 statusLine 配额桥接
+    const persistedEnv = readPersistedPlistEnv();
     const bridgeScript = path.join(ROOT, "scripts", "statusline-bridge.mjs");
-    if (process.env.AGY_SKIP_STATUSLINE_INSTALL !== "1" && fs.existsSync(bridgeScript)) {
+    if (resolveEffectiveEnvFlag("AGY_SKIP_STATUSLINE_INSTALL", persistedEnv) !== "1" && fs.existsSync(bridgeScript)) {
       try {
         execFileSync(process.execPath, [bridgeScript, "--install"], {
           stdio: "inherit",
@@ -283,7 +316,7 @@ async function main(action) {
       }
     }
     // 1.1.2. 若本机存在 ~/.gemini 目录且未退订，自动无侵入注册 400K 上下文压缩软提醒 Hook
-    ensureCompactReminderHook();
+    ensureCompactReminderHook(persistedEnv);
     return;
   }
 

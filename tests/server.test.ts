@@ -1,7 +1,7 @@
 /**
- * Input: vitest 断言工具、node:fs/http/os/path 模块，以及 server/app.ts 与 server/resetStore.ts 待测模块。
- * Output: 验证 HTTP 遥测服务路由、查询转发、来源安全边界与静态安全托管的完整测试套件。
- * Pos: 服务端 API 层的自动化契约与回归测试。
+ * Input: vitest 断言工具、node:fs/http/os/path/url 模块，以及 server/app.ts、server/index.ts 与 server/resetStore.ts 待测模块。
+ * Output: 验证 HTTP 遥测服务路由、查询转发、来源安全边界、静态安全托管，以及按需配额刷新策略、单/多账号信号采集、失败重试状态机与入口路径判定的完整测试套件。
+ * Pos: 服务端 API 层与常驻入口策略的自动化契约与回归测试。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 
@@ -10,11 +10,16 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { createTelemetryHttpServer } from "../server/app";
 import {
+  advanceQuotaSyncState,
+  collectQuotaSyncSignal,
   computeJitteredDelayMs,
   extractQuotaSyncSignal,
+  isDirectEntryModule,
+  MAX_CONSECUTIVE_QUOTA_SYNC_FAILURES,
   resolveQuotaSyncIntervalMs,
   shouldRunQuotaSync,
 } from "../server/index";
@@ -615,5 +620,136 @@ describe("HTTP Telemetry Server (server/app.ts)", () => {
         nowMs: tAfterReset + 30 * 60_000,
       })
     ).toBe(false);
+  });
+
+  it("collects quota sync signals for single-account providers, retries transient failures boundedly, and resolves symlinked entry paths", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-sync-policy-"));
+    try {
+      const liveQuotaPath = path.join(tmpDir, "live-quota.json");
+      const resetIso = "2026-11-30T12:00:00.000Z";
+      const resetMs = Date.parse(resetIso);
+      const tBefore = Date.parse("2026-11-30T10:00:00.000Z");
+      const tAfterReset = Date.parse("2026-11-30T12:05:00.000Z");
+      fs.writeFileSync(
+        liveQuotaPath,
+        JSON.stringify({
+          updatedAt: "2026-11-30T10:00:00.000Z",
+          pools: {
+            "pool:gemini": { remainingPct: 62.5, resetTime: resetIso, updatedAt: "2026-11-30T10:00:00.000Z" },
+          },
+        }),
+        "utf8"
+      );
+
+      // 1. 单账号 provider 无 getSources 且跨重置后 summary.liveQuota 为空，仍须采集单源消费指纹与原始 live-quota.json 重置时间
+      const singleProvider = createMockProviderFixture().provider;
+      expect(singleProvider.getSources).toBeUndefined();
+      const singleSignal = collectQuotaSyncSignal(singleProvider, [liveQuotaPath], tAfterReset);
+      expect(singleSignal.usageSig).toBe("single:9:199000");
+      expect(singleSignal.resetTimestampsMs).toEqual([resetMs]);
+      expect(
+        shouldRunQuotaSync({
+          hasSyncedOnce: true,
+          lastSyncedAtMs: tBefore,
+          lastUsageSig: "single:9:199000",
+          currentUsageSig: singleSignal.usageSig,
+          resetTimestampsMs: singleSignal.resetTimestampsMs,
+          nowMs: tAfterReset,
+        })
+      ).toBe(true);
+
+      // 1.1. 空闲满 7 天刚跨过重置边界（快照距今 7d + 15m）仍可读取 resetTime 触发一次同步，避免 7d 窗口硬切丢失重置点
+      const weekStartIso = "2026-11-23T12:00:00.000Z";
+      const weekStartMs = Date.parse(weekStartIso);
+      const sevenDaysLaterAfterResetMs = Date.parse("2026-11-30T12:15:00.000Z");
+      fs.writeFileSync(
+        liveQuotaPath,
+        JSON.stringify({
+          updatedAt: weekStartIso,
+          pools: {
+            "pool:gemini": { remainingPct: 95, resetTime: resetIso, updatedAt: weekStartIso },
+          },
+        }),
+        "utf8"
+      );
+      const idleSevenDaySignal = collectQuotaSyncSignal(singleProvider, [liveQuotaPath], sevenDaysLaterAfterResetMs);
+      expect(idleSevenDaySignal.resetTimestampsMs).toEqual([resetMs]);
+      expect(
+        shouldRunQuotaSync({
+          hasSyncedOnce: true,
+          lastSyncedAtMs: weekStartMs,
+          lastUsageSig: "single:9:199000",
+          currentUsageSig: idleSevenDaySignal.usageSig,
+          resetTimestampsMs: idleSevenDaySignal.resetTimestampsMs,
+          nowMs: sevenDaysLaterAfterResetMs,
+        })
+      ).toBe(true);
+
+      // 2. 多账号模式下合并 sources 与 live-quota.json 的重置时间戳并自动去重
+      const multiProvider: TelemetryProvider = {
+        ...singleProvider,
+        getSources: () => [
+          {
+            id: "t3:a",
+            label: "A",
+            kind: "t3",
+            dataDir: "",
+            exists: true,
+            conversationCount: 1,
+            callCount: 10,
+            totalTokens: 5000,
+            estimatedCostUsd: 1,
+            todayTotalTokens: 5000,
+            todayEstimatedCostUsd: 1,
+            cacheHitRate: 0.9,
+            lastActiveAt: "2026-11-30T09:50:00.000Z",
+            weeklyQuota: { gemini: { remainingPct: 62.5, source: "live", resetTime: resetIso } },
+          },
+        ],
+      };
+      const multiSignal = collectQuotaSyncSignal(multiProvider, [liveQuotaPath], tAfterReset);
+      expect(multiSignal.usageSig).toBe("t3:a:10:5000");
+      expect(multiSignal.resetTimestampsMs).toEqual([resetMs]);
+
+      // 3. 瞬断全目标失败最多保留旧游标重试 MAX_CONSECUTIVE_QUOTA_SYNC_FAILURES 次，超限后转入静默；中途恢复立即清零计数
+      let state = { hasSyncedOnce: false, lastSyncedAtMs: 0, lastUsageSig: "", consecutiveFailures: 0 };
+      for (let i = 1; i <= MAX_CONSECUTIVE_QUOTA_SYNC_FAILURES; i += 1) {
+        state = advanceQuotaSyncState(state, { succeededCount: 0, usageSig: "single:9:199000", nowMs: tBefore + i * 1000 });
+        expect(state.hasSyncedOnce).toBe(false);
+        expect(state.lastSyncedAtMs).toBe(0);
+        expect(state.consecutiveFailures).toBe(i);
+      }
+      // 中途恢复成功：提交游标并归零失败计数
+      const recovered = advanceQuotaSyncState(state, { succeededCount: 1, usageSig: "single:9:199000", nowMs: tBefore + 5000 });
+      expect(recovered).toEqual({
+        hasSyncedOnce: true,
+        lastSyncedAtMs: tBefore + 5000,
+        lastUsageSig: "single:9:199000",
+        consecutiveFailures: 0,
+      });
+      // 超过最大连续失败次数：提交游标，避免未登录时夜间无限循环
+      const settledAfterFailures = advanceQuotaSyncState(state, { succeededCount: 0, usageSig: "single:9:199000", nowMs: tAfterReset });
+      expect(settledAfterFailures).toEqual({
+        hasSyncedOnce: true,
+        lastSyncedAtMs: tAfterReset,
+        lastUsageSig: "single:9:199000",
+        consecutiveFailures: 0,
+      });
+
+      // 4. isDirectEntryModule 在符号链接路径与真实路径下均准确判定
+      const realEntry = path.join(tmpDir, "real-entry.ts");
+      const otherEntry = path.join(tmpDir, "other-entry.ts");
+      const symlinkEntry = path.join(tmpDir, "link-entry.ts");
+      fs.writeFileSync(realEntry, "// entry", "utf8");
+      fs.writeFileSync(otherEntry, "// other", "utf8");
+      fs.symlinkSync(realEntry, symlinkEntry);
+      const realUrl = pathToFileURL(fs.realpathSync(realEntry)).href;
+      expect(isDirectEntryModule(realEntry, realUrl)).toBe(true);
+      expect(isDirectEntryModule(symlinkEntry, realUrl)).toBe(true);
+      expect(isDirectEntryModule(otherEntry, realUrl)).toBe(false);
+      expect(isDirectEntryModule(undefined, realUrl)).toBe(false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

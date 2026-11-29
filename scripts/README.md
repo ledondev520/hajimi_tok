@@ -2,7 +2,7 @@
 
 - `install.sh`｜防误下 ZIP 的一行标准安装脚本（校验 git 与 Node >=22.12、克隆/更新仓库、构建并在 macOS 自动注册常驻服务）
 - `dev.mjs`｜开发期并行拉起后端 API（`:4318`）与 Vite 热更新（`:5173`）
-- `service.mjs`｜macOS `launchd` 常驻服务管理（`install / restart / stop / status`，含 PATH/HOME 注入、旧 plist 迁移与无侵入注册 `statusLine` / 400K 压缩 Hook）
+- `service.mjs`｜macOS `launchd` 常驻服务管理（`install / restart / stop / status`，含 PATH/HOME 与守护策略退订开关持久写入 plist、旧 plist 迁移与可选 `statusLine` / 400K 压缩 Hook 注册）
 - `update.mjs`｜手动与常驻后台共用自更新脚本（进程锁、干净工作区校验、`git fetch` + `pull --ff-only`、按需 `npm ci` + `build` 失败自动回滚 `reset --hard`、重启常驻与可选仓库外 `~/.config/mitok/post-update.sh` 远程同步钩子）
 - `statusline-bridge.mjs`｜可选 `agy` CLI 官方 `statusLine` 配额桥接（支持 `--install` 与 `--login` 多账号隔离周剩同步）
 - `compact-reminder-hook.mjs`｜Antigravity 全局 400K 上下文 `/compact` 软提醒 Hook（`PreInvocation` + `Stop` 单次兜底）

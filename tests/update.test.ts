@@ -1,6 +1,6 @@
 /**
  * Input: vitest、node:child_process、node:fs、node:os、node:path，调用 scripts/update.mjs 与 scripts/service.mjs。
- * Output: 验证轻量手动更新脚本（脏工作区拦截、ff-only 拉取、按需 npm ci + build + 重启）与 service.mjs（PATH/HOME 注入、旧 plist 迁移、bootstrap 回退与 stop 防误删）。
+ * Output: 验证轻量手动更新脚本（脏工作区拦截、ff-only 拉取、按需 npm ci + build + 重启）与 service.mjs（PATH/HOME 与守护退订开关持久化、旧 plist 迁移、AGY_SKIP_STATUSLINE_INSTALL=1、bootstrap 回退与 stop 防误删）。
  * Pos: 更新与常驻服务脚本隔离沙箱测试套件（tests/update.test.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -317,9 +317,44 @@ describe("lean scripts/update.mjs & scripts/service.mjs", () => {
       expect((await runScript(SERVICE_SCRIPT, sb, ["install"], { TEST_BOOTSTRAP_FAIL_ONCE: "1" })).status).toBe(1);
       expect(fs.readFileSync(plistPath, "utf8")).toBe(legacyXml);
 
-      // stop 失败绝不误删 plist
+      // stop 失败绝不误删 plist，且显式退订开关写入 plist 并在后续无环境变量的 restart/重装中持续生效
       fs.rmSync(path.join(sb.baseDir, "bootstrap.failed-once"), { force: true });
-      expect((await runScript(SERVICE_SCRIPT, sb, ["install"])).status).toBe(0);
+      const fakeHome = path.join(sb.baseDir, "home");
+      fs.mkdirSync(path.join(fakeHome, ".gemini"), { recursive: true });
+      const bridgeMarker = path.join(sb.baseDir, "bridge-called.txt");
+      const compactMarker = path.join(sb.baseDir, "compact-called.txt");
+      fs.writeFileSync(
+        path.join(sb.workDir, "scripts/statusline-bridge.mjs"),
+        `import fs from "node:fs"; fs.writeFileSync(${JSON.stringify(bridgeMarker)}, "called");`,
+        "utf8"
+      );
+      fs.writeFileSync(
+        path.join(sb.workDir, "scripts/compact-reminder-hook.mjs"),
+        `import fs from "node:fs"; fs.writeFileSync(${JSON.stringify(compactMarker)}, "called");`,
+        "utf8"
+      );
+      expect(
+        (
+          await runScript(SERVICE_SCRIPT, sb, ["install"], {
+            HOME: fakeHome,
+            AGY_SKIP_STATUSLINE_INSTALL: "1",
+            AGY_SKIP_COMPACT_HOOK: "1",
+            MITOK_DISABLE_QUOTA_POLL: "1",
+          })
+        ).status
+      ).toBe(0);
+      expect(fs.existsSync(bridgeMarker)).toBe(false);
+      expect(fs.existsSync(compactMarker)).toBe(false);
+      const optOutXml = fs.readFileSync(plistPath, "utf8");
+      expect(optOutXml).toMatch(/<key>AGY_SKIP_STATUSLINE_INSTALL<\/key>\s*<string>1<\/string>/);
+      expect(optOutXml).toMatch(/<key>AGY_SKIP_COMPACT_HOOK<\/key>\s*<string>1<\/string>/);
+      expect(optOutXml).toMatch(/<key>MITOK_DISABLE_QUOTA_POLL<\/key>\s*<string>1<\/string>/);
+      // 新 shell 不再显式传环境变量时，restart 与重装仍延续 plist 中的退订开关
+      expect((await runScript(SERVICE_SCRIPT, sb, ["restart"], { HOME: fakeHome })).status).toBe(0);
+      expect(fs.existsSync(compactMarker)).toBe(false);
+      expect((await runScript(SERVICE_SCRIPT, sb, ["install"], { HOME: fakeHome })).status).toBe(0);
+      expect(fs.existsSync(bridgeMarker)).toBe(false);
+      expect(fs.existsSync(compactMarker)).toBe(false);
       expect((await runScript(SERVICE_SCRIPT, sb, ["stop"], { TEST_BOOTOUT_FAIL: "1" })).status).toBe(1);
       expect(fs.existsSync(plistPath)).toBe(true);
       expect((await runScript(SERVICE_SCRIPT, sb, ["stop"])).status).toBe(0);

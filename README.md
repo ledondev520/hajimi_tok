@@ -38,7 +38,7 @@ npm run statusline:login -- "账号名"   # 可选实验能力：为额外 T3 �
 npm run hook:compact:install           # 手动安装 400K 压缩提醒 Hook（卸载用 hook:compact:uninstall）
 ```
 
-> 可选扩展与静默开关：`service:install` 与常驻启动仅在检测到 `~/.gemini` 且未自定义同名配置时，才通过官方支持的 `settings.json`（`statusLine`）与 `hooks.json` 注册可选桥接/软提醒；若希望严格零写入 `~/.gemini` 或禁用后台按需配额刷新，可在环境变量中设置 `AGY_SKIP_STATUSLINE_INSTALL=1`、`AGY_SKIP_COMPACT_HOOK=1`、`MITOK_DISABLE_QUOTA_POLL=1`（默认仅在有新消耗或跨越重置时刻时才触发带 ±15% 抖动的刷新，空闲/夜间零请求）。
+> 可选扩展与静默开关：仅在检测到本机 `agy` CLI 或 `~/.gemini` 且未自定义同名配置时，`service:install` 会接入官方支持的 `settings.json`（`statusLine`），`service:install` / `service:restart` / 常驻启动会注册 `hooks.json`（400K 软提醒）；若希望严格零写入 `~/.gemini` 或禁用后台按需配额刷新，可在执行 `service:install` 或启动前设置 `AGY_SKIP_STATUSLINE_INSTALL=1`、`AGY_SKIP_COMPACT_HOOK=1`、`MITOK_DISABLE_QUOTA_POLL=1`（macOS `service:install` 会自动持久化写入 plist，重启与后台自更新均持续生效；默认配额同步仅在启动后首轮校验一次，此后每 30 分钟 ±15% 抖动按需检查，仅在有新消耗或跨越重置时刻触发，空闲/夜间零请求）。
 
 ## 核心能力
 
