@@ -1,10 +1,10 @@
 /**
- * Input: React 状态与副作用钩子、QuotaResetEvent 类型、@/lib/format 日历事件构造与时间格式化工具、@/components/ui 基础组件与 lucide-react 图标。
+ * Input: React 状态与副作用钩子、QuotaResetEvent 类型、@/lib/format 日历事件构造与时间格式化工具、@/lib/theme 主题控制器、@/components/ui 基础组件与 lucide-react 图标。
  * Output: 导出 ResetCalendarPage 独立重置日历与登记管理页面（挂载于 /calendar 路由）。
  * Pos: 可视化展示每一次实际登记重置与 +7 天自然重置日期对照，并支持在线登记/删除重置时间（src/components/ResetCalendarPage.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   CalendarDays,
@@ -22,7 +22,7 @@ import {
   type ResetCalendarItem,
 } from "@/lib/format";
 import { useAvatarMilestoneState } from "@/lib/avatarMilestones";
-import { useThemeState } from "@/lib/theme";
+import type { ThemeController } from "@/lib/theme";
 import { BrandLogo } from "@/components/BrandLogo";
 import { GithubRepoButton } from "@/components/GithubRepoButton";
 import { ThemeSwitcher } from "@/components/ThemeSwitcher";
@@ -57,9 +57,14 @@ function toDatetimeLocalValue(d: Date): string {
  * 思路：1) 读写 /api/resets 持久化至 ~/.hamiji-sta/resets.json；2) 复用 buildResetCalendarItems 生成双轨日历项；3) 以标准周一到周日网格展示全月重置节点。
  * 返回值：完整独立页面节点。
  */
-export function ResetCalendarPage({ onNavigateHome }: { onNavigateHome?: () => void } = {}) {
+export function ResetCalendarPage({
+  theme,
+  onNavigateHome,
+}: {
+  theme: ThemeController;
+  onNavigateHome?: () => void;
+}) {
   // 0. 主题、重置记录列表、当前查看月份、选中日期与登记表单状态
-  const theme = useThemeState();
   const avatar = useAvatarMilestoneState(0, theme.resolvedMode, true);
   const [sources, setSources] = useState<DataSourceInfo[]>([]);
   const [selectedDayKey, setSelectedDayKey] = useState<string | null>(null);
@@ -71,14 +76,29 @@ export function ResetCalendarPage({ onNavigateHome }: { onNavigateHome?: () => v
       return "";
     }
   });
+  const activeSourceRef = useRef(activeSource);
+  activeSourceRef.current = activeSource;
+  const loadAbortRef = useRef<AbortController | null>(null);
+  const loadSeqRef = useRef(0);
   const [resets, setResets] = useState<QuotaResetEvent[]>([]);
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const now = useMemo(() => new Date(), []);
-  const [viewYear, setViewYear] = useState(now.getFullYear());
-  const [viewMonth, setViewMonth] = useState(now.getMonth()); // 0-based
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const tick = () => {
+      if (document.visibilityState === "visible") setNowMs(Date.now());
+    };
+    const timer = window.setInterval(tick, 60_000);
+    document.addEventListener("visibilitychange", tick);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", tick);
+    };
+  }, []);
+  const [viewYear, setViewYear] = useState(() => new Date(nowMs).getFullYear());
+  const [viewMonth, setViewMonth] = useState(() => new Date(nowMs).getMonth()); // 0-based
 
   const [inputDatetime, setInputDatetime] = useState(() => {
     const d = new Date();
@@ -114,21 +134,30 @@ export function ResetCalendarPage({ onNavigateHome }: { onNavigateHome?: () => v
   }, []);
 
   const loadResets = useCallback(async () => {
+    loadAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
+    const reqSeq = ++loadSeqRef.current;
     try {
-      const res = await fetch(`/api/resets${sourceQuery}`);
+      const res = await fetch(`/api/resets${sourceQuery}`, { signal: controller.signal });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = (await res.json()) as { resets?: QuotaResetEvent[] };
+      if (reqSeq !== loadSeqRef.current) return;
       setResets(Array.isArray(data.resets) ? data.resets : []);
       setErrorMsg(null);
     } catch (err) {
+      if (controller.signal.aborted || reqSeq !== loadSeqRef.current) return;
       setErrorMsg(err instanceof Error ? err.message : "加载重置记录失败");
     } finally {
-      setLoading(false);
+      if (reqSeq === loadSeqRef.current) setLoading(false);
     }
   }, [sourceQuery]);
 
   useEffect(() => {
     void loadResets();
+    return () => {
+      loadAbortRef.current?.abort();
+    };
   }, [loadResets]);
 
   const handleAddReset = async (e: React.FormEvent) => {
@@ -138,6 +167,7 @@ export function ResetCalendarPage({ onNavigateHome }: { onNavigateHome?: () => v
       setErrorMsg("请选择有效的日期时间");
       return;
     }
+    const reqSource = activeSource;
     setSubmitting(true);
     setErrorMsg(null);
     try {
@@ -150,34 +180,40 @@ export function ResetCalendarPage({ onNavigateHome }: { onNavigateHome?: () => v
           note: inputNote.trim(),
         }),
       });
-      const data = (await res.json()) as { resets?: QuotaResetEvent[]; error?: string };
+      const data = (await res.json().catch(() => ({}))) as { resets?: QuotaResetEvent[]; error?: string };
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      if (activeSourceRef.current !== reqSource) return;
       setResets(Array.isArray(data.resets) ? data.resets : []);
       setInputNote("");
       setViewYear(parsed.getFullYear());
       setViewMonth(parsed.getMonth());
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "登记失败");
+      if (activeSourceRef.current === reqSource) {
+        setErrorMsg(err instanceof Error ? err.message : "登记失败");
+      }
     } finally {
       setSubmitting(false);
     }
   };
 
   const handleDeleteReset = async (id: string) => {
+    const reqSource = activeSource;
     try {
       const res = await fetch(`/api/resets/${encodeURIComponent(id)}${sourceQuery}`, {
         method: "DELETE",
       });
-      const data = (await res.json()) as { resets?: QuotaResetEvent[]; error?: string };
+      const data = (await res.json().catch(() => ({}))) as { resets?: QuotaResetEvent[]; error?: string };
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      if (activeSourceRef.current !== reqSource) return;
       setResets(Array.isArray(data.resets) ? data.resets : []);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "删除失败");
+      if (activeSourceRef.current === reqSource) {
+        setErrorMsg(err instanceof Error ? err.message : "删除失败");
+      }
     }
   };
 
   // 1.1. 构造双轨日历事件并按本地日期分组
-  const nowMs = Date.now();
   const calendarItems = useMemo(() => buildResetCalendarItems(resets, nowMs), [resets, nowMs]);
   const itemsByDay = useMemo(() => {
     const map = new Map<string, ResetCalendarItem[]>();
@@ -190,7 +226,7 @@ export function ResetCalendarPage({ onNavigateHome }: { onNavigateHome?: () => v
   }, [calendarItems]);
 
   // 1.2. 构造当前月的 6×7 或 5×7 日期格子（周一作为第一列）
-  const todayKey = toLocalDayKey(new Date());
+  const todayKey = useMemo(() => toLocalDayKey(new Date(nowMs)), [nowMs]);
   const monthCells = useMemo(() => {
     const firstDay = new Date(viewYear, viewMonth, 1);
     const startOffset = (firstDay.getDay() + 6) % 7; // 周一=0 .. 周日=6

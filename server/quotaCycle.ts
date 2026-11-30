@@ -435,9 +435,8 @@ export function computeQuotaCycleWindow(
 
   if (mode === "today") {
     const d = new Date(nowMs);
-    d.setHours(0, 0, 0, 0);
-    const startMs = d.getTime();
-    const endMs = startMs + 86_400_000;
+    const startMs = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+    const endMs = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime();
     return {
       quotaWindow: {
         mode,

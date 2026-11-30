@@ -12,16 +12,24 @@ export {
 } from "./peerStore.mjs";
 
 const BJ_OFFSET_MS = 8 * 3600_000;
+const CLAUDE_TOKENS = ["claude", "anthropic", "opus", "sonnet", "haiku", "fable"];
+const GEMINI_TOKENS = ["gemini", "neon", "hydrogen", "lithium", "pro", "flash"];
 
 function isClaudeModel(name, id = "") {
-  return /claude|opus|sonnet|haiku/i.test(`${name || ""} ${id || ""}`);
+  const hay = `${name || ""} ${id || ""}`.toLowerCase();
+  return CLAUDE_TOKENS.some((t) => hay.includes(t));
+}
+
+function isGeminiModel(name, id = "") {
+  const hay = `${name || ""} ${id || ""}`.toLowerCase();
+  return !CLAUDE_TOKENS.some((t) => hay.includes(t)) && GEMINI_TOKENS.some((t) => hay.includes(t));
 }
 
 function matchesModelFilter(step, modelQuery) {
-  if (!modelQuery) return true;
-  if (modelQuery === "pool:claude") return isClaudeModel(step.modelName, step.modelId);
-  if (modelQuery === "pool:gemini") return !isClaudeModel(step.modelName, step.modelId);
-  const q = modelQuery.toLowerCase();
+  const q = (modelQuery || "").trim().toLowerCase();
+  if (!q) return true;
+  if (q === "pool:claude") return isClaudeModel(step.modelName, step.modelId);
+  if (q === "pool:gemini") return isGeminiModel(step.modelName, step.modelId);
   return `${step.modelName || ""} ${step.modelId || ""}`.toLowerCase().includes(q);
 }
 
@@ -73,11 +81,12 @@ function projectPeerConv(conv, startMs, endMs, modelQuery) {
     const ts = Date.parse(s.timestamp || "");
     if (!Number.isFinite(ts)) continue;
     if (Number.isFinite(startMs) && ts < startMs) continue;
-    if (Number.isFinite(endMs) && ts > endMs) continue;
+    if (Number.isFinite(endMs) && ts >= endMs) continue;
     if (!matchesModelFilter(s, modelQuery)) continue;
     kept.push({ ...s, _ts: ts });
   }
   if (kept.length === 0) return null;
+  kept.sort((a, b) => a._ts - b._ts || (Number(a.callIndex) || 0) - (Number(b.callIndex) || 0));
 
   let inputTokens = 0, cacheReadTokens = 0, outputTokens = 0, thinkingTokens = 0, responseTokens = 0;
   let totalLatencyMs = 0, estimatedCostUsd = 0, cacheSavedUsd = 0, peakContextUsed = 0, contextLimit = 0;
@@ -146,12 +155,33 @@ export function mergePeerLedgersIntoSummary(baseView, peerState, opts = {}) {
   const baseSources = Array.isArray(baseView.sources) ? baseView.sources : [];
   const keyIdx = buildAccountKeyIndex(baseSources);
 
-  const winStartMs = baseView.quotaWindow?.windowStart ? Date.parse(baseView.quotaWindow.windowStart) : NaN;
-  const winEndMs = baseView.quotaWindow?.windowEnd ? Date.parse(baseView.quotaWindow.windowEnd) : NaN;
+  const qwMode = String(baseView.quotaWindow?.mode || "all").trim();
+  let winStartMs = baseView.quotaWindow?.windowStart ? Date.parse(baseView.quotaWindow.windowStart) : NaN;
+  let winEndMs = baseView.quotaWindow?.windowEnd ? Date.parse(baseView.quotaWindow.windowEnd) : NaN;
+  let skipPeerSteps = false;
+  let usedIdleFallbackWindow = false;
+  if (baseView.quotaWindow && qwMode !== "all" && !Number.isFinite(winStartMs) && !Number.isFinite(winEndMs)) {
+    if (qwMode === "7d") {
+      winStartMs = nowMs - 7 * 86_400_000;
+      winEndMs = nowMs;
+      usedIdleFallbackWindow = true;
+    } else {
+      skipPeerSteps = true;
+    }
+  }
+
+  const baseStepKeysByConv = new Map();
+  for (const n of baseView.callTimeline || []) {
+    if (!n || !n.conversationId) continue;
+    let set = baseStepKeysByConv.get(n.conversationId);
+    if (!set) { set = new Set(); baseStepKeysByConv.set(n.conversationId, set); }
+    set.add(`${Number(n.callIndex) || 0}|${n.timestamp || ""}`);
+  }
 
   const existingById = new Map((baseView.conversations || []).map((c) => [c.conversationId, c]));
   const additions = []; // { target, prev, projected, deltaSteps, isNew }
-  const mergedLiveQuota = baseView.liveQuota ? { ...baseView.liveQuota } : undefined;
+  let mergedLiveQuota = baseView.liveQuota ? { ...baseView.liveQuota } : undefined;
+  let hasLiveQuotaUpdates = false;
   const peerQuotaBySource = new Map();
   let latestPeerSync = "";
 
@@ -170,12 +200,15 @@ export function mergePeerLedgersIntoSummary(baseView, peerState, opts = {}) {
           ...(curQ.claude || acc.weeklyQuota.claude ? { claude: pickFresherQuotaBadge(curQ.claude, acc.weeklyQuota.claude) } : {}),
         });
       }
-      if (acc.liveQuota && mergedLiveQuota && (sourceParam !== "all" || baseSources.length <= 1)) {
+      if (acc.liveQuota && (sourceParam !== "all" || baseSources.length <= 1)) {
+        if (!mergedLiveQuota) mergedLiveQuota = {};
         for (const [pk, lq] of Object.entries(acc.liveQuota)) {
           mergedLiveQuota[pk] = pickFresherQuotaBadge(mergedLiveQuota[pk], lq);
+          hasLiveQuotaUpdates = true;
         }
       }
 
+      if (skipPeerSteps) continue;
       for (const rawConv of acc.conversations) {
         if (!rawConv || !rawConv.conversationId) continue;
         const proj = projectPeerConv(rawConv, winStartMs, winEndMs, modelQuery);
@@ -185,12 +218,19 @@ export function mergePeerLedgersIntoSummary(baseView, peerState, opts = {}) {
           continue; // 主快照已含相同或更新版本，跳过防双算
         }
         let deltaSteps = proj.steps;
+        let seenKeys = baseStepKeysByConv.get(rawConv.conversationId);
         if (prev) {
-          const prevCalls = Number(prev.callCount) || 0;
-          const prevLastMs = Date.parse(prev.lastModifiedAt || "") || 0;
-          deltaSteps = proj.steps.filter((s, idx) => idx >= prevCalls || s._ts > prevLastMs);
+          if (seenKeys && seenKeys.size > 0) {
+            deltaSteps = proj.steps.filter((s) => !seenKeys.has(`${Number(s.callIndex) || 0}|${s.timestamp || ""}`));
+          } else {
+            const prevCalls = Number(prev.callCount) || 0;
+            const prevLastMs = Date.parse(prev.lastModifiedAt || "") || 0;
+            deltaSteps = proj.steps.filter((s, idx) => idx >= prevCalls || s._ts > prevLastMs);
+          }
           if (deltaSteps.length === 0) continue;
         }
+        if (!seenKeys) { seenKeys = new Set(); baseStepKeysByConv.set(rawConv.conversationId, seenKeys); }
+        for (const s of deltaSteps) seenKeys.add(`${Number(s.callIndex) || 0}|${s.timestamp || ""}`);
         const taggedSummary = {
           ...proj.summary,
           sourceId: target.id,
@@ -202,7 +242,7 @@ export function mergePeerLedgersIntoSummary(baseView, peerState, opts = {}) {
     }
   }
 
-  const hasQuotaUpdates = peerQuotaBySource.size > 0;
+  const hasQuotaUpdates = peerQuotaBySource.size > 0 || hasLiveQuotaUpdates;
   if (additions.length === 0 && !hasQuotaUpdates) return baseView;
 
   // 1. 合并 conversations、totals、byModel、byWorkspace、dailyTrend、callTimeline 与 sources
@@ -239,6 +279,7 @@ export function mergePeerLedgersIntoSummary(baseView, peerState, opts = {}) {
 
     let dCalls = 0, dInp = 0, dCr = 0, dOut = 0, dTh = 0, dResp = 0, dTot = 0, dCost = 0, dSaved = 0;
     let dTodayTok = 0, dTodayCost = 0;
+    const prevModels = new Set(isNew ? [] : Array.isArray(prev?.models) ? prev.models : prev?.primaryModel ? [prev.primaryModel] : []);
     const seenModels = new Set();
 
     for (const s of deltaSteps) {
@@ -267,7 +308,7 @@ export function mergePeerLedgersIntoSummary(baseView, peerState, opts = {}) {
         };
         byModelMap.set(mn, mb);
       }
-      if (isNew && !seenModels.has(mn)) { mb.conversationCount += 1; seenModels.add(mn); }
+      if (!prevModels.has(mn) && !seenModels.has(mn)) { mb.conversationCount += 1; seenModels.add(mn); }
       mb.callCount += 1; mb.inputTokens += inp; mb.cacheReadTokens += cr; mb.outputTokens += out;
       mb.thinkingTokens += th; mb.responseTokens += resp; mb.totalTokens += tot;
       mb.estimatedCostUsd += cost; mb.cacheSavedUsd += saved;
@@ -321,6 +362,7 @@ export function mergePeerLedgersIntoSummary(baseView, peerState, opts = {}) {
 
     // byWorkspace
     const wsName = projected.workspaceName || "未归类";
+    const prevWsName = !isNew && prev ? (prev.workspaceName || "未归类") : null;
     let wb = byWsMap.get(wsName);
     if (!wb) {
       wb = {
@@ -330,7 +372,7 @@ export function mergePeerLedgersIntoSummary(baseView, peerState, opts = {}) {
       };
       byWsMap.set(wsName, wb);
     }
-    if (isNew) {
+    if (isNew || prevWsName !== wsName) {
       wb.conversationCount += 1;
       if (projected.parentConversationId) wb.subagentCount += 1;
     }
@@ -357,7 +399,6 @@ export function mergePeerLedgersIntoSummary(baseView, peerState, opts = {}) {
     srcCard.todayEstimatedCostUsd = (srcCard.todayEstimatedCostUsd || 0) + dTodayCost;
     srcCard.estimatedCostUsd = (srcCard.estimatedCostUsd || 0) + dCost;
     if ((projected.lastModifiedAt || "") > (srcCard.lastActiveAt || "")) srcCard.lastActiveAt = projected.lastModifiedAt;
-    void prev;
   }
 
   const grandPrompt = (totals.inputTokens || 0) + (totals.cacheReadTokens || 0);
@@ -404,8 +445,13 @@ export function mergePeerLedgersIntoSummary(baseView, peerState, opts = {}) {
     ? { ...baseView.health, dataDir: `${baseView.health.dataDir || "云端直合镜像"}${peerSuffix}` }
     : baseView.health;
 
+  const nextQuotaWindow = usedIdleFallbackWindow && additions.length > 0 && baseView.quotaWindow
+    ? { ...baseView.quotaWindow, isIdleReset: false }
+    : baseView.quotaWindow;
+
   return {
     ...baseView,
+    ...(nextQuotaWindow !== baseView.quotaWindow ? { quotaWindow: nextQuotaWindow } : {}),
     health: nextHealth,
     totals,
     byModel,
@@ -422,9 +468,12 @@ export function mergePeerLedgersIntoSummary(baseView, peerState, opts = {}) {
 
 /** 为副机独有账号构造空视图壳，保留主视图周期边界与全量账号卡片列表 */
 export function buildEmptyPeerViewShell(templateView, allSources, syncLabel) {
-  return {
+  const out = {
     ...templateView,
     health: { ...(templateView?.health || {}), dataDir: syncLabel },
+    ...(templateView?.quotaWindow
+      ? { quotaWindow: { ...templateView.quotaWindow, active5hTokens: 0, active7dTokens: 0 } }
+      : {}),
     totals: {
       conversationCount: 0, subagentCount: 0, callCount: 0,
       inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, thinkingTokens: 0, responseTokens: 0, totalTokens: 0,
@@ -435,6 +484,8 @@ export function buildEmptyPeerViewShell(templateView, allSources, syncLabel) {
     availableWorkspaces: [], availableModels: [],
     sources: allSources || [],
   };
+  delete out.liveQuota;
+  return out;
 }
 
 /** 合并副机账号状态到 /api/sources 列表（补充独有账号卡片并择新合并 weeklyQuota） */

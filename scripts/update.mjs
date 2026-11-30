@@ -1,6 +1,6 @@
 /**
- * Input: node:child_process、node:crypto、node:fs、node:os、node:path，编排本机一键手动更新与后台常驻静默自更新。
- * Output: 提供安全更新流程（进程防并发锁 -> 干净工作区/跟踪分支校验 -> git fetch 检出落后提交 -> git pull --ff-only -> 锁文件变化时 npm ci -> npm run build -> 按需重启常驻服务），支持 --silent / --no-restart / --json 供常驻后台每 10 分钟静默触发。
+ * Input: node:child_process、node:crypto、node:fs、node:os、node:path、node:url，编排本机一键手动更新与后台常驻静默自更新。
+ * Output: 提供安全更新流程（进程防并发锁 -> 干净工作区/跟踪分支校验 -> git fetch 检出落后提交 -> git pull --ff-only -> 锁文件变化时 npm ci -> npm run build，失败回滚 HEAD 与 node_modules -> 按需重启常驻服务），支持 --silent / --no-restart / --json 供常驻后台每 10 分钟静默触发。
  * Pos: 手动与后台常驻共用自更新脚本（scripts/update.mjs）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -9,6 +9,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT = path.resolve(process.env.HAJIMI_ROOT || path.resolve(import.meta.dirname, ".."));
 const LABEL = process.env.HAJIMI_SERVICE_LABEL || "com.hamiji.sta";
@@ -43,12 +44,21 @@ function triggerPostUpdateHook(rootDir, reason) {
   }
 }
 
+const unescapeXml = (v) =>
+  String(v)
+    .replaceAll("&apos;", "'")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&gt;", ">")
+    .replaceAll("&lt;", "<")
+    .replaceAll("&amp;", "&");
+
 function run(cmd, args, opts = {}) {
   return execFileSync(cmd, args, {
     cwd: ROOT,
     encoding: "utf8",
     stdio: opts.capture ? ["ignore", "pipe", "pipe"] : "inherit",
     timeout: opts.timeout ?? 240_000,
+    ...(opts.shell ? { shell: true } : {}),
   });
 }
 
@@ -58,7 +68,7 @@ function isOwnedPlist() {
     const xml = fs.readFileSync(PLIST_PATH, "utf8");
     const m = xml.match(/<key>WorkingDirectory<\/key>\s*<string>([^<]*)<\/string>/);
     if (!m) return false;
-    return fs.realpathSync(m[1].trim()) === fs.realpathSync(ROOT);
+    return fs.realpathSync(unescapeXml(m[1]).trim()) === fs.realpathSync(ROOT);
   } catch {
     return false;
   }
@@ -151,19 +161,25 @@ export function main(argv = process.argv.slice(2)) {
       return emit({ ok: true, updated: false, skipped: "up-to-date", head: afterHead.slice(0, 7), message: `已是最新（${afterHead.slice(0, 7)}），无需更新。` }, 0);
     }
 
+    let ranNpmCi = false;
+    const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
+    const npmShell = process.platform === "win32";
     try {
       const changed = run("git", ["diff", "--name-only", beforeHead, afterHead], { capture: true })
         .split(/\r?\n/)
         .filter(Boolean);
-      const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
       if (changed.includes("package-lock.json") || changed.includes("package.json")) {
-        run(npmCmd, ["ci"], { capture: quietRun, timeout: 240_000 });
+        ranNpmCi = true;
+        run(npmCmd, ["ci"], { capture: quietRun, timeout: 240_000, shell: npmShell });
       }
-      run(npmCmd, ["run", "build"], { capture: quietRun, timeout: 180_000 });
+      run(npmCmd, ["run", "build"], { capture: quietRun, timeout: 180_000, shell: npmShell });
     } catch (buildErr) {
       let rolledBack = false;
       try {
         run("git", ["reset", "--hard", beforeHead], { capture: true, timeout: 30_000 });
+        if (ranNpmCi) {
+          run(npmCmd, ["ci"], { capture: true, timeout: 240_000, shell: npmShell });
+        }
         rolledBack = true;
       } catch {
         /* 回滚失败时保留原始构建错误 */
@@ -207,6 +223,17 @@ export function main(argv = process.argv.slice(2)) {
   }
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+export function isMainModule(metaUrl, argv1 = process.argv[1]) {
+  if (typeof argv1 !== "string" || !argv1) return false;
+  try {
+    const metaReal = fs.realpathSync(fileURLToPath(metaUrl));
+    const argReal = fs.realpathSync(path.resolve(argv1));
+    return pathToFileURL(metaReal).href === pathToFileURL(argReal).href;
+  } catch {
+    return pathToFileURL(path.resolve(argv1)).href === metaUrl;
+  }
+}
+
+if (isMainModule(import.meta.url, process.argv[1])) {
   main();
 }

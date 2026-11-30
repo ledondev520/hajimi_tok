@@ -11,6 +11,7 @@ import crypto from "node:crypto";
 import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { buildEmptyPeerViewShell, createPeerLedgerStore, findPeerConversationDetail, handlePeerLedgerRoute, mergePeerLedgersIntoSources, mergePeerLedgersIntoSummary } from "./peerMerge.mjs";
+import { createAuthLimiter, createWriteQueue, decodeJsonBody, fetchGcsGeneration, gunzipSafe, parseCookies, readBody, readGcsObject, safeDecodeSegment, writeDiskAtomic, writeGcsObject } from "./peerStore.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 8080);
@@ -91,15 +92,7 @@ const EXPECTED_COOKIE_VAL = crypto
   .update("v1:" + crypto.createHash("sha256").update(VIEW_PASSWORD).digest("hex"))
   .digest("hex");
 
-function parseCookies(req) {
-  const out = {};
-  for (const part of String(req.headers.cookie || "").split(";")) {
-    const idx = part.indexOf("=");
-    if (idx <= 0) continue;
-    out[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim());
-  }
-  return out;
-}
+const authLimiter = createAuthLimiter();
 
 function isAuthed(req) {
   const val = parseCookies(req)[COOKIE_NAME];
@@ -152,70 +145,31 @@ async function getGcpAccessToken() {
   return cachedGcpToken;
 }
 
-function decodeSnapshotBuffer(buf) {
-  const jsonBuf = buf[0] === 0x1f && buf[1] === 0x8b ? zlib.gunzipSync(buf) : buf;
-  return JSON.parse(jsonBuf.toString("utf8"));
-}
-
 async function readSnapshotFromStorage() {
-  if (GCS_BUCKET) {
-    try {
-      const token = await getGcpAccessToken();
-      const url = `https://storage.googleapis.com/storage/v1/b/${encodeURIComponent(GCS_BUCKET)}/o/${encodeURIComponent(GCS_OBJECT)}?alt=media`;
-      const res = await fetch(url, {
-        headers: { Authorization: `Bearer ${token}` },
-        signal: AbortSignal.timeout(15_000),
-      });
-      if (res.status === 404) return null;
-      if (!res.ok) throw new Error(`GCS read HTTP ${res.status}`);
-      return decodeSnapshotBuffer(Buffer.from(await res.arrayBuffer()));
-    } catch (err) {
-      console.error("[mitok-remote] GCS read error:", err.message);
-      return null;
-    }
-  }
+  if (GCS_BUCKET) return readGcsObject({ bucket: GCS_BUCKET, object: GCS_OBJECT, getGcpToken: getGcpAccessToken });
   try {
-    if (!fs.existsSync(SNAPSHOT_FILE)) return null;
-    return decodeSnapshotBuffer(fs.readFileSync(SNAPSHOT_FILE));
+    const buf = fs.readFileSync(SNAPSHOT_FILE);
+    return { ok: true, data: JSON.parse(gunzipSafe(buf).toString("utf8")), generation: null };
   } catch (err) {
+    if (err?.code === "ENOENT") return { ok: true, data: null, generation: null };
     console.error("[mitok-remote] Disk read error:", err.message);
-    return null;
+    return { ok: false, data: null, generation: null };
   }
 }
 
-async function writeSnapshotToStorage(gzBuf) {
+async function writeSnapshotToStorage(gzBuf, expectedGeneration) {
   if (GCS_BUCKET) {
-    try {
-      const token = await getGcpAccessToken();
-      const url = `https://storage.googleapis.com/upload/storage/v1/b/${encodeURIComponent(GCS_BUCKET)}/o?uploadType=media&name=${encodeURIComponent(GCS_OBJECT)}`;
-      const res = await fetch(url, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/gzip" },
-        body: gzBuf,
-        signal: AbortSignal.timeout(12_000),
-      });
-      if (!res.ok) throw new Error(`GCS write HTTP ${res.status}`);
-      return true;
-    } catch (err) {
-      console.error("[mitok-remote] GCS write error:", err.message);
-      return false;
-    }
+    return writeGcsObject({ bucket: GCS_BUCKET, object: GCS_OBJECT, gzBuf, getGcpToken: getGcpAccessToken, expectedGeneration, timeoutMs: 12_000 });
   }
-  try {
-    fs.mkdirSync(path.dirname(SNAPSHOT_FILE), { recursive: true });
-    const tmp = `${SNAPSHOT_FILE}.tmp.${process.pid}.${Date.now()}`;
-    fs.writeFileSync(tmp, gzBuf, { mode: 0o600 });
-    fs.renameSync(tmp, SNAPSHOT_FILE);
-    return true;
-  } catch (err) {
-    console.error("[mitok-remote] Disk write error:", err.message);
-    return false;
-  }
+  return writeDiskAtomic(SNAPSHOT_FILE, gzBuf);
 }
 
 let snapshotCache = null;
 let snapshotLoadedAt = 0;
+let snapshotGeneration = null;
+let snapshotWriteVersion = 0;
 let storageLoadingPromise = null;
+const withSnapshotWriteLock = createWriteQueue();
 
 const peerStore = createPeerLedgerStore({
   gcsBucket: GCS_BUCKET, gcsObject: String(process.env.GCS_PEER_OBJECT || "peer-ledgers.json.gz").trim(),
@@ -224,18 +178,25 @@ const peerStore = createPeerLedgerStore({
   maxDays: Math.max(0, Number(process.env.PEER_MAX_DAYS || 0) || 0),
 });
 
-function refreshSnapshotFromStorage() {
-  if (!storageLoadingPromise) {
-    storageLoadingPromise = readSnapshotFromStorage()
-      .then((loaded) => { if (loaded) { snapshotCache = loaded; snapshotLoadedAt = Date.now(); } return snapshotCache; })
-      .finally(() => { storageLoadingPromise = null; });
-  }
-  return storageLoadingPromise;
+function refreshSnapshotFromStorage(bypassInFlight = false) {
+  if (!bypassInFlight && storageLoadingPromise) return storageLoadingPromise;
+  const startVer = snapshotWriteVersion;
+  const p = readSnapshotFromStorage()
+    .then((res) => {
+      if (res.ok && startVer === snapshotWriteVersion) {
+        if (res.data) { snapshotCache = res.data; snapshotLoadedAt = Date.now(); }
+        if (res.generation != null) snapshotGeneration = res.generation;
+      }
+      return snapshotCache;
+    })
+    .finally(() => { if (storageLoadingPromise === p) storageLoadingPromise = null; });
+  if (!bypassInFlight) storageLoadingPromise = p;
+  return p;
 }
 
 async function getSnapshot(forceRefresh = false) {
   if (!snapshotCache || forceRefresh || (GCS_BUCKET && Date.now() - snapshotLoadedAt > REMOTE_REFRESH_TTL_MS)) {
-    return refreshSnapshotFromStorage();
+    return refreshSnapshotFromStorage(false);
   }
   return snapshotCache;
 }
@@ -245,7 +206,11 @@ function applyViewPatch(prevView, patch) {
   if (patch.mode === "full" && patch.data) return patch.data;
   if (!prevView) return null;
 
-  const next = { ...prevView, ...(patch.fields || {}) };
+  const next = { ...prevView };
+  for (const [k, v] of Object.entries(patch.fields || {})) {
+    if (v === null) delete next[k];
+    else next[k] = v;
+  }
   if (patch.callTimelineDelta) {
     const d = patch.callTimelineDelta;
     if (d.mode === "replace" && Array.isArray(d.nodes)) {
@@ -289,20 +254,26 @@ function applyDeltaSnapshot(prevSnap, payload) {
     nextSummaries[key] = merged;
   }
 
+  let nextSourcesByFilter = prevSnap.sourcesByFilter;
+  if (payload.sourcesByFilter !== undefined || Array.isArray(payload.prunedSourceFilterKeys)) {
+    nextSourcesByFilter = payload.replaceSourcesByFilter ? {} : { ...(prevSnap.sourcesByFilter || {}) };
+    for (const [k, v] of Object.entries(payload.sourcesByFilter || {})) {
+      if (v === null) delete nextSourcesByFilter[k];
+      else nextSourcesByFilter[k] = v;
+    }
+    for (const k of payload.prunedSourceFilterKeys || []) delete nextSourcesByFilter[k];
+  }
+
   const nextSnap = {
     schemaVersion: prevSnap.schemaVersion || 2,
     revision: payload.nextRevision,
     syncedAt: payload.syncedAt || new Date().toISOString(),
     receivedAt: new Date().toISOString(),
     sources: payload.sources ?? prevSnap.sources,
-    sourcesByFilter: payload.sourcesByFilter
-      ? { ...(prevSnap.sourcesByFilter || {}), ...payload.sourcesByFilter }
-      : prevSnap.sourcesByFilter,
-    resets: payload.resets ? { ...prevSnap.resets, ...payload.resets } : prevSnap.resets,
-    calibrations: payload.calibrations
-      ? { ...prevSnap.calibrations, ...payload.calibrations }
-      : prevSnap.calibrations,
-    health: payload.health ? { ...prevSnap.health, ...payload.health } : prevSnap.health,
+    sourcesByFilter: nextSourcesByFilter,
+    resets: payload.resets !== undefined ? payload.resets : prevSnap.resets,
+    calibrations: payload.calibrations !== undefined ? payload.calibrations : prevSnap.calibrations,
+    health: payload.health !== undefined ? payload.health : prevSnap.health,
     summaries: nextSummaries,
   };
   applySyncLabel(nextSnap);
@@ -320,24 +291,6 @@ function applySyncLabel(snap) {
     const v = snap.summaries[key];
     if (v?.health) snap.summaries[key] = { ...v, health: { ...v.health, dataDir: syncLabel } };
   }
-}
-
-function readBody(req) {
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    let total = 0;
-    req.on("data", (chunk) => {
-      total += chunk.length;
-      if (total > MAX_BODY_BYTES) {
-        reject(new Error("BODY_TOO_LARGE"));
-        req.destroy();
-        return;
-      }
-      chunks.push(chunk);
-    });
-    req.on("end", () => resolve(Buffer.concat(chunks)));
-    req.on("error", reject);
-  });
 }
 
 function sendJson(res, status, obj, req = null, extraHeaders = {}) {
@@ -379,7 +332,11 @@ function serveDistFile(rel, cacheControl, res) {
     return;
   }
   const abs = path.resolve(DIST_DIR, rel);
-  if (!abs.startsWith(DIST_DIR + path.sep) || !fs.existsSync(abs)) {
+  let stat = null;
+  if (abs.startsWith(DIST_DIR + path.sep)) {
+    try { stat = fs.statSync(abs); } catch {}
+  }
+  if (!stat?.isFile()) {
     sendJson(res, 404, { error: "Not found" });
     return;
   }
@@ -431,12 +388,16 @@ function filterSummaryInMemory(base, workspace, search, includeArchived, nodeLim
     };
   }
   if (Number.isFinite(nodeLimit) && nodeLimit >= 0 && Array.isArray(out.callTimeline) && out.callTimeline.length > nodeLimit) {
-    const nowBj = new Date(Date.now() + 8 * 3600_000);
-    const bjMidnightMs = Date.UTC(nowBj.getUTCFullYear(), nowBj.getUTCMonth(), nowBj.getUTCDate()) - 8 * 3600_000;
-    const tail = out.callTimeline.slice(-nodeLimit);
-    const tailSet = new Set(tail);
-    const todayHead = out.callTimeline.filter((n) => !tailSet.has(n) && Date.parse(n.timestamp || "") >= bjMidnightMs);
-    out = { ...out, callTimeline: [...todayHead, ...tail] };
+    if (nodeLimit === 0) {
+      out = { ...out, callTimeline: [] };
+    } else {
+      const nowBj = new Date(Date.now() + 8 * 3600_000);
+      const bjMidnightMs = Date.UTC(nowBj.getUTCFullYear(), nowBj.getUTCMonth(), nowBj.getUTCDate()) - 8 * 3600_000;
+      const tail = out.callTimeline.slice(-nodeLimit);
+      const tailSet = new Set(tail);
+      const todayHead = out.callTimeline.filter((n) => !tailSet.has(n) && Date.parse(n.timestamp || "") >= bjMidnightMs);
+      out = { ...out, callTimeline: [...todayHead, ...tail] };
+    }
   }
   return out;
 }
@@ -538,22 +499,31 @@ const server = http.createServer(async (req, res) => {
     }
 
     if ((pathname === "/" || pathname === "/calendar") && req.method === "GET" && url.searchParams.has("k")) {
+      const ip = authLimiter.getIp(req);
+      if (authLimiter.isLimited(ip)) { sendJson(res, 429, { error: "尝试次数过多，请 30 秒后再试" }); return; }
       if (safeEqual(url.searchParams.get("k") || "", VIEW_PASSWORD)) {
+        authLimiter.clear(ip);
         res.writeHead(302, { Location: pathname, "Set-Cookie": buildAuthCookie(req, false), "Cache-Control": "no-store" });
         res.end();
         return;
       }
+      authLimiter.fail(ip);
       sendHtml(res, 401, LOGIN_HTML);
       return;
     }
 
     if (pathname === "/api/login" && req.method === "POST") {
+      const ip = authLimiter.getIp(req);
+      if (authLimiter.isLimited(ip)) { sendJson(res, 429, { error: "尝试次数过多，请 30 秒后再试" }); return; }
+      const rawLogin = await readBody(req, 4096);
       let parsed = {};
-      try { parsed = JSON.parse((await readBody(req)).toString("utf8")); } catch { sendJson(res, 400, { error: "Invalid JSON" }); return; }
+      try { parsed = JSON.parse(rawLogin.toString("utf8")); } catch { sendJson(res, 400, { error: "Invalid JSON" }); return; }
       if (!safeEqual(String(parsed.password || "").trim(), VIEW_PASSWORD)) {
+        authLimiter.fail(ip);
         sendJson(res, 401, { error: "口令不正确" });
         return;
       }
+      authLimiter.clear(ip);
       sendJson(res, 200, { ok: true }, req, { "Set-Cookie": buildAuthCookie(req, false) });
       return;
     }
@@ -564,7 +534,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (await handlePeerLedgerRoute(req, res, pathname, peerStore, {
-      extractToken: extractPushToken, isTokenValid: (t) => safeEqual(t, PUSH_TOKEN), readBody, sendJson,
+      extractToken: extractPushToken, isTokenValid: (t) => safeEqual(t, PUSH_TOKEN), readBody: (r) => readBody(r, MAX_BODY_BYTES), sendJson,
     })) return;
 
     if (pathname === "/api/push" && req.method === "POST") {
@@ -573,56 +543,57 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 401, { error: "Unauthorized" });
         return;
       }
-      const rawBuf = await readBody(req);
+      const rawBuf = await readBody(req, MAX_BODY_BYTES);
       const enc = String(req.headers["content-encoding"] || "").toLowerCase();
       let payload;
       try {
-        payload = JSON.parse((enc === "gzip" ? zlib.gunzipSync(rawBuf) : rawBuf).toString("utf8"));
+        payload = decodeJsonBody(rawBuf, enc);
       } catch {
         sendJson(res, 400, { error: "Invalid JSON payload" });
         return;
       }
 
-      if (payload?.mode === "delta") {
-        const applied = applyDeltaSnapshot(await getSnapshot(false), payload);
-        if (!applied.ok) {
-          sendJson(res, 409, { ok: false, needFull: true, reason: applied.reason, serverRevision: applied.serverRevision || null });
-          return;
-        }
-        snapshotCache = applied.snapshot;
-        snapshotLoadedAt = Date.now();
-        const saved = await writeSnapshotToStorage(zlib.gzipSync(JSON.stringify(snapshotCache), { level: 6 }));
-        sendJson(res, 200, {
-          ok: true,
-          mode: "delta",
-          revision: snapshotCache.revision,
-          patchedViews: Object.keys(payload.viewPatches || {}).length,
-          uploadGzBytes: rawBuf.length,
-          persisted: saved,
-          receivedAt: snapshotCache.receivedAt,
-        });
-        return;
-      }
-
-      if (!payload || typeof payload !== "object" || !payload.summaries) {
+      if (payload?.mode !== "delta" && (!payload || typeof payload !== "object" || !payload.summaries)) {
         sendJson(res, 400, { error: "Invalid full snapshot shape" });
         return;
       }
-      payload.revision = payload.revision || crypto.randomBytes(8).toString("hex");
-      payload.receivedAt = new Date().toISOString();
-      applySyncLabel(payload);
-      snapshotCache = payload;
-      snapshotLoadedAt = Date.now();
-      const saved = await writeSnapshotToStorage(zlib.gzipSync(JSON.stringify(payload), { level: 6 }));
-      sendJson(res, 200, {
-        ok: true,
-        mode: "full",
-        revision: payload.revision,
-        viewCount: Object.keys(payload.summaries).length,
-        uploadGzBytes: rawBuf.length,
-        persisted: saved,
-        receivedAt: payload.receivedAt,
+
+      const pushRes = await withSnapshotWriteLock(async () => {
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          let nextSnap;
+          if (payload?.mode === "delta") {
+            const baseSnap = attempt > 0 ? await refreshSnapshotFromStorage(true) : await getSnapshot(false);
+            const applied = applyDeltaSnapshot(baseSnap, payload);
+            if (!applied.ok) {
+              return { status: 409, body: { ok: false, needFull: true, reason: applied.reason, serverRevision: applied.serverRevision || null } };
+            }
+            nextSnap = applied.snapshot;
+          } else {
+            if (GCS_BUCKET && (snapshotGeneration === null || attempt > 0)) {
+              const meta = await fetchGcsGeneration({ bucket: GCS_BUCKET, object: GCS_OBJECT, getGcpToken: getGcpAccessToken });
+              if (!meta.ok) return { status: 503, body: { ok: false, persisted: false, error: "Storage write failed" } };
+              snapshotGeneration = meta.generation;
+            }
+            nextSnap = { ...payload, revision: payload.revision || crypto.randomBytes(8).toString("hex"), receivedAt: new Date().toISOString() };
+            applySyncLabel(nextSnap);
+          }
+          const writeRes = await writeSnapshotToStorage(zlib.gzipSync(JSON.stringify(nextSnap), { level: 6 }), snapshotGeneration);
+          if (writeRes.preconditionFailed && attempt < 2) continue;
+          if (!writeRes.ok) return { status: 503, body: { ok: false, persisted: false, error: "Storage write failed" } };
+          snapshotWriteVersion += 1;
+          snapshotCache = nextSnap;
+          if (writeRes.generation != null) snapshotGeneration = writeRes.generation;
+          snapshotLoadedAt = Date.now();
+          return {
+            status: 200,
+            body: payload?.mode === "delta"
+              ? { ok: true, mode: "delta", revision: nextSnap.revision, patchedViews: Object.keys(payload.viewPatches || {}).length, uploadGzBytes: rawBuf.length, persisted: true, receivedAt: nextSnap.receivedAt }
+              : { ok: true, mode: "full", revision: nextSnap.revision, viewCount: Object.keys(nextSnap.summaries).length, uploadGzBytes: rawBuf.length, persisted: true, receivedAt: nextSnap.receivedAt },
+          };
+        }
+        return { status: 503, body: { ok: false, persisted: false, error: "Storage write failed" } };
       });
+      sendJson(res, pushRes.status, pushRes.body);
       return;
     }
 
@@ -681,8 +652,9 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       if (req.method === "POST") {
+        const rawCal = await readBody(req, 4096);
         let parsed = {};
-        try { parsed = JSON.parse((await readBody(req)).toString("utf8")); } catch {}
+        try { parsed = JSON.parse(rawCal.toString("utf8")); } catch {}
         if (parsed?.source === "auto") {
           const merged = { ...curEntries };
           const key = typeof parsed.key === "string" ? parsed.key.trim() : "";
@@ -728,9 +700,11 @@ const server = http.createServer(async (req, res) => {
 
       const templateBase =
         snap.summaries[`${sourceParam}|${cycle}|${model}`] ||
+        snap.summaries[`${sourceParam}|${cycle}|`] ||
         snap.summaries[`${sourceParam}|7d|${model}`] ||
         snap.summaries[`${sourceParam}|7d|`] ||
         snap.summaries[`all|${cycle}|${model}`] ||
+        snap.summaries[`all|${cycle}|`] ||
         snap.summaries["all|7d|"];
       if (!templateBase) {
         sendJson(res, 404, { error: "Summary view not found" }, req);
@@ -752,7 +726,8 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathname.startsWith("/api/conversations/") && req.method === "GET") {
-      const convId = decodeURIComponent(pathname.slice("/api/conversations/".length));
+      const convId = safeDecodeSegment(pathname.slice("/api/conversations/".length));
+      if (convId === null) { sendJson(res, 400, { error: "Invalid conversation id" }, req); return; }
       const [snap, peerState] = await Promise.all([getSnapshot(false), peerStore.get(false)]);
       const peerDetail = findPeerConversationDetail(peerState, convId);
       const snapDetail = buildSyntheticConversationDetail(snap, convId, sourceParam);
@@ -765,7 +740,7 @@ const server = http.createServer(async (req, res) => {
     sendJson(res, 404, { error: "Not found" }, req);
   } catch (err) {
     if (err?.message === "BODY_TOO_LARGE") {
-      sendJson(res, 413, { error: "Payload too large" });
+      sendJson(res, 413, { error: "Payload too large" }, null, { Connection: "close" });
       return;
     }
     console.error("[mitok-remote] Request error:", err);

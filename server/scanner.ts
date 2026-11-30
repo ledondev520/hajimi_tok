@@ -662,13 +662,26 @@ export function createTelemetryScanner(
         conversations.push(detail);
       }
 
-      // 4. 清理过期缓存、归并 Swarm/子代理工作区、过滤无调用空壳并回填子代理数与标题
+      // 4. 清理过期缓存、归并 Swarm/子代理工作区、过滤无调用空壳并回填子代理数与标题（浅拷贝工作副本，避免原地修改缓存对象）
       let evicted = false;
       for (const k of cache.keys()) if (!allIds.has(k)) { cache.delete(k); changed = true; evicted = true; }
-      const byId = new Map(conversations.map((c) => [c.conversationId, c]));
-      normalizeConversationWorkspaces(conversations, byId);
-      const activeConversations = filterEmptyConversations(conversations, byId);
+      const working = conversations.map((c) => ({ ...c }));
+      const byId = new Map(working.map((c) => [c.conversationId, c]));
+      normalizeConversationWorkspaces(working, byId);
+      const activeConversations = filterEmptyConversations(working, byId);
       const activeById = new Map(activeConversations.map((c) => [c.conversationId, c]));
+      const resolveAncestorModel = (conv: ConversationDetail): string => {
+        let curId = conv.parentConversationId;
+        const seen = new Set<string>([conv.conversationId]);
+        while (curId && !seen.has(curId)) {
+          seen.add(curId);
+          const anc = activeById.get(curId) ?? byId.get(curId);
+          if (!anc) break;
+          if (anc.primaryModel && anc.primaryModel !== "Unknown Model") return anc.primaryModel;
+          curId = anc.parentConversationId;
+        }
+        return "";
+      };
       const childCounts = new Map<string, number>();
       for (const c of activeConversations) {
         if (c.parentConversationId) {
@@ -678,22 +691,36 @@ export function createTelemetryScanner(
             const roleTag = c.agentName || c.conversationId.slice(0, 8);
             c.title = `${parent.title} · 子代理 (${roleTag})`;
           }
-          // 4.1. 未落库的子代理若缺少模型标记，默认继承父会话主模型（对应 Model: inherit）
-          if (parent && parent.primaryModel && parent.primaryModel !== "Unknown Model") {
+          // 4.1. 未落库的子代理若缺少模型标记，继承祖先主模型并克隆 steps 重算单步与会话成本
+          const inheritedModel = resolveAncestorModel(c);
+          if (inheritedModel) {
+            const needsStepInherit = c.steps.some((s) => !s.modelName || s.modelName === "Unknown Model");
             let inherited = false;
-            for (const s of c.steps) {
-              if (!s.modelName || s.modelName === "Unknown Model") {
-                s.modelName = parent.primaryModel;
-                inherited = true;
-              }
+            if (needsStepInherit) {
+              const rate = matchModelRate(inheritedModel, "", rates);
+              let nextCostUsd = 0, nextSavedUsd = 0;
+              c.steps = c.steps.map((s) => {
+                if (s.modelName && s.modelName !== "Unknown Model") {
+                  nextCostUsd += s.estimatedCostUsd;
+                  nextSavedUsd += s.cacheSavedUsd;
+                  return s;
+                }
+                const { estimatedCostUsd, cacheSavedUsd } = calculateStepCost(s.inputTokens, s.cacheReadTokens, s.outputTokens, rate);
+                nextCostUsd += estimatedCostUsd;
+                nextSavedUsd += cacheSavedUsd;
+                return { ...s, modelName: inheritedModel, estimatedCostUsd, cacheSavedUsd };
+              });
+              c.estimatedCostUsd = nextCostUsd;
+              c.cacheSavedUsd = nextSavedUsd;
+              inherited = true;
             }
             if (c.primaryModel === "Unknown Model") {
-              c.primaryModel = parent.primaryModel;
+              c.primaryModel = inheritedModel;
               inherited = true;
             }
             if (inherited) {
               c.models = [...new Set(c.steps.map((s) => s.modelName).filter(Boolean))];
-              if (c.models.length === 0) c.models = [parent.primaryModel];
+              if (c.models.length === 0) c.models = [inheritedModel];
             }
           }
         }

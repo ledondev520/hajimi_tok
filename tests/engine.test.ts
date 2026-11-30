@@ -8,8 +8,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createTelemetryService, resolveQuotaCycleBlocks } from "../server/aggregator";
+import { computeQuotaCycleWindow } from "../server/quotaCycle";
+import { createTelemetryScanner } from "../server/scanner";
 import { createCalibrationStore, createResetStore, readLiveQuotaSnapshots } from "../server/resetStore";
 import { calculateStepCost, matchModelRate } from "../server/pricing";
 import { concatBytes, decodeGenMetadata, encodeBytesField, encodeStringField, encodeVarintField } from "../server/protobuf";
@@ -751,5 +753,45 @@ describe("AntiGravity Token Engine", () => {
         { estimatedCostUsd: 0, totalTokens: 10 }
       )
     ).toBeNull();
+  });
+
+  it("recomputes inherited subagent cost immutably, keeps idle liveQuota with instant invalidation, and guards DST/invalid timestamps", () => {
+    const mkTmp = (p: string) => { const d = fs.mkdtempSync(path.join(os.tmpdir(), p)); tempDirs.push(d); return d; };
+    const root = mkTmp("agy-fix-test-"), parentId = "aaaaaaaa-0000-0000-0000-000000000001", childId = "bbbbbbbb-0000-0000-0000-000000000002";
+    for (const id of [parentId, childId]) fs.mkdirSync(path.join(root, "brain", id, ".system_generated", "logs"), { recursive: true });
+    const sumDb = new DatabaseSync(path.join(root, "conversation_summaries.db"));
+    sumDb.exec("CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, title text, step_count integer, last_modified_time text, workspace_uris text, status text, agent_name text, parent_conversation_id text, nesting_depth integer);");
+    const ins = sumDb.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
+    ins.run(parentId, "父任务", 1, "2026-11-28T10:00:00Z", '["file:///tmp/ws"]', "done", "", "", 0);
+    ins.run(childId, "", 1, "2026-11-28T10:01:00Z", '["file:///tmp/ws"]', "done", "sub", parentId, 1);
+    const parentJsonl = path.join(root, "brain", parentId, ".system_generated", "logs", "transcript.jsonl");
+    const writeParent = (m: string) => fs.writeFileSync(parentJsonl, `${JSON.stringify({ step_index: 0, type: "USER_INPUT", created_at: "2026-11-28T10:00:00Z", content: `changed setting \`Model Selection\` from None to ${m}.` })}\n${JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", created_at: "2026-11-28T10:00:10Z", input_tokens: 1000, cache_read_tokens: 0, output_tokens: 100 })}`);
+    writeParent("Claude Opus 5.5 (Medium)");
+    fs.writeFileSync(path.join(root, "brain", childId, ".system_generated", "logs", "transcript.jsonl"), JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", created_at: "2026-11-28T10:01:00Z", input_tokens: 100_000, cache_read_tokens: 0, output_tokens: 10_000 }));
+    const scanner = createTelemetryScanner(root, undefined, null);
+    const c1 = scanner.scan(false).conversations.find((c) => c.conversationId === childId)!;
+    expect(c1.primaryModel).toBe("Claude Opus 5.5 (Medium)");
+    expect(c1.estimatedCostUsd).toBeCloseTo(0.6, 6);
+    sumDb.prepare("UPDATE conversation_summaries SET title = '新父任务' WHERE conversation_id = ?").run(parentId);
+    sumDb.close();
+    writeParent("Claude Fable 5");
+    const nowSpy = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 5000);
+    try {
+      const c2 = scanner.scan(false).conversations.find((c) => c.conversationId === childId)!;
+      expect(c2).toMatchObject({ title: "新父任务 · 子代理 (sub)", primaryModel: "Claude Fable 5" });
+      expect(c2.estimatedCostUsd).toBeCloseTo(1.5, 6);
+    } finally { nowSpy.mockRestore(); }
+    const emptyDir = mkTmp("agy-idle-live-"), livePath = path.join(emptyDir, "live-quota.json"), nowMs = Date.parse("2026-11-28T12:00:00.000Z");
+    const writeLive = (pct: number) => fs.writeFileSync(livePath, JSON.stringify({ updatedAt: "2026-11-28T11:55:00.000Z", pools: { "pool:gemini": { remainingPct: pct, resetTime: "2026-12-05T12:00:00.000Z", updatedAt: "2026-11-28T11:55:00.000Z" } } }));
+    writeLive(100);
+    const idleSvc = createTelemetryService(emptyDir, undefined, { isolated: true, liveQuotaPath: livePath });
+    expect(idleSvc.getSummary({ cycle: "7d", model: "pool:gemini", nowMs }).liveQuota?.["pool:gemini"]).toMatchObject({ remainingPct: 100, poolCostUsdAtSample: 0, poolTokensAtSample: 0 });
+    writeLive(88.5);
+    fs.utimesSync(livePath, new Date(nowMs + 2000), new Date(nowMs + 2000));
+    expect(idleSvc.getSummary({ cycle: "7d", model: "pool:gemini", nowMs }).liveQuota?.["pool:gemini"]?.remainingPct).toBe(88.5);
+    const d = new Date(nowMs);
+    expect(computeQuotaCycleWindow([], "", "today", undefined, nowMs, false).quotaWindow.windowEnd).toBe(new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).toISOString());
+    const badRes = createTelemetryService(undefined, undefined, { isolated: true, scanner: { scan: () => ({ conversations: [{ ...c1, steps: [{ ...c1.steps[0], timestamp: "invalid-date" }] }], health: { dataDir: "", exists: true, summaryDbAvailable: false, conversationDbCount: 1, transcriptCount: 0, sqliteReadMode: "none", scanDurationMs: 0, scannedAt: "", warnings: [] }, version: 1 }) } }).getSummary({ cycle: "all", nowMs });
+    expect([badRes.totals.todayTotalTokens, badRes.dailyTrend.length]).toEqual([0, 0]);
   });
 });

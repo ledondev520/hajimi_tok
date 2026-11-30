@@ -1,9 +1,12 @@
 /**
- * Input: ./scanner、./pricing、./quotaCycle 与 ../src/types/telemetry 类型契约。
+ * Input: node:fs/os/path、./scanner、./pricing、./quotaCycle 与 ../src/types/telemetry 类型契约。
  * Output: 导出 createTelemetryService() 及配额池匹配与周期切分重导出，实现 TelemetryProvider。
  * Pos: 服务端聚合计算层，衔接底层增量扫描器、配额周期引擎与上层 HTTP API / CLI。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type {
   CallNodePoint,
   ConversationDetail,
@@ -43,20 +46,26 @@ export { matchesModelQuery, resolveQuotaCycleBlocks };
 const MAX_CALL_TIMELINE_NODES = 5000; // 折线图返回的调用节点上限，确保几千轮长程工作也能完整查看全量节点曲线
 const RAW_TTL_CACHE = new WeakMap<StepUsageRecord[], ReturnType<typeof analyzeStepCacheTtl>>(); // 按会话原始步骤引用缓存 TTL 解析结果
 
-const BUCKET_KEY_CACHE = new Map<number, { dayKey: string; dayLabel: string }>(); // 半小时槽 -> 本地日桶键缓存（消除数万步重复 new Date 分配）
+const BUCKET_KEY_CACHE = new Map<number, { dayKey: string; dayLabel: string }>(); // 15 分钟槽 -> 本地日桶键缓存（兼容 15/45 分钟偏移时区）
+
+/** 读取 live-quota.json 的轻量文件指纹（mtimeMs:size:ino），缺失返回 "0" */
+function getLiveQuotaFileSig(customPath?: string): string {
+  const p = customPath || process.env.AGY_LIVE_QUOTA_FILE?.trim() || path.join(os.homedir(), ".hamiji-sta", "live-quota.json");
+  try { const st = fs.statSync(p); return `${st.mtimeMs}:${st.size}:${st.ino}`; } catch { return "0"; }
+}
 
 /**
- * 职责：将毫秒时间戳转换为本地时区的 YYYY-MM-DD 日期键（带半小时槽缓存，兼容半小时偏移时区）。
- * 参数：tsMs — 毫秒时间戳（无效时回退当前时刻）。
- * 返回值：{ dayKey, dayLabel }。
+ * 职责：将毫秒时间戳转换为本地时区的 YYYY-MM-DD 日期键（15 分钟槽缓存，无效时间戳返回 null 不回退今日）。
+ * 参数：tsMs — 毫秒时间戳。
+ * 返回值：{ dayKey, dayLabel } 或 null。
  */
-function toLocalBucketKeys(tsMs: number): { dayKey: string; dayLabel: string } {
-  const safeMs = Number.isFinite(tsMs) && tsMs > 0 ? tsMs : Date.now();
-  const slot = Math.floor(safeMs / 1_800_000);
+function toLocalBucketKeys(tsMs: number): { dayKey: string; dayLabel: string } | null {
+  if (!Number.isFinite(tsMs) || tsMs <= 0) return null;
+  const slot = Math.floor(tsMs / 900_000);
   const hit = BUCKET_KEY_CACHE.get(slot);
   if (hit) return hit;
 
-  const valid = new Date(safeMs);
+  const valid = new Date(tsMs);
   const pad = (n: number) => String(n).padStart(2, "0");
   const mm = pad(valid.getMonth() + 1);
   const dd = pad(valid.getDate());
@@ -251,6 +260,7 @@ export function createTelemetryService(
       const modelQuery = options.model?.trim() || "";
       const registeredResets = resetStore ? resetStore.list() : [];
       const resetsSig = registeredResets.map((r) => `${r.timestamp}:${r.pool}`).join(",");
+      const liveQuotaSig = !isolated || serviceOpts.liveQuotaPath ? getLiveQuotaFileSig(serviceOpts.liveQuotaPath) : "";
       const cacheKey = JSON.stringify([
         cycleMode,
         options.days ?? 0,
@@ -261,6 +271,7 @@ export function createTelemetryService(
         options.nodeLimit ?? -1,
         options.nowMs ?? 0,
         resetsSig,
+        liveQuotaSig,
       ]);
       if (!options.forceRefresh) {
         const cached = summaryCache.get(cacheKey);
@@ -348,7 +359,7 @@ export function createTelemetryService(
         step: StepUsageRecord;
         tsMs: number;
       }> = [];
-      const todayKey = toLocalBucketKeys(nowMs).dayKey;
+      const todayKey = toLocalBucketKeys(nowMs)?.dayKey ?? "";
       const dayMap = new Map<string, UsageTimeBucket>();
       const modelAgg = new Map<
         string,
@@ -431,40 +442,41 @@ export function createTelemetryService(
             step: s,
             tsMs: safeTsMs,
           });
-          const bk = toLocalBucketKeys(safeTsMs);
-          if (bk.dayKey === todayKey) {
-            todayTotalTokens += s.totalTokens;
-            todayEstimatedCostUsd += s.estimatedCostUsd;
-          }
-
           const mk = s.modelName || "Unknown Model";
-          const b = dayMap.get(bk.dayKey) ?? {
-            bucketKey: bk.dayKey, label: bk.dayLabel, callCount: 0, inputTokens: 0, cacheReadTokens: 0,
-            outputTokens: 0, thinkingTokens: 0, totalTokens: 0, estimatedCostUsd: 0, models: [],
-          };
-          b.callCount++;
-          b.inputTokens += s.inputTokens;
-          b.cacheReadTokens += s.cacheReadTokens;
-          b.outputTokens += s.outputTokens;
-          b.thinkingTokens += s.thinkingTokens;
-          b.totalTokens += s.totalTokens;
-          b.estimatedCostUsd += s.estimatedCostUsd;
-          const bmList = b.models ?? (b.models = []);
-          let bm = bmList.find((m) => m.modelName === mk);
-          if (!bm) {
-            bm = {
-              modelName: mk, modelId: s.modelId || mk, callCount: 0,
-              inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, totalTokens: 0, estimatedCostUsd: 0,
+          const bk = toLocalBucketKeys(safeTsMs);
+          if (bk) {
+            if (todayKey && bk.dayKey === todayKey) {
+              todayTotalTokens += s.totalTokens;
+              todayEstimatedCostUsd += s.estimatedCostUsd;
+            }
+            const b = dayMap.get(bk.dayKey) ?? {
+              bucketKey: bk.dayKey, label: bk.dayLabel, callCount: 0, inputTokens: 0, cacheReadTokens: 0,
+              outputTokens: 0, thinkingTokens: 0, totalTokens: 0, estimatedCostUsd: 0, models: [],
             };
-            bmList.push(bm);
+            b.callCount++;
+            b.inputTokens += s.inputTokens;
+            b.cacheReadTokens += s.cacheReadTokens;
+            b.outputTokens += s.outputTokens;
+            b.thinkingTokens += s.thinkingTokens;
+            b.totalTokens += s.totalTokens;
+            b.estimatedCostUsd += s.estimatedCostUsd;
+            const bmList = b.models ?? (b.models = []);
+            let bm = bmList.find((m) => m.modelName === mk);
+            if (!bm) {
+              bm = {
+                modelName: mk, modelId: s.modelId || mk, callCount: 0,
+                inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, totalTokens: 0, estimatedCostUsd: 0,
+              };
+              bmList.push(bm);
+            }
+            bm.callCount++;
+            bm.inputTokens += s.inputTokens;
+            bm.cacheReadTokens += s.cacheReadTokens;
+            bm.outputTokens += s.outputTokens;
+            bm.totalTokens += s.totalTokens;
+            bm.estimatedCostUsd += s.estimatedCostUsd;
+            dayMap.set(bk.dayKey, b);
           }
-          bm.callCount++;
-          bm.inputTokens += s.inputTokens;
-          bm.cacheReadTokens += s.cacheReadTokens;
-          bm.outputTokens += s.outputTokens;
-          bm.totalTokens += s.totalTokens;
-          bm.estimatedCostUsd += s.estimatedCostUsd;
-          dayMap.set(bk.dayKey, b);
           const mItem = modelAgg.get(mk) ?? {
             modelName: mk, modelId: s.modelId || mk, conversationCount: 0, callCount: 0,
             inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, thinkingTokens: 0, responseTokens: 0,
@@ -629,37 +641,37 @@ export function createTelemetryService(
         const liveMs = Date.parse(snap.updatedAt);
         if (!Number.isFinite(liveMs) || liveMs <= 0) continue;
         const poolWin = computeQuotaCycleWindow(
-          allDetails,
-          poolKey,
-          "7d",
-          undefined,
-          nowMs,
-          useEnvAnchors,
-          registeredResets
+          allDetails, poolKey, "7d", undefined, nowMs, useEnvAnchors, registeredResets
         ).quotaWindow;
+        const resetMs = snap.resetTime ? Date.parse(snap.resetTime) : Number.NaN;
+        if (poolWin.isIdleReset) {
+          if (Number.isFinite(resetMs) && resetMs > nowMs) {
+            liveQuota[poolKey] = { ...snap, windowStart: "", poolCostUsdAtSample: 0, poolTokensAtSample: 0 };
+          }
+          continue;
+        }
         const winStartMs = poolWin.windowStart ? Date.parse(poolWin.windowStart) : 0;
         const winEndMs = poolWin.windowEnd ? Date.parse(poolWin.windowEnd) : 0;
-        if (!poolWin.windowStart || winStartMs <= 0 || winEndMs <= winStartMs) continue;
-        if (liveMs < winStartMs || liveMs >= winEndMs) continue;
-        let poolCostUsdAtSample = 0;
-        let poolTokensAtSample = 0;
+        if (!poolWin.windowStart || winStartMs <= 0 || winEndMs <= winStartMs || liveMs >= winEndMs) continue;
+        if (liveMs < winStartMs) {
+          const nearStart = winStartMs - liveMs <= 15 * 60_000;
+          if (nearStart && Number.isFinite(resetMs) && resetMs >= winEndMs - 15 * 60_000 && resetMs > nowMs) {
+            liveQuota[poolKey] = { ...snap, windowStart: poolWin.windowStart, poolCostUsdAtSample: 0, poolTokensAtSample: 0 };
+          }
+          continue;
+        }
+        let poolCostUsdAtSample = 0, poolTokensAtSample = 0;
         for (const c of allDetails) {
           const tsList = getStepsTimestampMs(c.steps);
           for (let i = 0; i < c.steps.length; i++) {
-            const st = c.steps[i];
-            const stMs = tsList[i];
+            const st = c.steps[i], stMs = tsList[i];
             if (stMs < winStartMs || stMs > liveMs) continue;
             if (!matchesModelQuery(st.modelName, st.modelId, poolKey)) continue;
             poolCostUsdAtSample += st.estimatedCostUsd;
             poolTokensAtSample += st.totalTokens;
           }
         }
-        liveQuota[poolKey] = {
-          ...snap,
-          windowStart: poolWin.windowStart,
-          poolCostUsdAtSample,
-          poolTokensAtSample,
-        };
+        liveQuota[poolKey] = { ...snap, windowStart: poolWin.windowStart, poolCostUsdAtSample, poolTokensAtSample };
       }
       const payload: DashboardSummaryPayload = {
         health,

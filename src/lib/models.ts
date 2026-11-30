@@ -1,24 +1,23 @@
 /**
  * Input: 原始模型名称与模型 ID 字符串。
- * Output: 导出统一的模型池判定（Claude / Gemini / 其他）、模型过滤匹配、紧凑短名与固定视觉配色解析器。
+ * Output: 导出统一的模型池判定（Claude / Gemini / 其他）、模型过滤匹配、紧凑短名与顶栏配额池快捷项生成器 buildModelShortcuts。
  * Pos: 前后端共用的模型家族与配额池唯一真源（src/lib/models.ts），消除服务端与前端多处重复正则与漂移风险。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 
 export type ModelPoolKind = "claude" | "gemini" | "other";
 
-export interface ModelSeriesStyle {
-  familyKey: string;
-  shortLabel: string;
-  color: string;
-  poolTokens: number;
-  avgTps: number;
-  avgCacheHitRate?: number;
+/** 顶栏配额池快捷切换项结构 */
+export interface ModelShortcutItem {
+  tabValue: string; // Tabs 唯一值
+  modelQuery: string; // 传给 /api/summary?model= 的配额池标识（如 pool:claude / pool:gemini）
+  label: string; // 顶栏紧凑展示名称（如 Claude 池 / Gemini 池）
+  tooltip: string; // 悬停说明当前池涵盖的具体模型列表
+  hotkey: string; // 数字快捷键（1~9）
 }
 
-const FALLBACK_COLORS = ["#6366f1", "#0ea5e9", "#14b8a6", "#f97316"];
-const CLAUDE_TOKENS = ["claude", "opus", "sonnet", "haiku", "anthropic"];
-const GEMINI_TOKENS = ["gemini", "argon", "carbon", "neon", "hydrogen", "flash"];
+const CLAUDE_TOKENS = ["claude", "anthropic", "opus", "sonnet", "haiku", "fable"];
+const GEMINI_TOKENS = ["gemini", "argon", "carbon", "neon", "hydrogen", "lithium", "pro", "flash"];
 
 /** 剥离模型名称末尾的推理档位括号后缀（如 "(High)"、"(Medium)"） */
 export function stripModelReasoningSuffix(modelName: string): string {
@@ -48,53 +47,81 @@ export function matchesModelQuery(modelName: string, modelId: string, query: str
   return hay.includes(needle);
 }
 
-/** 提取紧凑模型短名（去代际前缀与推理档位后缀） */
+/** 提取紧凑模型短名（去代际前缀与推理档位后缀，连字符 ID 与展示名对齐） */
 export function formatCompactModelName(modelName: string): string {
   const base = stripModelReasoningSuffix(modelName);
   const lower = base.toLowerCase();
-  if (lower.includes("opus") || lower.includes("sonnet") || lower.includes("haiku")) {
-    return base.replace(/^claude\s+/i, "").trim();
+  if (
+    lower.includes("opus") ||
+    lower.includes("sonnet") ||
+    lower.includes("haiku") ||
+    lower.includes("fable")
+  ) {
+    return base.replace(/^claude[\s-]+/i, "").trim();
   }
   if (resolveModelPool(lower) === "gemini") {
     return lower.includes("flash")
       ? "Flash"
-      : base.replace(/^gemini\s+\d+(?:\.\d+)?\s+/i, "").trim() || base;
+      : base
+          .replace(/^gemini[\s-]+\d+(?:\.\d+)?[\s-]+/i, "")
+          .replace(/[-_]+/g, " ")
+          .replace(/\b([a-z])/g, (m) => m.toUpperCase())
+          .trim() || base;
   }
   return base || "Unknown";
 }
 
-/** 将原始模型全称提炼为去前缀紧凑家族键、图例短名与高辨识度固定色值 */
-export function resolveModelStyle(modelName: string, fallbackIndex = 0): ModelSeriesStyle {
-  const base = stripModelReasoningSuffix(modelName);
-  const lower = base.toLowerCase();
-  const shortLabel = formatCompactModelName(modelName);
+/**
+ * 职责：按 AntiGravity 配额池规则生成顶栏快捷切换项，将 Opus / Sonnet / Fable 等归入同一「Claude 池」，Gemini 全系归入独立「Gemini 池」。
+ * 参数：availableModels — 服务端扫描出的本机全部已出现模型名称数组。
+ * 返回值：配额池快捷切换项数组。
+ */
+export function buildModelShortcuts(availableModels: string[]): ModelShortcutItem[] {
+  const claudeModels = new Set<string>();
+  const geminiModels = new Set<string>();
+  const otherFamilies = new Map<string, string>();
 
-  if (lower.includes("opus")) {
-    return { familyKey: shortLabel.toLowerCase(), shortLabel, color: "#8b5cf6", poolTokens: 0, avgTps: 0 };
+  for (const raw of availableModels) {
+    const base = stripModelReasoningSuffix(raw);
+    const lower = base.toLowerCase();
+    if (!base || lower === "unknown model" || lower.includes("gpt-oss")) continue;
+
+    const pool = resolveModelPool(lower);
+    if (pool === "claude") {
+      claudeModels.add(base.replace(/^claude\s+/i, "").trim());
+    } else if (pool === "gemini") {
+      geminiModels.add(base);
+    } else if (!otherFamilies.has(lower)) {
+      otherFamilies.set(lower, base);
+    }
   }
-  if (lower.includes("sonnet")) {
-    return { familyKey: shortLabel.toLowerCase(), shortLabel, color: "#f59e0b", poolTokens: 0, avgTps: 0 };
+
+  const claudeDesc =
+    claudeModels.size > 0
+      ? `同池共享配额（当前已含：${[...claudeModels].join("、")}；新增 Sonnet / Opus 自动归入本页）`
+      : "Claude 系列共享配额池（Opus 5.5 / Sonnet 5.5 等自动归入本页）";
+  const geminiDesc =
+    geminiModels.size > 0
+      ? `Gemini 系列独立配额池（当前已含：${[...geminiModels].join("、")}）`
+      : "Gemini 全系列独立配额池";
+
+  const items: ModelShortcutItem[] = [
+    { tabValue: "all", modelQuery: "", label: "全部", tooltip: "汇总全部配额池的总体消耗", hotkey: "1" },
+    { tabValue: "pool:claude", modelQuery: "pool:claude", label: "Claude 池", tooltip: claudeDesc, hotkey: "2" },
+    { tabValue: "pool:gemini", modelQuery: "pool:gemini", label: "Gemini 池", tooltip: geminiDesc, hotkey: "3" },
+  ];
+
+  let nextKey = 4;
+  for (const [query, label] of otherFamilies.entries()) {
+    items.push({
+      tabValue: query,
+      modelQuery: query,
+      label,
+      tooltip: `${label} 独立模型统计`,
+      hotkey: nextKey <= 9 ? String(nextKey) : "",
+    });
+    nextKey += 1;
   }
-  if (lower.includes("haiku")) {
-    return { familyKey: shortLabel.toLowerCase(), shortLabel, color: "#ec4899", poolTokens: 0, avgTps: 0 };
-  }
-  if (resolveModelPool(lower) === "gemini") {
-    const color = lower.includes("carbon")
-      ? "#0ea5e9"
-      : lower.includes("argon")
-        ? "#10b981"
-        : lower.includes("neon")
-          ? "#14b8a6"
-          : lower.includes("hydrogen")
-            ? "#6366f1"
-            : "#06b6d4";
-    return { familyKey: shortLabel.toLowerCase(), shortLabel, color, poolTokens: 0, avgTps: 0 };
-  }
-  return {
-    familyKey: lower || "unknown",
-    shortLabel: base || "Unknown",
-    color: FALLBACK_COLORS[fallbackIndex % FALLBACK_COLORS.length],
-    poolTokens: 0,
-    avgTps: 0,
-  };
+
+  return items;
 }

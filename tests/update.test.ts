@@ -8,6 +8,7 @@ import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 
 const UPDATE_SCRIPT = path.resolve(import.meta.dirname, "../scripts/update.mjs");
@@ -273,11 +274,12 @@ describe("lean scripts/update.mjs & scripts/service.mjs", () => {
     expect(fs.readFileSync(hookMarker, "utf8")).toBe(`${sb.workDir}|git-pull`);
   }, 20_000);
 
-  it("rolls back HEAD to beforeHead automatically when build fails during update", async () => {
+  it("rolls back HEAD and re-runs npm ci when build fails after dependency update", async () => {
     const sb = createSandbox();
     const beforeHead = gitIn(sb.workDir, ["rev-parse", "HEAD"]);
 
     fs.writeFileSync(path.join(sb.seedDir, "app.txt"), "broken-v5\n", "utf8");
+    fs.writeFileSync(path.join(sb.seedDir, "package-lock.json"), '{"lockfileVersion":3,"v":5}\n', "utf8");
     gitIn(sb.seedDir, ["add", "."]);
     gitIn(sb.seedDir, ["commit", "-m", "broken v5"]);
     gitIn(sb.seedDir, ["push", "origin", "master"]);
@@ -289,6 +291,8 @@ describe("lean scripts/update.mjs & scripts/service.mjs", () => {
     expect(JSON.parse(failRes.stdout.trim())).toMatchObject({ ok: false, updated: false, rolledBack: true });
     expect(gitIn(sb.workDir, ["rev-parse", "HEAD"])).toBe(beforeHead);
     expect(fs.readFileSync(path.join(sb.workDir, "app.txt"), "utf8")).toBe("v1\n");
+    const ciCalls = readCalls(sb.callLogPath).filter((c) => c.cmd === "npm" && c.args[0] === "ci");
+    expect(ciCalls).toHaveLength(2);
 
     // 构建恢复正常后下一轮可正常拉取更新
     const recoverRes = await runScript(UPDATE_SCRIPT, sb, ["--silent", "--no-restart", "--json"]);
@@ -296,6 +300,26 @@ describe("lean scripts/update.mjs & scripts/service.mjs", () => {
     expect(JSON.parse(recoverRes.stdout.trim())).toMatchObject({ ok: true, updated: true });
     expect(fs.readFileSync(path.join(sb.workDir, "app.txt"), "utf8")).toBe("broken-v5\n");
   }, 20_000);
+
+  it("detects main module entry accurately across spaces, non-ASCII paths, and symlinks", async () => {
+    const mod = (await import(pathToFileURL(UPDATE_SCRIPT).href)) as {
+      isMainModule: (metaUrl: string, argv1?: string) => boolean;
+    };
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "hajimi update 中文-"));
+    tempDirs.push(base);
+    const realScript = path.join(base, "my script.mjs");
+    const linkScript = path.join(base, "link-script.mjs");
+    const otherScript = path.join(base, "other.mjs");
+    fs.writeFileSync(realScript, "// stub\n", "utf8");
+    fs.writeFileSync(otherScript, "// other\n", "utf8");
+    fs.symlinkSync(realScript, linkScript);
+
+    const metaUrl = pathToFileURL(realScript).href;
+    expect(mod.isMainModule(metaUrl, realScript)).toBe(true);
+    expect(mod.isMainModule(metaUrl, linkScript)).toBe(true);
+    expect(mod.isMainModule(metaUrl, otherScript)).toBe(false);
+    expect(mod.isMainModule(metaUrl, undefined)).toBe(false);
+  });
 
   it.skipIf(process.platform !== "darwin")(
     "manages com.hamiji.sta plist: injects PATH/HOME, migrates legacy plist, recovers on bootstrap failure, and guards stop",

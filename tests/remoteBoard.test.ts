@@ -1,6 +1,6 @@
 /**
- * Input: vitest、node:child_process、node:fs、node:os、node:path、node:zlib 与 deploy/remote-board/server.mjs。
- * Output: 端到端验证远程看板服务端的静态 Logo 公开访问、口令门禁、全量/增量 gzip 推送、本地磁盘持久化与重启恢复。
+ * Input: vitest、node:child_process、node:fs、node:os、node:path、node:zlib 与 deploy/remote-board/{server,peerMerge,peerStore}.mjs。
+ * Output: 端到端与单元测试验证远程看板口令门禁、限流、大包/畸形参数防护、GCS 乐观锁重试/失败回滚、增量删除语义、副机云端直合边界与磁盘持久化恢复。
  * Pos: GCP Cloud Run / 自有 VPS 通用远程看板服务端集成测试（tests/remoteBoard.test.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -11,10 +11,12 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import zlib from "node:zlib";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createPeerLedgerScanner, hashAccountEmail, sanitizeConversationForPeer, writePeerLedgersToDir } from "../server/peerLedger";
 
 const SERVER_SCRIPT = path.resolve(process.cwd(), "deploy", "remote-board", "server.mjs");
+const PEER_MERGE_URL = pathToFileURL(path.resolve(process.cwd(), "deploy", "remote-board", "peerMerge.mjs")).href;
+const PEER_STORE_URL = pathToFileURL(path.resolve(process.cwd(), "deploy", "remote-board", "peerStore.mjs")).href;
 
 async function getFreePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -47,6 +49,7 @@ const activeProcs: ChildProcess[] = [];
 const tempDirs: string[] = [];
 
 afterEach(async () => {
+  vi.unstubAllGlobals();
   while (activeProcs.length > 0) {
     const proc = activeProcs.pop();
     if (proc && proc.exitCode === null) {
@@ -515,5 +518,274 @@ describe("deploy/remote-board/server.mjs (VPS disk persistence mode)", () => {
     expect(xml).toContain("<string>https://mitok.example.com/?a=1&amp;b=2</string>");
     expect(() => mod.buildIosShortcutPlistXml("javascript:alert(1)")).toThrow(/仅支持 http\/https/);
     expect(() => mod.buildIosShortcutPlistXml("not-a-url")).toThrow(/无效/);
+  });
+
+  it("peerMerge handles idle 7d vs prev-7d, pool:gemini exclusion, step dedup, and empty peer shell liveQuota", async () => {
+    const pm = (await import(PEER_MERGE_URL)) as {
+      buildEmptyPeerViewShell: (t: Record<string, unknown>, s: unknown[], l: string) => Record<string, unknown>;
+      mergePeerLedgersIntoSummary: (b: Record<string, unknown>, p: Record<string, unknown>, o?: Record<string, unknown>) => Record<string, unknown>;
+    };
+    const nowMs = Date.parse("2026-11-30T12:00:00.000Z");
+    const makeStep = (idx: number, ts: string, modelName: string, modelId: string, tokens: number) => ({
+      callIndex: idx, stepIndex: idx + 1, timestamp: ts, modelName, modelId,
+      inputTokens: tokens, cacheReadTokens: 0, outputTokens: 0, thinkingTokens: 0, responseTokens: 0,
+      totalTokens: tokens, estimatedCostUsd: 0.1, cacheSavedUsd: 0, latencyMs: 100, ttftMs: 20,
+    });
+    const peerState = {
+      peers: {
+        mac2: {
+          peerId: "mac2", label: "Mac2", syncedAt: "2026-11-30T11:50:00.000Z",
+          accounts: [{
+            sourceId: "native", label: "副机",
+            liveQuota: { "pool:claude": { remainingPct: 82, updatedAt: "2026-11-30T11:50:00.000Z" } },
+            conversations: [{
+              conversationId: "p-conv", title: "Peer Conv", workspaceName: "ws2",
+              lastModifiedAt: "2026-11-30T11:00:00.000Z", callCount: 4, totalTokens: 4000,
+              steps: [
+                makeStep(0, "2026-11-20T00:00:00.000Z", "Gemini 4 Lithium", "gemini-4-lithium", 1000), // >7d ago
+                makeStep(1, "2026-11-30T10:00:00.000Z", "Gemini 4 Lithium", "gemini-4-lithium", 1000), // in 7d
+                makeStep(2, "2026-11-30T10:30:00.000Z", "GPT-5 Turbo", "gpt-5", 1000), // other model
+                makeStep(3, "2026-11-30T12:00:00.000Z", "Claude Fable", "claude-fable", 1000), // == nowMs (excluded by half-open)
+              ],
+            }],
+          }],
+        },
+      },
+    };
+    const emptyBase = (mode: string, isIdleReset = false) => ({
+      quotaWindow: { mode, label: mode, windowStart: "", windowEnd: "", isIdleReset, active5hTokens: 50, active7dTokens: 99 },
+      liveQuota: { "pool:gemini": { remainingPct: 10, updatedAt: "2026-11-30T00:00:00.000Z" } },
+      totals: { conversationCount: 0, subagentCount: 0, callCount: 0, inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, thinkingTokens: 0, responseTokens: 0, totalTokens: 0, estimatedCostUsd: 0, cacheSavedUsd: 0, todayTotalTokens: 0, todayEstimatedCostUsd: 0 },
+      byModel: [], byWorkspace: [], dailyTrend: [], conversations: [], callTimeline: [], sources: [],
+    });
+
+    // 1) Idle 7d bounds to [nowMs-7d, nowMs) and flips isIdleReset=false; pool:gemini excludes GPT-5 & Claude
+    const idle7d = pm.mergePeerLedgersIntoSummary(emptyBase("7d", true), peerState, { nowMs, model: "pool:gemini" }) as {
+      totals: { totalTokens: number; callCount: number }; quotaWindow: { isIdleReset: boolean };
+    };
+    expect(idle7d.totals.totalTokens).toBe(1000);
+    expect(idle7d.totals.callCount).toBe(1);
+    expect(idle7d.quotaWindow.isIdleReset).toBe(false);
+
+    // 2) Historical prev-7d / window:... with empty windowStart/End skips peer steps
+    const prev7d = pm.mergePeerLedgersIntoSummary(emptyBase("prev-7d"), peerState, { nowMs }) as { totals: { totalTokens: number } };
+    expect(prev7d.totals.totalTokens).toBe(0);
+
+    // 3) buildEmptyPeerViewShell strips home liveQuota & zeroes active5h/7dTokens; merge lazily creates liveQuota
+    const shell = pm.buildEmptyPeerViewShell(emptyBase("7d", true), [], "sync") as {
+      liveQuota?: unknown; quotaWindow: { active5hTokens: number; active7dTokens: number };
+    };
+    expect(shell.liveQuota).toBeUndefined();
+    expect(shell.quotaWindow.active5hTokens).toBe(0);
+    expect(shell.quotaWindow.active7dTokens).toBe(0);
+    const peerOnly = pm.mergePeerLedgersIntoSummary(shell, peerState, { nowMs, sourceParam: "peer:mac2:native" }) as {
+      liveQuota?: Record<string, { remainingPct: number }>;
+    };
+    expect(peerOnly.liveQuota?.["pool:claude"]?.remainingPct).toBe(82);
+    expect(peerOnly.liveQuota?.["pool:gemini"]).toBeUndefined();
+
+    // 4) Incremental dedup by (callIndex, timestamp) avoids double-counting & updates byModel/byWorkspace conversationCount
+    const baseExisting = {
+      quotaWindow: { mode: "all", windowStart: "", windowEnd: "" },
+      totals: { conversationCount: 1, callCount: 2, inputTokens: 2000, cacheReadTokens: 0, outputTokens: 0, totalTokens: 2000, estimatedCostUsd: 0.2 },
+      byModel: [{ modelName: "Gemini 4 Pro", modelId: "gemini-4-pro", conversationCount: 1, callCount: 2, inputTokens: 2000, cacheReadTokens: 0, outputTokens: 0, thinkingTokens: 0, responseTokens: 0, totalTokens: 2000, estimatedCostUsd: 0.2, cacheSavedUsd: 0 }],
+      byWorkspace: [{ workspaceName: "wsA", workspacePath: "", conversationCount: 1, subagentCount: 0, callCount: 2, inputTokens: 2000, cacheReadTokens: 0, outputTokens: 0, totalTokens: 2000, estimatedCostUsd: 0.2, lastActiveAt: "2026-11-30T10:02:00.000Z" }],
+      dailyTrend: [], sources: [],
+      conversations: [{ conversationId: "c-inc", title: "Inc", workspaceName: "wsA", models: ["Gemini 4 Pro"], primaryModel: "Gemini 4 Pro", callCount: 2, totalTokens: 2000, lastModifiedAt: "2026-11-30T10:02:00.000Z" }],
+      callTimeline: [
+        { seq: 1, conversationId: "c-inc", callIndex: 0, timestamp: "2026-11-30T10:00:00.000Z", modelName: "Gemini 4 Pro", totalTokens: 1000 },
+        { seq: 2, conversationId: "c-inc", callIndex: 2, timestamp: "2026-11-30T10:02:00.000Z", modelName: "Gemini 4 Pro", totalTokens: 1000 },
+      ],
+    };
+    const incPeer = {
+      peers: {
+        mac2: {
+          peerId: "mac2", label: "Mac2", accounts: [{
+            sourceId: "s1", conversations: [{
+              conversationId: "c-inc", title: "Inc", workspaceName: "wsB", callCount: 3, totalTokens: 2500,
+              steps: [
+                makeStep(2, "2026-11-30T10:02:00.000Z", "Gemini 4 Pro", "gemini-4-pro", 1000),
+                makeStep(1, "2026-11-30T10:01:00.000Z", "Claude Fable", "claude-fable", 500),
+                makeStep(0, "2026-11-30T10:00:00.000Z", "Gemini 4 Pro", "gemini-4-pro", 1000),
+              ],
+            }],
+          }],
+        },
+      },
+    };
+    const mergedInc = pm.mergePeerLedgersIntoSummary(baseExisting, incPeer, { nowMs }) as {
+      totals: { totalTokens: number; callCount: number };
+      callTimeline: Array<{ callIndex: number }>;
+      byModel: Array<{ modelName: string; conversationCount: number }>;
+      byWorkspace: Array<{ workspaceName: string; conversationCount: number }>;
+    };
+    expect(mergedInc.totals.totalTokens).toBe(2500);
+    expect(mergedInc.totals.callCount).toBe(3);
+    expect(mergedInc.callTimeline.map((n) => n.callIndex)).toEqual([0, 1, 2]);
+    expect(mergedInc.byModel.find((m) => m.modelName === "Claude Fable")?.conversationCount).toBe(1);
+    expect(mergedInc.byWorkspace.find((w) => w.workspaceName === "wsB")?.conversationCount).toBe(1);
+  });
+
+  it("peerStore handles GCS 404/200/412 retry, 503 failure cache preservation, delta null deletions, and corrupt disk guard", async () => {
+    const ps = (await import(PEER_STORE_URL)) as {
+      createPeerLedgerStore: (opts: Record<string, unknown>) => {
+        get: (f?: boolean) => Promise<{ peers: Record<string, { revision: string; accounts: Array<Record<string, unknown>> }> }>;
+        upsert: (p: Record<string, unknown>) => Promise<Record<string, unknown>>;
+        applyDelta: (p: Record<string, unknown>) => Promise<Record<string, unknown>>;
+      };
+    };
+    let gcsGen = 0;
+    let gcsBuf: Buffer | null = null;
+    let failNextWrite = false;
+    let forceOne412 = false;
+    const seenIfGen: string[] = [];
+
+    vi.stubGlobal("fetch", vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (init?.method === "POST") {
+        const u = new URL(url);
+        seenIfGen.push(u.searchParams.get("ifGenerationMatch") || "");
+        if (failNextWrite) { failNextWrite = false; return new Response("err", { status: 503 }); }
+        if (forceOne412) {
+          forceOne412 = false;
+          // Simulate concurrent writer adding peer "other" on GCS before returning 412
+          const cur = gcsBuf ? JSON.parse(zlib.gunzipSync(gcsBuf).toString("utf8")) : { epoch: "e1", seq: 0, peers: {} };
+          cur.peers.other = { schemaVersion: 1, peerId: "other", label: "Other", revision: "r-other", accounts: [] };
+          cur.seq = (cur.seq || 0) + 1;
+          gcsBuf = zlib.gzipSync(JSON.stringify(cur));
+          gcsGen += 1;
+          return new Response("precondition failed", { status: 412 });
+        }
+        gcsBuf = Buffer.from(init.body as Uint8Array);
+        gcsGen += 1;
+        return new Response(JSON.stringify({ generation: String(gcsGen) }), { status: 200 });
+      }
+      if (!gcsBuf) return new Response("not found", { status: 404 });
+      return new Response(new Uint8Array(gcsBuf), { status: 200, headers: { "x-goog-generation": String(gcsGen) } });
+    }));
+
+    const store = ps.createPeerLedgerStore({ gcsBucket: "test-bkt", getGcpToken: async () => "tok" });
+    // 1) Initial 404 -> upload with ifGenerationMatch=0
+    const r1 = await store.upsert({
+      peerId: "p1", revision: "rev-1",
+      accounts: [{ sourceId: "s1", liveQuota: { "pool:claude": { remainingPct: 90 } }, weeklyQuota: { claude: { remainingPct: 80 } }, conversations: [] }],
+    });
+    expect(r1).toMatchObject({ ok: true, persisted: true });
+    expect(seenIfGen[0]).toBe("0");
+
+    // 2) 412 retry refreshes concurrent peer "other" & retries with updated generation
+    forceOne412 = true;
+    const r2 = await store.applyDelta({
+      peerId: "p1", baseRevision: "rev-1", nextRevision: "rev-2",
+      accounts: [{ sourceId: "s1", liveQuota: null, weeklyQuota: null, upsert: [], removeIds: [] }],
+    });
+    expect(r2).toMatchObject({ ok: true, persisted: true, peerCount: 2 });
+    expect(seenIfGen.slice(1)).toEqual(["1", "2"]);
+    const st2 = await store.get(false);
+    expect(st2.peers.other?.revision).toBe("r-other");
+    expect("liveQuota" in st2.peers.p1.accounts[0]).toBe(false);
+    expect("weeklyQuota" in st2.peers.p1.accounts[0]).toBe(false);
+
+    // 3) 503 storage failure keeps previous cache intact
+    failNextWrite = true;
+    const r3 = await store.upsert({ peerId: "p1", revision: "rev-3", accounts: [] });
+    expect(r3).toMatchObject({ ok: false, status: 503, persisted: false });
+    expect((await store.get(false)).peers.p1.revision).toBe("rev-2");
+
+    // 4) Corrupt disk file refuses upsert instead of wiping existing peers
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mitok-corrupt-peer-"));
+    tempDirs.push(tmp);
+    const badDisk = path.join(tmp, "peer-ledgers.json.gz");
+    fs.writeFileSync(badDisk, Buffer.from("not-valid-json-or-gzip"));
+    const diskStore = ps.createPeerLedgerStore({ diskFile: badDisk });
+    expect(await diskStore.upsert({ peerId: "p1", revision: "r1", accounts: [] })).toMatchObject({ ok: false, status: 503 });
+  });
+
+  it("enforces server.mjs guardrails: malformed cookies/params, nodeLimit=0, /assets/ dir, login 413 & rate-limit, delta null delete", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mitok-guard-test-"));
+    tempDirs.push(tmp);
+    const distDir = path.join(tmp, "dist");
+    fs.mkdirSync(path.join(distDir, "assets"), { recursive: true });
+    fs.writeFileSync(path.join(distDir, "index.html"), "<html><head><title>MiTok</title></head><body>ok</body></html>");
+    const port = await getFreePort();
+    const proc = spawn(process.execPath, [SERVER_SCRIPT], {
+      env: {
+        ...process.env, HOST: "127.0.0.1", PORT: String(port), DIST_DIR: distDir,
+        SNAPSHOT_FILE: path.join(tmp, "snap.json.gz"), VIEW_PASSWORD: "guard-pass", PUSH_TOKEN: "guard-tok", GCS_BUCKET: "",
+      },
+      stdio: "ignore",
+    });
+    activeProcs.push(proc);
+    const base = `http://127.0.0.1:${port}`;
+    await waitForHealth(base);
+
+    // Push snapshot with liveQuota, sourcesByFilter, and cycle views
+    const snap = {
+      mode: "full", revision: "g-1", syncedAt: "2026-11-30T08:00:00.000Z",
+      sources: [{ id: "all", label: "全部" }],
+      sourcesByFilter: { "7d|": [{ id: "all", label: "全部" }], "stale|": [{ id: "old", label: "旧" }] },
+      summaries: {
+        "all|7d|": {
+          liveQuota: { "pool:claude": { remainingPct: 77 } },
+          totals: { totalTokens: 100, callCount: 1 }, conversations: [],
+          callTimeline: [{ seq: 1, conversationId: "c1", timestamp: new Date().toISOString(), totalTokens: 100 }],
+        },
+        "all|prev-7d|": { totals: { totalTokens: 42, callCount: 1 }, conversations: [], callTimeline: [] },
+        "all|7d|pool:claude": { totals: { totalTokens: 999, callCount: 1 }, conversations: [], callTimeline: [] },
+      },
+    };
+    expect((await fetch(`${base}/api/push`, {
+      method: "POST", headers: { "X-Push-Token": "guard-tok", "Content-Type": "application/json" }, body: JSON.stringify(snap),
+    })).status).toBe(200);
+
+    // Delta with null field deletion & prunedSourceFilterKeys
+    expect((await fetch(`${base}/api/push`, {
+      method: "POST", headers: { "X-Push-Token": "guard-tok", "Content-Type": "application/json" },
+      body: JSON.stringify({
+        mode: "delta", baseRevision: "g-1", nextRevision: "g-2",
+        prunedSourceFilterKeys: ["stale|"],
+        viewPatches: { "all|7d|": { fields: { liveQuota: null } } },
+      }),
+    })).status).toBe(200);
+
+    // Login, then verify malformed sibling cookie doesn't 500, nodeLimit=0 -> [], cycle fallback prefers source|cycle|
+    const loginRes = await fetch(`${base}/api/login`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password: "guard-pass" }),
+    });
+    const cookie = (loginRes.headers.get("set-cookie") || "").split(";")[0];
+
+    const sumRes = await fetch(`${base}/api/summary?cycle=7d&nodeLimit=0`, {
+      headers: { Cookie: `broken=%E0%A4%A; ${cookie}` },
+    });
+    expect(sumRes.status).toBe(200);
+    const sumBody = (await sumRes.json()) as { callTimeline: unknown[]; liveQuota?: unknown };
+    expect(sumBody.callTimeline).toEqual([]);
+    expect(sumBody.liveQuota).toBeUndefined();
+
+    const prevCycle = (await (await fetch(`${base}/api/summary?cycle=prev-7d&model=pool:claude`, { headers: { Cookie: cookie } })).json()) as {
+      totals: { totalTokens: number };
+    };
+    expect(prevCycle.totals.totalTokens).toBe(42);
+
+    // GET /assets/ directory -> 404 (not 500 EISDIR); malformed convId -> 400
+    expect((await fetch(`${base}/assets/`)).status).toBe(404);
+    expect((await fetch(`${base}/api/conversations/%E0%A4%A`, { headers: { Cookie: cookie } })).status).toBe(400);
+
+    // Login >4KB body -> 413; 5 bad passwords -> 6th returns 429
+    const bigLogin = await fetch(`${base}/api/login`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password: "x".repeat(5000) }),
+    });
+    expect(bigLogin.status).toBe(413);
+
+    for (let i = 0; i < 5; i += 1) {
+      const bad = await fetch(`${base}/api/login`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password: "wrong" }),
+      });
+      expect(bad.status).toBe(401);
+    }
+    const throttled = await fetch(`${base}/api/login`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password: "guard-pass" }),
+    });
+    expect(throttled.status).toBe(429);
   });
 });

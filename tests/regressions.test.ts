@@ -14,6 +14,10 @@ import { createTelemetryService } from "../server/aggregator";
 import { concatBytes, encodeBytesField, encodeStringField, encodeVarintField } from "../server/protobuf";
 import { createCalibrationStore, createResetStore } from "../server/resetStore";
 import { createTelemetryScanner, openSqliteSafe } from "../server/scanner";
+import { formatCompactGap } from "../src/lib/cacheTtl";
+import { formatDurationMs } from "../src/lib/format";
+import { formatCompactModelName, matchesModelQuery, resolveModelPool } from "../src/lib/models";
+import { resolveModelStyle } from "../src/lib/modelStyle";
 
 const tempDirs: string[] = [];
 
@@ -485,5 +489,20 @@ describe("Independent CR P1 & P2 Regressions", () => {
     expect(bridge.matchT3AntigravityProfile(dupLabels, "Antigravity").match).toBeNull();
     expect(bridge.matchT3AntigravityProfile(dupLabels, "t3:antigravity").match?.id).toBe("t3:antigravity");
     expect(bridge.matchT3AntigravityProfile(profiles, "missing")).toEqual({ match: null, ambiguous: [] });
+  });
+
+  it("UI formatting & model alignment: promotes rounded duration/gap boundaries and aligns Claude/Gemini tokens", () => {
+    // 耗时与间隔边界四舍五入进位（绝不出现 1m 60s / 60s / 60m）
+    expect(formatDurationMs(119_600)).toBe("2m 0s");
+    expect(formatDurationMs(59_960)).toBe("1m 0s");
+    expect(formatCompactGap(59_600)).toBe("1m");
+    expect(formatCompactGap(3_599_000)).toBe("1h");
+
+    // 模型池与短名对齐（Fable -> pool:claude，连字符 ID -> Neon High，Flash/Lithium -> Gemini）
+    expect(resolveModelPool("Claude Fable 5")).toBe("claude");
+    expect(matchesModelQuery("Fable 5", "fable-5", "pool:claude")).toBe(true);
+    expect(resolveModelPool("gemini-4-lithium")).toBe("gemini");
+    expect(formatCompactModelName("gemini-4-neon-high")).toBe("Neon High");
+    expect(resolveModelStyle("Flash", 0).shortLabel).toBe("Flash");
   });
 });

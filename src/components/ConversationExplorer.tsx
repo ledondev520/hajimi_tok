@@ -35,7 +35,6 @@ const MOBILE_SORT_OPTIONS: ReadonlyArray<{ key: ConversationSortKey; label: stri
 /** ConversationExplorer 组件入参属性 */
 export interface ConversationExplorerProps {
   conversations: ConversationUsageSummary[]; // 服务端返回的全量会话（含主会话与 Subagent）
-  availableWorkspaces: string[]; // 可选项目列表
   selectedWorkspace: string; // 当前选中的项目过滤值
   onWorkspaceChange: (ws: string) => void; // 项目筛选变更回调
   selectedModel: string; // 当前选中的模型过滤值
@@ -110,25 +109,52 @@ export const ConversationExplorer = memo(function ConversationExplorer({
   }, []);
 
   // 1.1. 归并子代理与同线程运行，计算当前仍热集合、筛选排序与消耗占比上限
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  useEffect(() => {
+    let timer: number | null = null;
+    const start = () => {
+      if (timer === null) timer = window.setInterval(() => setNowTick(Date.now()), 60_000);
+    };
+    const stop = () => {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        setNowTick(Date.now());
+        start();
+      } else {
+        stop();
+      }
+    };
+    if (document.visibilityState === "visible") start();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, []);
+
   const allGroups = useMemo(() => groupByMainConversation(conversations), [conversations]);
 
   const warmGroupIds = useMemo(() => {
     const ids = new Set<string>();
-    const now = Date.now();
     for (const g of allGroups) {
       if (g.root.archived) continue;
       const w = resolveLiveCacheWarmth(
         g.rolledLastModifiedAt,
         g.root.primaryModel,
         g.root.cacheTtl,
-        now
+        nowTick
       );
       if (w && (w.state === "warm" || w.state === "borderline")) {
         ids.add(g.root.conversationId);
       }
     }
     return ids;
-  }, [allGroups]);
+  }, [allGroups, nowTick]);
 
   const filteredGroups = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();

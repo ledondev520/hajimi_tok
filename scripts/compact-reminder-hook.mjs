@@ -26,11 +26,51 @@ const CYCLE_RESET_TOKENS = 250_000; // 若无显式 CHECKPOINT，Prompt 回落�
 const CHUNK_BYTES = 256 * 1024; // 逆向分块读取步长（256KB），避免大 transcript 全量读入
 const OWNED_HOOK_KEYS = new Set(["enabled", "PreInvocation", "Stop"]);
 
-/** 校验单个 Hook 事件处理器数组是否严格归属本脚本 */
+const SHELL_META_RE = /&&|\|\||[;|`<>\r\n]|\$\(/;
+
+function splitSimpleCommand(cmd) {
+  const tokens = [];
+  let cur = "";
+  let quote = "";
+  for (let i = 0; i < cmd.length; i += 1) {
+    const ch = cmd[i];
+    if (quote) {
+      if (ch === quote) quote = "";
+      else cur += ch;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (cur) {
+        tokens.push(cur);
+        cur = "";
+      }
+    } else {
+      cur += ch;
+    }
+  }
+  if (quote) return null;
+  if (cur) tokens.push(cur);
+  return tokens;
+}
+
+/** 校验单个 Hook 事件处理器数组是否严格归属本脚本（拒绝含 shell 串接符或自定义包装命令） */
 function isOwnedHandlerList(list, expectedCmd) {
   if (!Array.isArray(list) || list.length !== 1) return false;
   const cmd = typeof list[0]?.command === "string" ? list[0].command.trim() : "";
-  return cmd === expectedCmd || cmd.includes("compact-reminder-hook.mjs");
+  if (!cmd) return false;
+  if (cmd === expectedCmd) return true;
+  if (SHELL_META_RE.test(cmd)) return false;
+  const tokens = splitSimpleCommand(cmd);
+  if (!tokens) return false;
+  if (tokens.length === 1) {
+    return path.basename(tokens[0].replaceAll("\\", "/")) === "compact-reminder-hook.mjs";
+  }
+  if (tokens.length === 2) {
+    const binName = path.basename(tokens[0].replaceAll("\\", "/"));
+    const scriptName = path.basename(tokens[1].replaceAll("\\", "/"));
+    return /^node(\.exe)?$/i.test(binName) && scriptName === "compact-reminder-hook.mjs";
+  }
+  return false;
 }
 
 /** 使用进程+随机唯一临时文件原子落盘 JSON */

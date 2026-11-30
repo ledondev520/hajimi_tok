@@ -14,6 +14,7 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { createTelemetryHttpServer } from "../server/app";
 import { createMultiSourceTelemetryService } from "../server/multiSource";
+import { createPeerLedgerScanner, hashAccountEmail, writePeerLedgersToDir } from "../server/peerLedger";
 import { concatBytes, encodeBytesField, encodeStringField, encodeVarintField } from "../server/protobuf";
 import { discoverLocalDataSources, sanitizeSourceSlug } from "../server/sources";
 import type { DashboardSummaryPayload, DataSourceInfo } from "../src/types/telemetry";
@@ -633,5 +634,130 @@ describe("Multi-Source Service, HTTP API & CLI (server/multiSource.ts)", () => {
     );
     const matchedWork = service.getSummary({ source: "t3:work_t3", cycle: "7d", model: "pool:gemini", forceRefresh: true, nowMs });
     expect(matchedWork.liveQuota?.["pool:gemini"]?.remainingPct).toBe(81.5);
+  });
+
+  it("disambiguates colliding non-ASCII/punctuation T3 stateDirs and binds single-T3 stateDir + expectedAccountEmail", () => {
+    const homeDir = mkTempDir("agy-t3-slug-");
+    const t3Root = path.join(homeDir, ".t3", "userdata");
+    const stateRoot = path.join(homeDir, ".hamiji-sta");
+    const keys = ["工作账号一", "工作账号二", "work.1", "work_1", "antigravity"];
+    const hashes = Object.fromEntries(keys.map((k) => [k, crypto.createHash("sha256").update(k).digest("hex")]));
+    fs.mkdirSync(t3Root, { recursive: true });
+    fs.writeFileSync(
+      path.join(t3Root, "settings.json"),
+      JSON.stringify({
+        providerInstances: Object.fromEntries(keys.map((k) => [k, { driver: "antigravity", displayName: k }])),
+      })
+    );
+    for (const k of keys) {
+      fs.mkdirSync(path.join(t3Root, "providers", "antigravity", hashes[k], "antigravity-acp"), { recursive: true });
+    }
+    const discovered = discoverLocalDataSources({ homeDir, t3UserdataDir: t3Root, stateRootDir: stateRoot });
+    const byId = new Map(discovered.map((s) => [s.id, s]));
+    expect(byId.get("t3:antigravity")?.stateDir).toBe(path.join(stateRoot, "sources", "t3_antigravity"));
+    expect(byId.get("t3:work_1")?.stateDir).toBe(path.join(stateRoot, "sources", "t3_work_1"));
+    expect(byId.get("t3:work.1")?.stateDir).toBe(path.join(stateRoot, "sources", `t3_work_1_${hashes["work.1"].slice(0, 8)}`));
+    expect(byId.get("t3:工作账号一")?.stateDir).toBe(path.join(stateRoot, "sources", `t3_${hashes["工作账号一"].slice(0, 8)}`));
+    expect(byId.get("t3:工作账号二")?.stateDir).toBe(path.join(stateRoot, "sources", `t3_${hashes["工作账号二"].slice(0, 8)}`));
+    expect(new Set(discovered.map((s) => s.stateDir)).size).toBe(5);
+
+    // 单 T3 账号场景：自动绑定 stateDir 下的 live-quota.json / resets.json / calibrations.json 并校验 expectedAccountEmail
+    const singleHome = mkTempDir("agy-single-t3-");
+    const singleT3 = path.join(singleHome, ".t3", "userdata");
+    const singleState = path.join(singleHome, ".hamiji-sta");
+    const singleHash = crypto.createHash("sha256").update("solo_t3").digest("hex");
+    const soloDir = path.join(singleT3, "providers", "antigravity", singleHash, "antigravity-acp");
+    const nowMs = Date.parse("2026-11-28T06:00:00.000Z");
+    fs.mkdirSync(path.join(soloDir, "log"), { recursive: true });
+    fs.writeFileSync(path.join(singleT3, "settings.json"), JSON.stringify({ providerInstances: { solo_t3: { driver: "antigravity", displayName: "Solo" } } }));
+    fs.writeFileSync(path.join(soloDir, "log", "acp-20261128.log"), "applyAuthResult: email=solo@example.com, authMethod=consumer\n");
+    seedAntigravityDataDir(soloDir, {
+      conversationId: "conv-solo-1", title: "Solo Task", workspace: "ws-solo",
+      modelId: "gemini-4-neon-high", modelName: "Gemini 4 Neon (High)",
+      input: 10_000, cache: 0, output: 1_000, timestampMs: nowMs - 600_000,
+    });
+    const soloLivePath = path.join(singleState, "sources", "t3_solo_t3", "live-quota.json");
+    fs.mkdirSync(path.dirname(soloLivePath), { recursive: true });
+    fs.writeFileSync(soloLivePath, JSON.stringify({
+      updatedAt: new Date(nowMs - 60_000).toISOString(),
+      accountEmail: "wrong@example.com",
+      pools: { "pool:gemini": { remainingPct: 11.1, resetTime: "2026-12-05T06:00:00Z", updatedAt: new Date(nowMs - 60_000).toISOString() } },
+    }));
+    const soloSvc = createMultiSourceTelemetryService("", undefined, { homeDir: singleHome, t3UserdataDir: singleT3, stateRootDir: singleState });
+    expect(soloSvc.getSummary({ cycle: "7d", model: "pool:gemini", nowMs }).liveQuota).toBeUndefined();
+    fs.writeFileSync(soloLivePath, JSON.stringify({
+      updatedAt: new Date(nowMs - 30_000).toISOString(),
+      accountEmail: "solo@example.com",
+      pools: { "pool:gemini": { remainingPct: 77.7, resetTime: "2026-12-05T06:00:00Z", updatedAt: new Date(nowMs - 30_000).toISOString() } },
+    }));
+    fs.utimesSync(soloLivePath, new Date(nowMs + 2000), new Date(nowMs + 2000));
+    expect(soloSvc.getSummary({ cycle: "7d", model: "pool:gemini", nowMs }).liveQuota?.["pool:gemini"]?.remainingPct).toBe(77.7);
+    soloSvc.addReset?.({ timestamp: "2026-11-27T00:00:00.000Z", pool: "gemini", note: "solo-reset" });
+    expect(fs.existsSync(path.join(singleState, "sources", "t3_solo_t3", "resets.json"))).toBe(true);
+  });
+
+  it("preserves per-pool prev-5h windows in all-source view, deduplicates same-email peer attachment, and prioritizes accountKey over targetSourceId", () => {
+    const homeDir = mkTempDir("agy-peer-5h-");
+    const t3Root = path.join(homeDir, ".t3", "userdata");
+    const stateRoot = path.join(homeDir, ".hamiji-sta");
+    const hashA = crypto.createHash("sha256").update("acct_a").digest("hex");
+    const hashB = crypto.createHash("sha256").update("acct_b").digest("hex");
+    const dirA = path.join(t3Root, "providers", "antigravity", hashA, "antigravity-acp");
+    const dirB = path.join(t3Root, "providers", "antigravity", hashB, "antigravity-acp");
+    fs.mkdirSync(path.join(dirA, "log"), { recursive: true });
+    fs.mkdirSync(path.join(dirB, "log"), { recursive: true });
+    fs.writeFileSync(path.join(t3Root, "settings.json"), JSON.stringify({
+      providerInstances: {
+        acct_a: { driver: "antigravity", displayName: "Dup A" },
+        acct_b: { driver: "antigravity", displayName: "Dup B" },
+      },
+    }));
+    fs.writeFileSync(path.join(dirA, "log", "a.log"), "applyAuthResult: email=dup@example.com\n");
+    fs.writeFileSync(path.join(dirB, "log", "b.log"), "applyAuthResult: email=dup@example.com\n");
+
+    const t0 = Date.parse("2026-11-28T00:00:00.000Z");
+    const h = 3_600_000;
+    // Claude prev-5h: [t0, t0+5h), active: [t0+6h, t0+11h); Gemini prev-5h: [t0+2h, t0+7h) 含 t0+6h 的步（晚于 minEnd=t0+5h），active: [t0+8h, t0+13h)
+    seedAntigravityDataDir(dirA, { conversationId: "c-prev", title: "C prev", workspace: "ws", modelId: "claude-opus-5-5-medium", modelName: "Claude Opus 5.5 (Medium)", input: 1000, cache: 0, output: 100, timestampMs: t0 });
+    seedAntigravityDataDir(dirA, { conversationId: "c-cur", title: "C cur", workspace: "ws", modelId: "claude-opus-5-5-medium", modelName: "Claude Opus 5.5 (Medium)", input: 500, cache: 0, output: 50, timestampMs: t0 + 6 * h });
+    seedAntigravityDataDir(dirB, { conversationId: "g-prev-1", title: "G prev 1", workspace: "ws", modelId: "gemini-4-neon-high", modelName: "Gemini 4 Neon (High)", input: 2000, cache: 0, output: 200, timestampMs: t0 + 2 * h });
+    seedAntigravityDataDir(dirB, { conversationId: "g-prev-2", title: "G prev 2", workspace: "ws", modelId: "gemini-4-neon-high", modelName: "Gemini 4 Neon (High)", input: 3000, cache: 0, output: 300, timestampMs: t0 + 6 * h });
+    seedAntigravityDataDir(dirB, { conversationId: "g-cur", title: "G cur", workspace: "ws", modelId: "gemini-4-neon-high", modelName: "Gemini 4 Neon (High)", input: 400, cache: 0, output: 40, timestampMs: t0 + 8 * h });
+
+    // 同邮箱副机账本只应挂载到首个本地归属条目，绝不重复计入两个本地条目
+    const dupKey = hashAccountEmail("dup@example.com")!;
+    const peersDir = path.join(stateRoot, "peers");
+    writePeerLedgersToDir(peersDir, {
+      "office-mac": {
+        schemaVersion: 1, peerId: "office-mac", label: "Office", revision: "r1", syncedAt: new Date(t0 + 9 * h).toISOString(),
+        accounts: [{
+          sourceId: "t3:acct_b", targetSourceId: "t3:acct_b", label: "Office", accountKey: dupKey,
+          conversations: [{
+            conversationId: "peer-conv-1", title: "Peer", firstPromptPreview: "", workspaceUri: "", workspaceName: "Office", workspacePath: "",
+            parentConversationId: "", nestingDepth: 0, agentName: "", archived: false, status: "done",
+            createdAt: new Date(t0 + 9 * h).toISOString(), lastModifiedAt: new Date(t0 + 9 * h).toISOString(),
+            models: ["Gemini 4 Neon (High)"], primaryModel: "Gemini 4 Neon (High)", callCount: 1, stepCount: 1,
+            inputTokens: 700, cacheReadTokens: 0, outputTokens: 70, thinkingTokens: 0, responseTokens: 70, totalTokens: 770,
+            cacheHitRate: 0, peakContextUsed: 770, latestContextUsed: 770, contextLimit: 0, totalLatencyMs: 0,
+            estimatedCostUsd: 0.01, cacheSavedUsd: 0, subagentCount: 0, toolUsageCounts: {},
+            steps: [{ callIndex: 0, stepIndex: 0, timestamp: new Date(t0 + 9 * h).toISOString(), modelId: "gemini-4-neon-high", modelName: "Gemini 4 Neon (High)", inputTokens: 700, cacheReadTokens: 0, outputTokens: 70, thinkingTokens: 0, responseTokens: 70, totalTokens: 770, contextUsed: 770, contextLimit: 0, latencyMs: 0, ttftMs: 0, toolNames: [], estimatedCostUsd: 0.01, cacheSavedUsd: 0, dataSource: "db" }],
+          }],
+        }],
+      },
+    });
+
+    const svc = createMultiSourceTelemetryService("", undefined, { homeDir, t3UserdataDir: t3Root, stateRootDir: stateRoot });
+    const prev5h = svc.getSummary({ source: "all", cycle: "prev-5h", nowMs: t0 + 9 * h });
+    expect(prev5h.sources?.find((s) => s.id === "t3:acct_b")?.totalTokens).toBe(2200 + 3300);
+
+    const allView = svc.getSummary({ source: "all", cycle: "all", nowMs: t0 + 9 * h });
+    const sumCards = (allView.sources ?? []).reduce((s, x) => s + x.totalTokens, 0);
+    expect(sumCards).toBe(allView.totals.totalTokens);
+
+    // peerLedger: accountKey 优先于 targetSourceId（不同邮箱绝不因 targetSourceId 误匹配）
+    const otherScanner = createPeerLedgerScanner(peersDir, { accountKey: hashAccountEmail("other@example.com"), sourceId: "t3:acct_b" });
+    expect(otherScanner.scan(true).conversations).toHaveLength(0);
+    const ownerScanner = createPeerLedgerScanner(peersDir, { accountKey: dupKey, sourceId: "t3:acct_a" });
+    expect(ownerScanner.scan(true).conversations.map((c) => c.conversationId)).toEqual(["peer-conv-1"]);
   });
 });

@@ -425,12 +425,11 @@ export function writeStoredJson(key: string, value: unknown): void {
 export function formatDurationMs(ms: number): string {
   // 0. 零或负耗时返回 0ms
   if (!Number.isFinite(ms) || ms <= 0) return "0ms";
-  // 1.1. 小于 1 秒直接显示毫秒，小于 1 分钟显示一位小数秒
+  // 1.1. 小于 1 秒直接显示毫秒，小于 1 分钟显示一位小数秒（四舍五入进位至 60s 时顺延进分）
   if (ms < 1_000) return `${Math.round(ms)}ms`;
-  if (ms < 60_000) return `${(ms / 1_000).toFixed(1)}s`;
-  const mins = Math.floor(ms / 60_000); // 完整分钟数
-  const secs = Math.round((ms % 60_000) / 1_000); // 剩余秒数
-  return `${mins}m ${secs}s`;
+  if (ms < 59_950) return `${(ms / 1_000).toFixed(1)}s`;
+  const totalSecs = Math.round(ms / 1_000);
+  return `${Math.floor(totalSecs / 60)}m ${totalSecs % 60}s`;
 }
 
 /**

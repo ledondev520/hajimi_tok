@@ -202,13 +202,56 @@ function hasAgyCli(agyDir = AGY_CLI_DIR) {
   }
 }
 
-/** 判断现有 settings.statusLine 是否严格属于本桥接脚本 */
-function isOwnedStatusLineConfig(existing, expectedCmd) {
+const SHELL_META_RE = /&&|\|\||[;|`<>\r\n]|\$\(/;
+
+function splitSimpleCommand(cmd) {
+  const tokens = [];
+  let cur = "";
+  let quote = "";
+  for (let i = 0; i < cmd.length; i += 1) {
+    const ch = cmd[i];
+    if (quote) {
+      if (ch === quote) quote = "";
+      else cur += ch;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (cur) {
+        tokens.push(cur);
+        cur = "";
+      }
+    } else {
+      cur += ch;
+    }
+  }
+  if (quote) return null;
+  if (cur) tokens.push(cur);
+  return tokens;
+}
+
+function isBareOwnedBridgeCommand(cmd) {
+  if (!cmd || SHELL_META_RE.test(cmd)) return false;
+  const tokens = splitSimpleCommand(cmd);
+  if (!tokens || tokens.length < 2) return false;
+  const binName = path.basename(tokens[0].replaceAll("\\", "/"));
+  const scriptName = path.basename(tokens[1].replaceAll("\\", "/"));
+  if (!/^node(\.exe)?$/i.test(binName) || scriptName !== "statusline-bridge.mjs") return false;
+  const rest = tokens.slice(2);
+  if (rest.length === 0) return true;
+  if (rest.length === 1 && rest[0].startsWith("--output=") && rest[0].length > "--output=".length) return true;
+  if (rest.length === 2 && rest[0] === "--output" && Boolean(rest[1])) return true;
+  return false;
+}
+
+/** 判断现有 settings.statusLine 是否严格属于本桥接脚本（允许升级旧 Node 路径的纯脚本调用） */
+export function isOwnedStatusLineConfig(existing, expectedCmd) {
   if (existing === undefined) return true;
   if (!existing || typeof existing !== "object" || Array.isArray(existing)) return false;
   const keys = Object.keys(existing);
   if (keys.some((k) => !OWNED_STATUSLINE_KEYS.has(k))) return false;
-  return typeof existing.command === "string" && existing.command.trim() === expectedCmd;
+  if (typeof existing.command !== "string") return false;
+  const cmd = existing.command.trim();
+  return cmd === expectedCmd || isBareOwnedBridgeCommand(cmd);
 }
 
 /** 在检测到本机存在 agy CLI 且未占用自定义 statusLine 时，无侵入注册官方 statusLine 桥接配置 */
@@ -486,11 +529,16 @@ function runIsolatedAccountLogin(targetArg) {
   delete loginEnv.AGY_ACP_FORCE_FILE_STORAGE;
 
   console.log(`\n即将以隔离文件存储模式为「${hit.label}」(${hit.id}) 完成 agy CLI Google 授权（绝不影响系统钥匙串主账号）。\n`);
-  spawnSync(agyBin, ["acp", "--login", "--gemini-dir", hit.profileDir, "--app-data-dir", "antigravity-cli"], {
+  const loginRes = spawnSync(agyBin, ["acp", "--login", "--gemini-dir", hit.profileDir, "--app-data-dir", "antigravity-cli"], {
     cwd: os.tmpdir(),
     env: loginEnv,
     stdio: "inherit",
   });
+  if (loginRes.status !== 0) {
+    console.error(`\n· 登录未完成或已取消（exit=${loginRes.status ?? loginRes.signal ?? "unknown"}），已中止配额同步验证。`);
+    process.exitCode = 1;
+    return;
+  }
 
   const syncEnv = { ...loginEnv, HOME: virtualHome };
   delete syncEnv.GEMINI_HOME;

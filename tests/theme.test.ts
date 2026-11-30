@@ -231,6 +231,41 @@ describe("theme system & virtual CSS tokens", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("preserves unlocked milestone avatar favicon when applying theme while updating default favicons", () => {
+    const root = {
+      dataset: {} as Record<string, string>,
+      style: { colorScheme: "", backgroundColor: "" },
+      classList: { toggle() {} },
+    };
+    const body = { style: { backgroundColor: "" } };
+    let favHref = "/mitok-logo-1b.png";
+    const fav = {
+      getAttribute: (k: string) => (k === "href" ? favHref : null),
+      setAttribute: (k: string, v: string) => {
+        if (k === "href") favHref = v;
+      },
+    };
+    vi.stubGlobal("document", {
+      documentElement: root,
+      body,
+      getElementById: (id: string) => (id === "mitok-favicon" ? fav : null),
+    });
+    try {
+      applyThemeToDocument("dark", "classic");
+      expect(favHref).toBe("/mitok-logo-1b.png");
+      applyThemeToDocument("light", "classic");
+      expect(favHref).toBe("/mitok-logo-1b.png");
+
+      favHref = "/favicon.png";
+      applyThemeToDocument("dark", "classic");
+      expect(favHref).toBe("/favicon-dark.png");
+      applyThemeToDocument("light", "classic");
+      expect(favHref).toBe("/favicon.png");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });
 
 describe("smooth monotone cubic Bezier chart paths", () => {

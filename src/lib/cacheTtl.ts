@@ -69,15 +69,17 @@ function normalizeModelFamily(modelName: string): string {
  */
 export function formatCompactGap(ms: number | null | undefined): string {
   if (!Number.isFinite(ms) || ms === null || ms === undefined || ms < 0) return "-";
-  if (ms < 60_000) return `${Math.max(1, Math.round(ms / 1000))}s`;
+  const secs = Math.max(1, Math.round(ms / 1000));
+  if (secs < 60) return `${secs}s`;
   const mins = ms / 60_000;
-  if (mins < 60) {
-    return mins < 10 && !Number.isInteger(Math.round(mins * 10) / 10)
-      ? `${mins.toFixed(1)}m`
+  if (Math.round(mins) < 60) {
+    const roundedTenths = Math.round(mins * 10) / 10;
+    return mins < 10 && !Number.isInteger(roundedTenths)
+      ? `${roundedTenths.toFixed(1)}m`
       : `${Math.round(mins)}m`;
   }
   const hours = mins / 60;
-  if (hours < 24) {
+  if (Math.round(hours) < 24) {
     return `${hours >= 10 ? Math.round(hours) : Number(hours.toFixed(1))}h`;
   }
   const days = hours / 24;

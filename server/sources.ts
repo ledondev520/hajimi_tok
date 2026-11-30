@@ -317,6 +317,17 @@ export function discoverLocalDataSources(
         .readdirSync(t3ProvidersDir, { withFileTypes: true })
         .filter((e) => e.isDirectory())
         .sort((a, b) => a.name.localeCompare(b.name));
+      const candidates: Array<{
+        entName: string;
+        id: string;
+        label: string;
+        acpDir: string;
+        profileDir: string;
+        accountEmail?: string;
+        baseSlug: string;
+        initialSlug: string;
+      }> = [];
+      const slugCounts = new Map<string, number>();
       for (const ent of entries) {
         const acpDir = path.join(t3ProvidersDir, ent.name, "antigravity-acp");
         if (!fs.existsSync(acpDir) || !fs.statSync(acpDir).isDirectory()) continue;
@@ -325,15 +336,36 @@ export function discoverLocalDataSources(
         const id = `t3:${instanceKey}`;
         const label = meta?.label || `T3 (${ent.name.slice(0, 8)})`;
         const accountEmail = detectAccountEmailFromLogs([acpDir]);
-
-        results.push({
+        const baseSlug = sanitizeSourceSlug(id);
+        const initialSlug = baseSlug !== id.replace(":", "_") ? `${baseSlug}_${ent.name.slice(0, 8)}` : baseSlug;
+        const lowerSlug = initialSlug.toLowerCase();
+        slugCounts.set(lowerSlug, (slugCounts.get(lowerSlug) ?? 0) + 1);
+        candidates.push({
+          entName: ent.name,
           id,
           label,
-          kind: "t3",
-          dataDir: acpDir,
+          acpDir,
           profileDir: path.join(t3ProvidersDir, ent.name),
-          stateDir: path.join(stateRoot, "sources", sanitizeSourceSlug(id)),
-          ...(accountEmail ? { accountEmail } : {}),
+          accountEmail,
+          baseSlug,
+          initialSlug,
+        });
+      }
+      for (const c of candidates) {
+        const collided = (slugCounts.get(c.initialSlug.toLowerCase()) ?? 0) > 1;
+        const finalSlug = !collided
+          ? c.initialSlug
+          : c.initialSlug === c.baseSlug
+            ? `${c.baseSlug}_${c.entName.slice(0, 8)}`
+            : `${c.baseSlug}_${c.entName}`;
+        results.push({
+          id: c.id,
+          label: c.label,
+          kind: "t3",
+          dataDir: c.acpDir,
+          profileDir: c.profileDir,
+          stateDir: path.join(stateRoot, "sources", finalSlug),
+          ...(c.accountEmail ? { accountEmail: c.accountEmail } : {}),
         });
       }
     } catch {

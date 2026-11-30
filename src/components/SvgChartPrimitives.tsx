@@ -1,11 +1,10 @@
 /**
- * Input: React 钩子与鼠标事件类型、@/lib/format 的 localStorage 持久化读写工具。
- * Output: 导出折线图共享原语：容器宽度监听、图例隐藏集合持久化、路径构造、坐标轴网格、渐变定义、十字准星、浮窗与图例开关按钮。
+ * Input: React 钩子与节点类型。
+ * Output: 导出折线图共享原语：容器宽度监听、路径构造、坐标轴网格、渐变定义、十字准星、浮窗与空态占位框。
  * Pos: 前端 5 张 SVG 折线图的公共底座（src/components/SvgChartPrimitives.tsx），消除跨组件重复手写绘图样板。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import {
-  type MouseEvent,
   type ReactNode,
   useCallback,
   useEffect,
@@ -13,7 +12,6 @@ import {
   useRef,
   useState,
 } from "react";
-import { readStoredJson, writeStoredJson } from "@/lib/format";
 
 const useIsomorphicLayoutEffect =
   typeof window !== "undefined" ? useLayoutEffect : useEffect;
@@ -77,32 +75,6 @@ export function useContainerWidth(active = true, defaultWidth = 560) {
   return { containerRef, wrapRef, svgWidth };
 }
 
-/**
- * 职责：持久化管理图表隐藏系列键集合（localStorage 同步），供多图图例点击显隐复用。
- * 参数：storageKey — localStorage 键名。
- * 返回值：[hiddenSet, toggleKey] 二元组。
- */
-export function usePersistedSet(storageKey: string): [Set<string>, (key: string) => void] {
-  const [hidden, setHidden] = useState<Set<string>>(
-    () => new Set(readStoredJson<string[]>(storageKey, []))
-  );
-
-  useEffect(() => {
-    writeStoredJson(storageKey, [...hidden]);
-  }, [storageKey, hidden]);
-
-  const toggle = (key: string) => {
-    setHidden((prev) => {
-      const next = new Set(prev);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
-      return next;
-    });
-  };
-
-  return [hidden, toggle];
-}
-
 /** 构造 SVG 折线 path d 字符串 */
 export function buildLinePath(pts: ReadonlyArray<{ x: number; y: number }>): string {
   return pts.length >= 2
@@ -150,16 +122,6 @@ export function resolveHoverIndexFromClientX(
   const rect = targetEl.getBoundingClientRect();
   const ratio = Math.max(0, Math.min(1, (clientX - rect.left - padLeft) / plotW));
   return Math.round(ratio * (count - 1));
-}
-
-/** 将鼠标在图表容器内的水平位置映射为最近数据点索引 */
-export function resolveHoverIndexFromMouse(
-  e: MouseEvent<HTMLElement>,
-  padLeft: number,
-  plotW: number,
-  count: number
-): number | null {
-  return resolveHoverIndexFromClientX(e.clientX, e.currentTarget, padLeft, plotW, count);
 }
 
 /** 渐变面积填充 defs 批量声明 */
@@ -322,55 +284,6 @@ export function ChartFloatingTooltip({
   );
 }
 
-/** 可点击显隐的系列图例项按钮 */
-export function ChartLegendToggle({
-  label,
-  color,
-  visible,
-  onToggle,
-  meta,
-  title,
-  dashedLine,
-}: {
-  label: string;
-  color: string;
-  visible: boolean;
-  onToggle: () => void;
-  meta?: string | null;
-  title?: string;
-  dashedLine?: boolean;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onToggle}
-      aria-pressed={visible}
-      title={title ?? `点击显示/隐藏 ${label}`}
-      className={`inline-flex cursor-pointer items-center gap-1 rounded px-1 py-0.5 text-[11px] font-medium tabular-nums transition-opacity ${
-        visible
-          ? "text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800/70"
-          : "text-slate-400 line-through opacity-45 hover:opacity-75 dark:text-slate-500"
-      }`}
-    >
-      {dashedLine ? (
-        <span
-          style={{ borderColor: color }}
-          className="inline-block h-0.5 w-3 border-t-2 border-dashed"
-        />
-      ) : (
-        <span
-          style={{ backgroundColor: color }}
-          className="inline-block size-2 shrink-0 rounded-full"
-        />
-      )}
-      <span>{label}</span>
-      {meta && (
-        <span className="font-mono text-[10px] text-slate-400 dark:text-slate-500">{meta}</span>
-      )}
-    </button>
-  );
-}
-
 /** 统一空数据占位框 */
 export function ChartEmptyBox({ message, height = 152 }: { message: string; height?: number }) {
   return (
@@ -380,97 +293,5 @@ export function ChartEmptyBox({ message, height = 152 }: { message: string; heig
     >
       {message}
     </div>
-  );
-}
-
-/** 按日折线图共用的 X 轴纵线、自然日刻度标签与整列透明悬停热区 */
-export function SvgDayAxisOverlay({
-  days,
-  toX,
-  padLeft,
-  padRight,
-  padTop,
-  plotW,
-  plotH,
-  chartHeight,
-  svgWidth,
-  hoveredIdx,
-  onHoverIdx,
-  onClickDay,
-  hoverLineClassName,
-  todayLabelClassName,
-  formatDayLabel,
-  highlightHoveredLabel = false,
-}: {
-  days: ReadonlyArray<{ bucketKey: string; label: string; isToday: boolean }>;
-  toX: (idx: number) => number;
-  padLeft: number;
-  padRight: number;
-  padTop: number;
-  plotW: number;
-  plotH: number;
-  chartHeight: number;
-  svgWidth: number;
-  hoveredIdx: number | null;
-  onHoverIdx: (idx: number) => void;
-  onClickDay?: (day: { bucketKey: string; label: string; isToday: boolean }, idx: number) => void;
-  hoverLineClassName: string;
-  todayLabelClassName: string;
-  formatDayLabel?: (day: { bucketKey: string; label: string; isToday: boolean }) => string;
-  highlightHoveredLabel?: boolean;
-}) {
-  return (
-    <>
-      {days.map((d, idx) => {
-        const x = toX(idx);
-        const isHovered = hoveredIdx === idx;
-        return (
-          <g key={d.bucketKey}>
-            <line
-              x1={x}
-              y1={padTop}
-              x2={x}
-              y2={padTop + plotH}
-              strokeDasharray={isHovered ? "3 2" : undefined}
-              strokeWidth={isHovered ? 1.4 : 1}
-              className={
-                isHovered ? hoverLineClassName : "stroke-slate-200/45 dark:stroke-slate-800/45"
-              }
-            />
-            <text
-              x={x}
-              y={chartHeight - 4}
-              textAnchor="middle"
-              className={
-                d.isToday || (highlightHoveredLabel && isHovered)
-                  ? todayLabelClassName
-                  : "fill-slate-400 font-mono text-[10px] dark:fill-slate-500"
-              }
-            >
-              {formatDayLabel ? formatDayLabel(d) : d.label}
-            </text>
-          </g>
-        );
-      })}
-      {days.map((d, idx) => {
-        const colW = days.length <= 1 ? plotW : plotW / Math.max(1, days.length - 1);
-        const xStart = days.length <= 1 ? padLeft : Math.max(padLeft, toX(idx) - colW / 2);
-        const xEnd =
-          days.length <= 1 ? padLeft + plotW : Math.min(svgWidth - padRight, toX(idx) + colW / 2);
-        return (
-          <rect
-            key={`hit-${d.bucketKey}`}
-            x={xStart}
-            y={0}
-            width={Math.max(12, xEnd - xStart)}
-            height={chartHeight}
-            fill="transparent"
-            className={onClickDay && d.isToday ? "cursor-pointer" : "cursor-crosshair"}
-            onMouseEnter={() => onHoverIdx(idx)}
-            onClick={onClickDay ? () => onClickDay(d, idx) : undefined}
-          />
-        );
-      })}
-    </>
   );
 }

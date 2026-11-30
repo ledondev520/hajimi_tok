@@ -9,6 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import zlib from "node:zlib";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 function parseArgValue(flag) {
   const idx = process.argv.indexOf(flag);
@@ -16,13 +17,9 @@ function parseArgValue(flag) {
 }
 
 const DEFAULT_ENV_PATH = path.join(os.homedir(), ".config", "mitok", "remote-pusher.env");
-const ENV_PATH = path.resolve(
-  parseArgValue("--env") || process.env.MITOK_REMOTE_ENV || DEFAULT_ENV_PATH
-);
-const ONCE = process.argv.includes("--once");
 
 /** 读取 KEY=VALUE 格式的本机私钥配置文件（忽略注释与空行） */
-function loadEnvFile(filePath) {
+export function loadEnvFile(filePath) {
   if (!fs.existsSync(filePath)) return {};
   const out = {};
   for (const line of fs.readFileSync(filePath, "utf8").split(/\r?\n/)) {
@@ -32,7 +29,7 @@ function loadEnvFile(filePath) {
     if (eq <= 0) continue;
     const key = trimmed.slice(0, eq).trim();
     let val = trimmed.slice(eq + 1).trim();
-    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+    if (val.length >= 2 && ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'")))) {
       val = val.slice(1, -1);
     }
     out[key] = val;
@@ -40,17 +37,38 @@ function loadEnvFile(filePath) {
   return out;
 }
 
-const fileEnv = loadEnvFile(ENV_PATH);
-const LOCAL_BASE = (process.env.LOCAL_BASE || fileEnv.LOCAL_BASE || "http://127.0.0.1:4318").replace(/\/+$/, "");
-const REMOTE_URL = (process.env.REMOTE_URL || process.env.CLOUD_URL || fileEnv.REMOTE_URL || fileEnv.CLOUD_URL || "").replace(/\/+$/, "");
-const PUSH_TOKEN = process.env.PUSH_TOKEN || fileEnv.PUSH_TOKEN || "";
-const POLL_MS = Math.max(15_000, Number(process.env.POLL_MS || fileEnv.POLL_MS || 60_000));
+/** 校验并裁剪有限整数配置，非法/空值/NaN 回退默认值 */
+export function parseFiniteInt(raw, fallback, min) {
+  if (raw === undefined || raw === null || String(raw).trim() === "") {
+    return min !== undefined ? Math.max(min, fallback) : fallback;
+  }
+  const n = Number(raw);
+  const base = Number.isFinite(n) ? Math.trunc(n) : fallback;
+  return min !== undefined ? Math.max(min, base) : base;
+}
+
+let ENV_PATH = DEFAULT_ENV_PATH;
+let ONCE = false;
+let LOCAL_BASE = "http://127.0.0.1:4318";
+let REMOTE_URL = "";
+let PUSH_TOKEN = "";
+let POLL_MS = 60_000;
 const HISTORY_REFRESH_MS = 30 * 60_000;
 
-if (!REMOTE_URL || !PUSH_TOKEN) {
-  console.error(`[mitok-remote-push] 缺少 REMOTE_URL 或 PUSH_TOKEN（配置路径：${ENV_PATH}）`);
-  console.error("请先运行 npm run remote:setup 生成本机推送配置，或通过 --env 指定配置文件。");
-  process.exit(1);
+function initRuntime() {
+  ENV_PATH = path.resolve(parseArgValue("--env") || process.env.MITOK_REMOTE_ENV || DEFAULT_ENV_PATH);
+  ONCE = process.argv.includes("--once");
+  const fileEnv = loadEnvFile(ENV_PATH);
+  LOCAL_BASE = (process.env.LOCAL_BASE || fileEnv.LOCAL_BASE || "http://127.0.0.1:4318").replace(/\/+$/, "");
+  REMOTE_URL = (process.env.REMOTE_URL || process.env.CLOUD_URL || fileEnv.REMOTE_URL || fileEnv.CLOUD_URL || "").replace(/\/+$/, "");
+  PUSH_TOKEN = process.env.PUSH_TOKEN || fileEnv.PUSH_TOKEN || "";
+  POLL_MS = parseFiniteInt(process.env.POLL_MS || fileEnv.POLL_MS, 60_000, 15_000);
+  if (!REMOTE_URL || !PUSH_TOKEN) {
+    console.error(`[mitok-remote-push] 缺少 REMOTE_URL 或 PUSH_TOKEN（配置路径：${ENV_PATH}）`);
+    console.error("请先运行 npm run remote:setup 生成本机推送配置，或通过 --env 指定配置文件。");
+    process.exit(1);
+  }
+  peerPullState = loadPullState();
 }
 
 function sha1(obj) {
@@ -80,8 +98,8 @@ function sanitizeSummary(raw) {
   return clone;
 }
 
-/** 计算单视图最小增量补丁（时间线尾部 splice + 变更会话 upsert） */
-function buildViewDelta(prevView, nextView) {
+/** 计算单视图最小增量补丁（时间线尾部 splice + 变更会话 upsert + 删除字段显式置 null） */
+export function buildViewDelta(prevView, nextView) {
   if (!prevView) return { mode: "full", data: nextView };
   const { callTimeline: prevTl = [], conversations: prevConvs = [], ...prevRest } = prevView;
   const { callTimeline: nextTl = [], conversations: nextConvs = [], ...nextRest } = nextView;
@@ -90,7 +108,7 @@ function buildViewDelta(prevView, nextView) {
   let hasFieldChange = false;
   for (const key of new Set([...Object.keys(prevRest), ...Object.keys(nextRest)])) {
     if (sha1(prevRest[key]) !== sha1(nextRest[key])) {
-      fields[key] = nextRest[key];
+      fields[key] = nextRest[key] === undefined ? null : nextRest[key];
       hasFieldChange = true;
     }
   }
@@ -189,7 +207,7 @@ function mergePeerDeltaAccounts(prevAccounts, patchAccounts) {
   return { accounts: merged, upserted };
 }
 
-let peerPullState = loadPullState();
+let peerPullState = { epoch: "", seq: 0, etag: "", files: [] };
 
 /** 从共享远程看板按会话 Delta Pull 增量拉取其他副机（如公司 Mac）的脱敏账本落盘至 ~/.hamiji-sta/peers */
 async function pullPeerLedgersToLocal(forceFull = false) {
@@ -481,10 +499,31 @@ async function tick(forceFull = false) {
   }
 }
 
-if (ONCE) {
-  await tick(true);
-} else {
-  console.log(`[mitok-remote-push] started -> ${REMOTE_URL} (poll=${POLL_MS}ms)`);
-  await tick(true);
-  setInterval(() => { void tick(false); }, POLL_MS);
+function isDirectRun(metaUrl, argv1 = process.argv[1]) {
+  if (typeof argv1 !== "string" || !argv1) return false;
+  try {
+    return pathToFileURL(fs.realpathSync(fileURLToPath(metaUrl))).href === pathToFileURL(fs.realpathSync(path.resolve(argv1))).href;
+  } catch {
+    return pathToFileURL(path.resolve(argv1)).href === metaUrl;
+  }
+}
+
+if (isDirectRun(import.meta.url, process.argv[1])) {
+  initRuntime();
+  if (ONCE) {
+    await tick(true);
+  } else {
+    console.log(`[mitok-remote-push] started -> ${REMOTE_URL} (poll=${POLL_MS}ms)`);
+    await tick(true);
+    const scheduleNext = () => {
+      setTimeout(async () => {
+        try {
+          await tick(false);
+        } finally {
+          scheduleNext();
+        }
+      }, POLL_MS);
+    };
+    scheduleNext();
+  }
 }

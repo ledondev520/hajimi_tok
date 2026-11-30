@@ -136,15 +136,17 @@ export const ConversationStepList = memo(function ConversationStepList({
     if (focusedCallIndex === null) return;
     setFilter("all");
     const pos = reversedItems.findIndex((it) => it.step.callIndex === focusedCallIndex);
-    if (pos >= 0 && pos >= visibleLimit) {
-      setVisibleLimit(pos + 20);
+    if (pos >= 0) {
+      setVisibleLimit((prev) => (pos >= prev ? pos + 20 : prev));
     }
     const timer = window.setTimeout(() => {
-      const el = document.querySelector(`[data-step-call="${focusedCallIndex}"]`);
+      const el = Array.from(
+        document.querySelectorAll(`[data-step-call="${focusedCallIndex}"]`)
+      ).find((n) => (n as HTMLElement).offsetParent !== null);
       el?.scrollIntoView({ behavior: "smooth", block: "center" });
     }, 40);
     return () => window.clearTimeout(timer);
-  }, [focusedCallIndex, reversedItems, visibleLimit]);
+  }, [focusedCallIndex, reversedItems]);
 
   const filteredItems = useMemo(() => {
     if (filter === "expired") {

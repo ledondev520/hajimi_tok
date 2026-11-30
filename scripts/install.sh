@@ -14,6 +14,11 @@ if ! command -v node >/dev/null 2>&1; then
   exit 1
 fi
 
+if ! command -v npm >/dev/null 2>&1; then
+  echo "[MiTok] 未检测到 npm，请确认 Node.js 安装完整后重试。" >&2
+  exit 1
+fi
+
 node -e '
 const [maj, min] = process.versions.node.split(".").map(Number);
 if (maj < 22 || (maj === 22 && min < 12)) {
@@ -35,7 +40,7 @@ fi
 
 cd "$INSTALL_DIR"
 echo "[MiTok] 安装依赖并构建..."
-npm install
+npm ci
 npm run build
 
 if [ "$(uname -s)" = "Darwin" ]; then

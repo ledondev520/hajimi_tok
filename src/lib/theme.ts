@@ -319,7 +319,11 @@ export function applyThemeToDocument(
       }
       const fav = document.getElementById("mitok-favicon");
       if (fav) {
-        fav.setAttribute("href", resolved === "dark" ? "/favicon-dark.png" : "/favicon.png");
+        const curHref =
+          typeof fav.getAttribute === "function" ? (fav.getAttribute("href") ?? "").trim() : "";
+        if (!curHref || /^\/?favicon(?:-[a-z0-9-]+)?\.png(?:[?#].*)?$/i.test(curHref)) {
+          fav.setAttribute("href", resolved === "dark" ? "/favicon-dark.png" : "/favicon.png");
+        }
       }
     }
   }

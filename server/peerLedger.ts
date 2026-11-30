@@ -189,11 +189,14 @@ export function createPeerLedgerScanner(
           if (!parsed || !Array.isArray(parsed.accounts)) continue;
           for (const acc of parsed.accounts) {
             if (!acc || !Array.isArray(acc.conversations)) continue;
+            const hasAccKey = Boolean(acc.accountKey);
+            const hasMatchKey = Boolean(match.accountKey);
             const matched =
               Boolean(match.matchAll) ||
-              Boolean(match.accountKey && acc.accountKey && acc.accountKey === match.accountKey) ||
-              Boolean(match.sourceId && acc.targetSourceId && acc.targetSourceId === match.sourceId) ||
-              Boolean(!acc.accountKey && match.sourceId && acc.sourceId === match.sourceId);
+              (hasAccKey && hasMatchKey
+                ? acc.accountKey === match.accountKey
+                : Boolean(match.sourceId && acc.targetSourceId && acc.targetSourceId === match.sourceId) ||
+                  Boolean(!hasAccKey && match.sourceId && acc.sourceId === match.sourceId));
             if (!matched) continue;
             for (const c of acc.conversations) {
               if (!c || typeof c.conversationId !== "string" || !Array.isArray(c.steps)) continue;

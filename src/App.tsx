@@ -18,7 +18,8 @@ import {
   readStoredJson,
   writeStoredJson,
 } from "@/lib/format";
-import { resolveModelPool, stripModelReasoningSuffix } from "@/lib/models";
+import { buildModelShortcuts, type ModelShortcutItem } from "@/lib/models";
+export { buildModelShortcuts, type ModelShortcutItem };
 import { bindPageResumeLifecycle, fetchWithRetry, isSilentFetchAbort } from "@/lib/resilientFetch";
 import { useDashboardAvatarMilestone } from "@/lib/avatarMilestones";
 import { useThemeState } from "@/lib/theme";
@@ -61,74 +62,6 @@ import {
 const CYCLE_STORAGE_KEY = "agy_quota_cycle_v2"; // 本地持久化配额周期选择偏好的键名（默认 7d 周周期）
 const VALID_CYCLE_SET = new Set<QuotaCycleMode>(["7d", "prev-7d", "all"]); // 固定枚举周期集合
 const WINDOW_CYCLE_RE = /^window:\d+:\d+$/; // 任意历史 7 天周期窗口标识正则
-
-/** 顶栏配额池快捷切换项结构 */
-export interface ModelShortcutItem {
-  tabValue: string; // Tabs 唯一值
-  modelQuery: string; // 传给 /api/summary?model= 的配额池标识（如 pool:claude / pool:gemini）
-  label: string; // 顶栏紧凑展示名称（如 Claude 池 / Gemini 池）
-  tooltip: string; // 悬停说明当前池涵盖的具体模型列表
-  hotkey: string; // 数字快捷键（1~9）
-}
-
-/**
- * 职责：按 AntiGravity 配额池规则生成顶栏快捷切换项，将 Opus 5.5 与后续 Sonnet 5.5 等归入同一「Claude 池」，Gemini 全系归入独立「Gemini 池」。
- * 思路：1) 扫描本机已出现的模型并归类到 Claude 池、Gemini 池或第三方池；2) 始终保持「全部 [1] / Claude 池 [2] / Gemini 池 [3]」双池清晰区分，池内新增同系模型（如 Sonnet 5.5）自动合并进同池页面而非拆散新标签。
- * 参数：availableModels — 服务端扫描出的本机全部已出现模型名称数组。
- * 返回值：配额池快捷切换项数组。
- */
-export function buildModelShortcuts(availableModels: string[]): ModelShortcutItem[] {
-  // 0. 清洗已出现的模型短名并按配额池归类展示在悬停说明中
-  const claudeModels = new Set<string>();
-  const geminiModels = new Set<string>();
-  const otherFamilies = new Map<string, string>();
-
-  for (const raw of availableModels) {
-    const base = stripModelReasoningSuffix(raw);
-    const lower = base.toLowerCase();
-    if (!base || lower === "unknown model" || lower.includes("gpt-oss")) continue;
-
-    const pool = resolveModelPool(lower);
-    if (pool === "claude") {
-      claudeModels.add(base.replace(/^claude\s+/i, "").trim());
-    } else if (pool === "gemini") {
-      geminiModels.add(base);
-    } else if (!otherFamilies.has(lower)) {
-      otherFamilies.set(lower, base);
-    }
-  }
-
-  // 1.1. 固定生成「全部 [1]」「Claude 池 [2]」「Gemini 池 [3]」三大核心视图
-  const claudeDesc =
-    claudeModels.size > 0
-      ? `同池共享配额（当前已含：${[...claudeModels].join("、")}；新增 Sonnet / Opus 自动归入本页）`
-      : "Claude 系列共享配额池（Opus 5.5 / Sonnet 5.5 等自动归入本页）";
-  const geminiDesc =
-    geminiModels.size > 0
-      ? `Gemini 系列独立配额池（当前已含：${[...geminiModels].join("、")}）`
-      : "Gemini 全系列独立配额池";
-
-  const items: ModelShortcutItem[] = [
-    { tabValue: "all", modelQuery: "", label: "全部", tooltip: "汇总全部配额池的总体消耗", hotkey: "1" },
-    { tabValue: "pool:claude", modelQuery: "pool:claude", label: "Claude 池", tooltip: claudeDesc, hotkey: "2" },
-    { tabValue: "pool:gemini", modelQuery: "pool:gemini", label: "Gemini 池", tooltip: geminiDesc, hotkey: "3" },
-  ];
-
-  // 1.2. 若未来出现非 Claude / 非 Gemini 的其他独立模型池，从快捷键 4 起顺延追加
-  let nextKey = 4;
-  for (const [query, label] of otherFamilies.entries()) {
-    items.push({
-      tabValue: query,
-      modelQuery: query,
-      label,
-      tooltip: `${label} 独立模型统计`,
-      hotkey: nextKey <= 9 ? String(nextKey) : "",
-    });
-    nextKey += 1;
-  }
-
-  return items;
-}
 
 /**
  * 职责：读取初始配额周期模式，默认选中「当前 7d 周周期」。
@@ -365,12 +298,13 @@ export function App() {
   // 1.2.1. 首屏加载完成后空闲静默预热其余核心配额池缓存，实现 1/2/3 快捷键 0ms 瞬切
   const hasSummary = summary !== null;
   useEffect(() => {
-    if (!hasSummary) return;
+    if (isCalendarRoute || !hasSummary) return;
     const targets = ["", "pool:claude", "pool:gemini"].filter(
       (m) => m !== selectedModel && !summaryCacheRef.current.has(`${selectedSource}|${cycle}|${selectedWorkspace}|${m}|${nodeLimitParam}`)
     );
     if (targets.length === 0) return;
     let cancelled = false;
+    const controller = new AbortController();
     const timer = window.setTimeout(async () => {
       for (const m of targets) {
         if (cancelled || document.visibilityState !== "visible") return;
@@ -382,10 +316,11 @@ export function App() {
           if (selectedWorkspace) params.set("workspace", selectedWorkspace);
           if (m) params.set("model", m);
           if (nodeLimitParam) params.set("nodeLimit", nodeLimitParam);
-          const res = await fetch(`/api/summary?${params.toString()}`);
+          const res = await fetch(`/api/summary?${params.toString()}`, { signal: controller.signal });
           if (!res.ok || cancelled) continue;
           const etag = res.headers.get("ETag");
           const data = (await res.json()) as DashboardSummaryPayload;
+          if (cancelled) return;
           if (etag) etagCacheRef.current.set(key, etag);
           summaryCacheRef.current.set(key, data);
           if (m === "" && !selectedWorkspace) avatar.ingestAllPoolsSummary(cycle, data);
@@ -396,9 +331,10 @@ export function App() {
     }, 450);
     return () => {
       cancelled = true;
+      controller.abort();
       window.clearTimeout(timer);
     };
-  }, [hasSummary, selectedSource, cycle, selectedWorkspace, selectedModel, nodeLimitParam]);
+  }, [isCalendarRoute, hasSummary, selectedSource, cycle, selectedWorkspace, selectedModel, nodeLimitParam]);
 
   // 1.3. 根据本机已扫描到的全部模型动态生成顶栏快捷切换按钮（新用 Sonnet 5.5 等会自动长出新按钮）
   const modelShortcuts = useMemo(
@@ -408,6 +344,7 @@ export function App() {
 
   // 1.4. 监听键盘数字快捷键 1~9，一键切换全部或任意已出现的模型统计面板
   useEffect(() => {
+    if (isCalendarRoute) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing || activeConvId !== null) {
         return;
@@ -427,7 +364,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [activeConvId, modelShortcuts]);
+  }, [isCalendarRoute, activeConvId, modelShortcuts]);
 
   // 1.5. 统计顶层主会话数量与当前快捷选中的模型名称供卡片展示
   const mainConvCount = useMemo(
@@ -461,7 +398,7 @@ export function App() {
   if (isCalendarRoute) {
     return (
       <Suspense fallback={<div className="py-16 text-center text-xs text-[var(--theme-text-muted)]">正在加载重置日历...</div>}>
-        <ResetCalendarPage onNavigateHome={() => navigateTo("/")} />
+        <ResetCalendarPage theme={theme} onNavigateHome={() => navigateTo("/")} />
       </Suspense>
     );
   }
@@ -753,7 +690,6 @@ export function App() {
               <div id="main-conversations" className="scroll-mt-24">
                 <ConversationExplorer
                   conversations={summary.conversations}
-                  availableWorkspaces={summary.availableWorkspaces}
                   selectedWorkspace={selectedWorkspace}
                   onWorkspaceChange={setSelectedWorkspace}
                   selectedModel={selectedModel}

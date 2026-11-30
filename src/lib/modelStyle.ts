@@ -65,12 +65,12 @@ export function resolveModelStyle(modelName: string, fallbackIndex: number): Mod
       avgTps: 0,
     };
   }
-  if (lower.includes("haiku")) {
+  if (lower.includes("haiku") || lower.includes("fable")) {
     const shortLabel = base.replace(/^claude[\s-]+/i, "").trim();
     return {
       familyKey: shortLabel.toLowerCase(),
       shortLabel,
-      color: "var(--theme-chart-5)",
+      color: lower.includes("fable") ? "var(--theme-chart-2)" : "var(--theme-chart-5)",
       poolTokens: 0,
       avgTps: 0,
     };
@@ -80,7 +80,9 @@ export function resolveModelStyle(modelName: string, fallbackIndex: number): Mod
     lower.includes("argon") ||
     lower.includes("carbon") ||
     lower.includes("neon") ||
-    lower.includes("hydrogen")
+    lower.includes("hydrogen") ||
+    lower.includes("lithium") ||
+    lower.includes("flash")
   ) {
     const stripped = lower.includes("flash")
       ? "Flash"

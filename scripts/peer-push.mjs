@@ -11,7 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline/promises";
 import zlib from "node:zlib";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { DEFAULT_MODEL_PRICING } from "../server/pricing";
 import { hashAccountEmail, sanitizeConversationForPeer, sanitizePeerId } from "../server/peerLedger";
 import { readLiveQuotaSnapshots } from "../server/resetStore";
@@ -37,7 +37,7 @@ function parseArgValue(flag) {
   return idx >= 0 && idx + 1 < process.argv.length ? process.argv[idx + 1] : "";
 }
 
-function loadEnvFile(filePath) {
+export function loadEnvFile(filePath) {
   if (!fs.existsSync(filePath)) return {};
   const out = {};
   for (const line of fs.readFileSync(filePath, "utf8").split(/\r?\n/)) {
@@ -46,12 +46,30 @@ function loadEnvFile(filePath) {
     const eq = t.indexOf("=");
     if (eq <= 0) continue;
     let val = t.slice(eq + 1).trim();
-    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+    if (val.length >= 2 && ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'")))) {
       val = val.slice(1, -1);
     }
     out[t.slice(0, eq).trim()] = val;
   }
   return out;
+}
+
+export function parseFiniteInt(raw, fallback, min) {
+  if (raw === undefined || raw === null || String(raw).trim() === "") {
+    return min !== undefined ? Math.max(min, fallback) : fallback;
+  }
+  const n = Number(raw);
+  const base = Number.isFinite(n) ? Math.trunc(n) : fallback;
+  return min !== undefined ? Math.max(min, base) : base;
+}
+
+function escapePlistXml(value) {
+  return String(value)
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&apos;");
 }
 
 function writeSecretEnv(filePath, entries) {
@@ -70,7 +88,7 @@ function buildPeerLedgerPayload(cfg) {
   const rawAnon = String(cfg.PEER_ANONYMIZE ?? "1").trim().toLowerCase();
   const anonymize = rawAnon !== "0" && rawAnon !== "false";
   const targetSourceId = (cfg.PEER_TARGET_SOURCE || "").trim() || undefined;
-  const maxDays = Math.max(7, Number(cfg.PEER_MAX_DAYS || 14));
+  const maxDays = parseFiniteInt(cfg.PEER_MAX_DAYS, 14, 7);
   const cutoffMs = Date.now() - maxDays * 24 * 3600_000;
 
   const stateRoot = process.env.AGY_STATE_DIR?.trim() || path.join(os.homedir(), ".hamiji-sta");
@@ -149,17 +167,56 @@ function loadSyncState() {
   }
 }
 
-function buildStateIndex(remoteUrl, payload, cfgMeta) {
+export function buildStateIndex(remoteUrl, payload, cfgMeta) {
   const accounts = {};
   for (const acc of payload.accounts) {
     const convHashes = {};
     for (const c of acc.conversations) convHashes[c.conversationId] = sha1(c);
     accounts[acc.sourceId] = {
       metaHash: sha1({ label: acc.label, accountKey: acc.accountKey, targetSourceId: acc.targetSourceId, weeklyQuota: acc.weeklyQuota, liveQuota: acc.liveQuota }),
+      hasWeeklyQuota: Boolean(acc.weeklyQuota && Object.keys(acc.weeklyQuota).length > 0),
+      hasLiveQuota: Boolean(acc.liveQuota && Object.keys(acc.liveQuota).length > 0),
       convHashes,
     };
   }
   return { remoteUrl, peerId: payload.peerId, label: payload.label, ...cfgMeta, revision: payload.revision, accounts };
+}
+
+export function buildPeerAccountDelta(prevAccounts, nextPayloadAccounts, nextStateAccounts) {
+  const accountPatches = [];
+  let upserted = 0;
+  let removed = 0;
+  const curSourceIds = new Set();
+  for (const acc of nextPayloadAccounts) {
+    curSourceIds.add(acc.sourceId);
+    const prevAcc = prevAccounts?.[acc.sourceId];
+    const prevHashes = prevAcc?.convHashes || {};
+    const nextAccState = nextStateAccounts[acc.sourceId];
+    const nextHashes = nextAccState.convHashes;
+    const upsert = acc.conversations.filter((c) => prevHashes[c.conversationId] !== nextHashes[c.conversationId]);
+    const removeIds = Object.keys(prevHashes).filter((id) => !(id in nextHashes));
+    const metaChanged = !prevAcc || prevAcc.metaHash !== nextAccState.metaHash;
+    if (upsert.length > 0 || removeIds.length > 0 || metaChanged) {
+      upserted += upsert.length;
+      removed += removeIds.length;
+      const hasWeekly = Boolean(acc.weeklyQuota && Object.keys(acc.weeklyQuota).length > 0);
+      const hasLive = Boolean(acc.liveQuota && Object.keys(acc.liveQuota).length > 0);
+      const clearWeekly = !hasWeekly && Boolean(prevAcc && (prevAcc.hasWeeklyQuota || (prevAcc.hasWeeklyQuota === undefined && metaChanged)));
+      const clearLive = !hasLive && Boolean(prevAcc && (prevAcc.hasLiveQuota || (prevAcc.hasLiveQuota === undefined && metaChanged)));
+      accountPatches.push({
+        sourceId: acc.sourceId,
+        label: acc.label,
+        ...(acc.accountKey ? { accountKey: acc.accountKey } : {}),
+        ...(acc.targetSourceId ? { targetSourceId: acc.targetSourceId } : {}),
+        ...(hasWeekly ? { weeklyQuota: acc.weeklyQuota } : clearWeekly ? { weeklyQuota: null } : {}),
+        ...(hasLive ? { liveQuota: acc.liveQuota } : clearLive ? { liveQuota: null } : {}),
+        upsert,
+        removeIds,
+      });
+    }
+  }
+  const removedAccountSources = Object.keys(prevAccounts || {}).filter((sid) => !curSourceIds.has(sid));
+  return { accountPatches, removedAccountSources, upserted, removed };
 }
 
 function saveSyncState(state) {
@@ -198,7 +255,7 @@ async function runPushOnce(envPath, force = false) {
   const rawAnon = String(cfg.PEER_ANONYMIZE ?? "1").trim().toLowerCase();
   const cfgMeta = {
     anonymize: rawAnon !== "0" && rawAnon !== "false",
-    maxDays: Math.max(7, Number(cfg.PEER_MAX_DAYS || 14)),
+    maxDays: parseFiniteInt(cfg.PEER_MAX_DAYS, 14, 7),
   };
   const payload = buildPeerLedgerPayload(cfg);
   const nextState = buildStateIndex(remoteUrl, payload, cfgMeta);
@@ -218,34 +275,11 @@ async function runPushOnce(envPath, force = false) {
   }
 
   if (canDelta) {
-    const accountPatches = [];
-    let upserted = 0;
-    let removed = 0;
-    const curSourceIds = new Set();
-    for (const acc of payload.accounts) {
-      curSourceIds.add(acc.sourceId);
-      const prevAcc = prev.accounts?.[acc.sourceId];
-      const prevHashes = prevAcc?.convHashes || {};
-      const nextHashes = nextState.accounts[acc.sourceId].convHashes;
-      const upsert = acc.conversations.filter((c) => prevHashes[c.conversationId] !== nextHashes[c.conversationId]);
-      const removeIds = Object.keys(prevHashes).filter((id) => !(id in nextHashes));
-      const metaChanged = !prevAcc || prevAcc.metaHash !== nextState.accounts[acc.sourceId].metaHash;
-      if (upsert.length > 0 || removeIds.length > 0 || metaChanged) {
-        upserted += upsert.length;
-        removed += removeIds.length;
-        accountPatches.push({
-          sourceId: acc.sourceId,
-          label: acc.label,
-          ...(acc.accountKey ? { accountKey: acc.accountKey } : {}),
-          ...(acc.targetSourceId ? { targetSourceId: acc.targetSourceId } : {}),
-          ...(acc.weeklyQuota ? { weeklyQuota: acc.weeklyQuota } : {}),
-          ...(acc.liveQuota ? { liveQuota: acc.liveQuota } : {}),
-          upsert,
-          removeIds,
-        });
-      }
-    }
-    const removedAccountSources = Object.keys(prev.accounts || {}).filter((sid) => !curSourceIds.has(sid));
+    const { accountPatches, removedAccountSources, upserted, removed } = buildPeerAccountDelta(
+      prev.accounts,
+      payload.accounts,
+      nextState.accounts
+    );
     if (accountPatches.length === 0 && removedAccountSources.length === 0 && !force) {
       return;
     }
@@ -280,6 +314,81 @@ async function runPushOnce(envPath, force = false) {
   console.log(`[mitok-peer-push] ${new Date().toISOString()} FULL peer=${payload.peerId} accounts=${payload.accounts.length} convs=${totalConvs} gz=${fullResp.gzLen}B rev=${payload.revision}`);
 }
 
+export function buildPeerEnvEntries(existing, resolved) {
+  return {
+    ...existing,
+    REMOTE_URL: resolved.remoteUrl.replace(/\/+$/, ""),
+    PUSH_TOKEN: resolved.pushToken,
+    PEER_ID: sanitizePeerId(resolved.peerId),
+    PEER_LABEL: resolved.peerLabel,
+    PEER_ANONYMIZE: resolved.anonymize,
+    PEER_MAX_DAYS: String(parseFiniteInt(resolved.maxDays, 14, 7)),
+    PEER_INTERVAL_SEC: String(parseFiniteInt(resolved.intervalSec, 180, 60)),
+  };
+}
+
+export function buildPeerPlistXml({
+  label,
+  execPath,
+  tsxBin,
+  scriptPath,
+  repoRoot,
+  homeDir,
+  pathEnv,
+  envPath,
+  intervalSec,
+  outLog,
+  errLog,
+}) {
+  const safeInterval = parseFiniteInt(intervalSec, 180, 60);
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${escapePlistXml(label)}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${escapePlistXml(execPath)}</string>
+    <string>${escapePlistXml(tsxBin)}</string>
+    <string>${escapePlistXml(scriptPath)}</string>
+    <string>--sync</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>${escapePlistXml(repoRoot)}</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>${escapePlistXml(homeDir)}</string>
+    <key>NODE_OPTIONS</key>
+    <string>--no-warnings</string>
+    <key>PATH</key>
+    <string>${escapePlistXml(pathEnv)}</string>
+    <key>MITOK_PEER_ENV</key>
+    <string>${escapePlistXml(envPath)}</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StartInterval</key>
+  <integer>${safeInterval}</integer>
+  <key>StandardOutPath</key>
+  <string>${escapePlistXml(outLog)}</string>
+  <key>StandardErrorPath</key>
+  <string>${escapePlistXml(errLog)}</string>
+</dict>
+</plist>
+`;
+}
+
+async function bootoutAndWait(serviceTarget) {
+  spawnSync("launchctl", ["bootout", serviceTarget], { stdio: "ignore" });
+  for (let i = 0; i < 14; i += 1) {
+    const res = spawnSync("launchctl", ["print", serviceTarget], { stdio: "ignore", timeout: 5_000 });
+    if (res.status !== 0) return;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+}
+
 async function installPeerPusher(envPath) {
   const existing = loadEnvFile(envPath);
   let remoteUrl = (process.env.REMOTE_URL || existing.REMOTE_URL || "").trim();
@@ -287,8 +396,8 @@ async function installPeerPusher(envPath) {
   let peerId = (process.env.PEER_ID || existing.PEER_ID || "office-mac").trim();
   let peerLabel = (process.env.PEER_LABEL || existing.PEER_LABEL || "公司 Mac").trim();
   const anonymize = (process.env.PEER_ANONYMIZE || existing.PEER_ANONYMIZE || "1").trim();
-  const maxDays = String(Math.max(7, Number(process.env.PEER_MAX_DAYS || existing.PEER_MAX_DAYS || 14)));
-  const intervalSec = Math.max(60, Number(process.env.PEER_INTERVAL_SEC || existing.PEER_INTERVAL_SEC || 180));
+  const maxDays = parseFiniteInt(process.env.PEER_MAX_DAYS || existing.PEER_MAX_DAYS, 14, 7);
+  const intervalSec = parseFiniteInt(process.env.PEER_INTERVAL_SEC || existing.PEER_INTERVAL_SEC, 180, 60);
 
   if ((!remoteUrl || !pushToken) && process.stdin.isTTY) {
     const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
@@ -306,15 +415,13 @@ async function installPeerPusher(envPath) {
     throw new Error("未提供 REMOTE_URL 或 PUSH_TOKEN，请在交互终端或通过环境变量传入后重试。");
   }
 
-  writeSecretEnv(envPath, {
-    REMOTE_URL: remoteUrl.replace(/\/+$/, ""),
-    PUSH_TOKEN: pushToken,
-    PEER_ID: sanitizePeerId(peerId),
-    PEER_LABEL: peerLabel,
-    PEER_ANONYMIZE: anonymize,
-    PEER_MAX_DAYS: maxDays,
-    PEER_INTERVAL_SEC: String(intervalSec),
-  });
+  const envBase = process.env.PEER_TARGET_SOURCE?.trim()
+    ? { ...existing, PEER_TARGET_SOURCE: process.env.PEER_TARGET_SOURCE.trim() }
+    : existing;
+  writeSecretEnv(
+    envPath,
+    buildPeerEnvEntries(envBase, { remoteUrl, pushToken, peerId, peerLabel, anonymize, maxDays, intervalSec })
+  );
   console.log(`已保存副机推送配置（chmod 600）：${envPath}`);
 
   await runPushOnce(envPath, true);
@@ -330,45 +437,23 @@ async function installPeerPusher(envPath) {
   const logDir = path.join(CONFIG_DIR, "logs");
   fs.mkdirSync(logDir, { recursive: true, mode: 0o700 });
 
-  const plist = `<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>${LAUNCHD_LABEL}</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>${process.execPath}</string>
-    <string>${tsxBin}</string>
-    <string>${scriptPath}</string>
-    <string>--sync</string>
-  </array>
-  <key>WorkingDirectory</key>
-  <string>${REPO_ROOT}</string>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>HOME</key>
-    <string>${os.homedir()}</string>
-    <key>PATH</key>
-    <string>${path.dirname(process.execPath)}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
-    <key>MITOK_PEER_ENV</key>
-    <string>${envPath}</string>
-  </dict>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>StartInterval</key>
-  <integer>${intervalSec}</integer>
-  <key>StandardOutPath</key>
-  <string>${path.join(logDir, "peer-pusher.out.log")}</string>
-  <key>StandardErrorPath</key>
-  <string>${path.join(logDir, "peer-pusher.err.log")}</string>
-</dict>
-</plist>
-`;
+  const plist = buildPeerPlistXml({
+    label: LAUNCHD_LABEL,
+    execPath: process.execPath,
+    tsxBin,
+    scriptPath,
+    repoRoot: REPO_ROOT,
+    homeDir: os.homedir(),
+    pathEnv: `${path.dirname(process.execPath)}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`,
+    envPath,
+    intervalSec,
+    outLog: path.join(logDir, "peer-pusher.out.log"),
+    errLog: path.join(logDir, "peer-pusher.err.log"),
+  });
   fs.mkdirSync(path.dirname(PLIST_PATH), { recursive: true });
   fs.writeFileSync(PLIST_PATH, plist, "utf8");
   const uid = process.getuid();
-  spawnSync("launchctl", ["bootout", `gui/${uid}/${LAUNCHD_LABEL}`], { stdio: "ignore" });
+  await bootoutAndWait(`gui/${uid}/${LAUNCHD_LABEL}`);
   const boot = spawnSync("launchctl", ["bootstrap", `gui/${uid}`, PLIST_PATH], { stdio: "inherit" });
   if (boot.status !== 0) throw new Error(`launchctl bootstrap 失败 (exit=${boot.status})`);
   console.log(`已安装定时同步任务 ${LAUNCHD_LABEL}（每 ${intervalSec} 秒静默推一次，跑完即退出不常驻内存）`);
@@ -385,11 +470,22 @@ function uninstallPeerPusher() {
   }
 }
 
-const envPath = path.resolve(parseArgValue("--env") || process.env.MITOK_PEER_ENV || DEFAULT_ENV_PATH);
-if (process.argv.includes("--install")) {
-  await installPeerPusher(envPath);
-} else if (process.argv.includes("--uninstall")) {
-  uninstallPeerPusher();
-} else {
-  await runPushOnce(envPath, process.argv.includes("--force") || process.argv.includes("--once"));
+function isDirectRun(metaUrl, argv1 = process.argv[1]) {
+  if (typeof argv1 !== "string" || !argv1) return false;
+  try {
+    return pathToFileURL(fs.realpathSync(fileURLToPath(metaUrl))).href === pathToFileURL(fs.realpathSync(path.resolve(argv1))).href;
+  } catch {
+    return pathToFileURL(path.resolve(argv1)).href === metaUrl;
+  }
+}
+
+if (isDirectRun(import.meta.url, process.argv[1])) {
+  const envPath = path.resolve(parseArgValue("--env") || process.env.MITOK_PEER_ENV || DEFAULT_ENV_PATH);
+  if (process.argv.includes("--install")) {
+    await installPeerPusher(envPath);
+  } else if (process.argv.includes("--uninstall")) {
+    uninstallPeerPusher();
+  } else {
+    await runPushOnce(envPath, process.argv.includes("--force") || process.argv.includes("--once"));
+  }
 }

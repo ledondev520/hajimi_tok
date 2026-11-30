@@ -1,6 +1,6 @@
 /**
- * Input: React 钩子、GlobalKpiTotals/LivePoolQuotaSnapshot/QuotaCycleInfo 类型与 @/lib/format 周校准计算工具。
- * Output: 导出 useWeeklyCalibration Hook 及 resolveLiveWeeklyCalibration / selectActiveWeeklyCalibration 纯函数，封装周配额剩余%读取、只读云端镜像实时快照跟随与本地防抖写回逻辑。
+ * Input: React 钩子、GlobalKpiTotals/LivePoolQuotaSnapshot/QuotaCycleInfo 类型、@/lib/format 周校准计算工具与 @/lib/resilientFetch 抗瞬断请求原语。
+ * Output: 导出 useWeeklyCalibration Hook 及 resolveLiveWeeklyCalibration / selectActiveWeeklyCalibration 纯函数，封装周配额剩余%读取、只读云端镜像实时快照跟随与按池隔离防抖写回/卸载立即刷盘逻辑。
  * Pos: 看板周配额校准状态逻辑层（src/lib/useWeeklyCalibration.ts），解耦 KpiCards 展示组件与网络同步细节。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -13,6 +13,7 @@ import {
   writeStoredJson,
   type WeeklyQuotaCalibration,
 } from "@/lib/format";
+import { fetchWithRetry, isSilentFetchAbort } from "@/lib/resilientFetch";
 
 const WEEKLY_CALIBRATION_STORAGE_KEY = "agy_weekly_quota_calibrations_v1";
 
@@ -133,8 +134,32 @@ export function useWeeklyCalibration({
   const deletedAtByKeyRef = useRef<Map<string, number>>(new Map());
   const isUserEditingRef = useRef(false);
   const prevCalibrationKeyRef = useRef(calibrationKey);
-  const syncTimerRef = useRef<number | null>(null);
+  const pendingTimersRef = useRef<Map<string, { timer: number; flush: () => void }>>(new Map());
+  const mountedRef = useRef(true);
   const appliedLiveAtRef = useRef("");
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const clearPendingTimer = (k: string) => {
+    const pending = pendingTimersRef.current.get(k);
+    if (pending) {
+      window.clearTimeout(pending.timer);
+      pendingTimersRef.current.delete(k);
+    }
+  };
+  const flushAllPendingTimers = () => {
+    const entries = [...pendingTimersRef.current.values()];
+    pendingTimersRef.current.clear();
+    for (const entry of entries) {
+      window.clearTimeout(entry.timer);
+      entry.flush();
+    }
+  };
 
   const bumpKeySeq = (k: string): number => {
     const next = (keyMutationSeqRef.current.get(k) ?? 0) + 1;
@@ -146,7 +171,10 @@ export function useWeeklyCalibration({
     reqSeq: number | undefined,
     payload: { calibrations?: Record<string, WeeklyQuotaCalibration> } | null
   ) => {
-    if (!payload?.calibrations || keyMutationSeqRef.current.get(reqKey) !== reqSeq) return;
+    if (keyMutationSeqRef.current.get(reqKey) === reqSeq && !pendingTimersRef.current.has(reqKey)) {
+      userTouchedKeysRef.current.delete(reqKey);
+    }
+    if (!mountedRef.current || !payload?.calibrations || keyMutationSeqRef.current.get(reqKey) !== reqSeq) return;
     const authoritative = payload.calibrations[reqKey];
     setCalibrations((prev) => {
       const next = { ...prev };
@@ -159,15 +187,34 @@ export function useWeeklyCalibration({
 
   useEffect(() => {
     let cancelled = false;
+    let synced = false;
+    let activeController: AbortController | null = null;
+    let retryTimer: number | null = null;
+    setCalibrationsSynced(false);
     setServerReadOnly(false);
-    (async () => {
+
+    const scheduleRetryIfUnsynced = () => {
+      if (cancelled || synced || retryTimer !== null) return;
+      retryTimer = window.setTimeout(() => {
+        retryTimer = null;
+        if (!cancelled && !synced && document.visibilityState === "visible") {
+          void syncFromServer();
+        }
+      }, 15_000);
+    };
+
+    const syncFromServer = async () => {
+      if (cancelled) return;
+      activeController?.abort();
+      const controller = new AbortController();
+      activeController = controller;
       try {
-        const res = await fetch(calUrl);
+        const res = await fetchWithRetry(calUrl, { signal: controller.signal });
+        if (cancelled || controller.signal.aborted) return;
         if (!res.ok) {
-          if (!cancelled) {
-            const errJson = (await res.json().catch(() => null)) as { error?: string } | null;
-            setCalibrationSyncError(errJson?.error || "周校准读取异常");
-          }
+          const errJson = (await res.json().catch(() => null)) as { error?: string } | null;
+          setCalibrationSyncError(errJson?.error || "周校准读取异常");
+          scheduleRetryIfUnsynced();
           return;
         }
         const data = (await res.json()) as {
@@ -175,7 +222,7 @@ export function useWeeklyCalibration({
           initialized?: boolean;
           readOnly?: boolean;
         } | null;
-        if (cancelled || !data?.calibrations) return;
+        if (cancelled || controller.signal.aborted || !data?.calibrations) return;
         const isReadOnly = Boolean(data.readOnly);
         setServerReadOnly(isReadOnly);
 
@@ -190,6 +237,7 @@ export function useWeeklyCalibration({
             return next;
           });
           setCalibrationSyncError("");
+          synced = true;
           setCalibrationsSynced(true);
           return;
         }
@@ -199,6 +247,7 @@ export function useWeeklyCalibration({
           setCalibrations(data.calibrations);
           writeStoredJson(calStoreKey, data.calibrations);
           setCalibrationSyncError("");
+          synced = true;
           setCalibrationsSynced(true);
           return;
         }
@@ -207,24 +256,40 @@ export function useWeeklyCalibration({
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ batch: local }),
+          signal: controller.signal,
         });
-        if (cancelled) return;
+        if (cancelled || controller.signal.aborted) return;
         const payload = (await postRes.json().catch(() => null)) as { calibrations?: Record<string, WeeklyQuotaCalibration>; error?: string } | null;
         if ((postRes.ok || postRes.status === 409) && payload?.calibrations) {
           setCalibrations(payload.calibrations);
           writeStoredJson(calStoreKey, payload.calibrations);
           setCalibrationSyncError("");
+          synced = true;
           setCalibrationsSynced(true);
         } else if (!cancelled) {
           setCalibrationSyncError(payload?.error || "历史校准迁移失败");
+          scheduleRetryIfUnsynced();
         }
-      } catch {
-        if (!cancelled) setCalibrationSyncError("周校准同步失败");
+      } catch (err) {
+        if (cancelled || isSilentFetchAbort(err, controller.signal)) return;
+        setCalibrationSyncError("周校准同步失败");
+        scheduleRetryIfUnsynced();
       }
-    })();
+    };
+
+    void syncFromServer();
+    const onResume = () => {
+      if (document.visibilityState === "visible") void syncFromServer();
+    };
+    document.addEventListener("visibilitychange", onResume);
+    window.addEventListener("online", onResume);
     return () => {
       cancelled = true;
-      if (syncTimerRef.current !== null) window.clearTimeout(syncTimerRef.current);
+      activeController?.abort();
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+      document.removeEventListener("visibilitychange", onResume);
+      window.removeEventListener("online", onResume);
+      flushAllPendingTimers();
     };
   }, [calUrl, calStoreKey]);
 
@@ -269,22 +334,21 @@ export function useWeeklyCalibration({
 
   const handleRemainingPctChange = (raw: string) => {
     if (!canWriteWeeklyCalibration || !calibrationKey) return;
+    const reqKey = calibrationKey;
     isUserEditingRef.current = true;
-    userTouchedKeysRef.current.add(calibrationKey);
+    userTouchedKeysRef.current.add(reqKey);
     setDraftPct(raw);
-    if (syncTimerRef.current !== null) {
-      window.clearTimeout(syncTimerRef.current);
-      syncTimerRef.current = null;
-    }
+    clearPendingTimer(reqKey);
     const trimmed = raw.trim();
     if (!trimmed) {
-      const keysToRemove = Array.from(new Set([calibrationKey, matchedCalibration?.key].filter((k): k is string => Boolean(k))));
+      const keysToRemove = Array.from(new Set([reqKey, matchedCalibration?.key].filter((k): k is string => Boolean(k))));
       const delSeqMap = new Map<string, number>();
       const deletedAtMs = Date.now();
       const deletedAtIso = new Date(deletedAtMs).toISOString();
       for (const k of keysToRemove) {
         delSeqMap.set(k, bumpKeySeq(k));
         deletedAtByKeyRef.current.set(k, deletedAtMs);
+        userTouchedKeysRef.current.add(k);
       }
       setCalibrations((prev) => {
         const next = { ...prev };
@@ -296,8 +360,9 @@ export function useWeeklyCalibration({
         writeStoredJson(calStoreKey, next);
         return next;
       });
-      syncTimerRef.current = window.setTimeout(() => {
-        isUserEditingRef.current = false;
+      const flush = () => {
+        pendingTimersRef.current.delete(reqKey);
+        if (pendingTimersRef.current.size === 0) isUserEditingRef.current = false;
         for (const k of keysToRemove) {
           const reqSeq = delSeqMap.get(k);
           void fetch(`/api/calibrations?${srcQ ? `${srcQ}&` : ""}key=${encodeURIComponent(k)}&at=${encodeURIComponent(deletedAtIso)}`, { method: "DELETE" })
@@ -305,12 +370,13 @@ export function useWeeklyCalibration({
             .then((payload) => syncAuthoritativeKey(k, reqSeq, payload))
             .catch(() => undefined);
         }
-      }, 250);
+      };
+      const timer = window.setTimeout(flush, 250);
+      pendingTimersRef.current.set(reqKey, { timer, flush });
       return;
     }
     const parsed = Number(trimmed);
     if (!Number.isFinite(parsed) || parsed < 0 || parsed >= 100) return;
-    const reqKey = calibrationKey;
     const reqSeq = bumpKeySeq(reqKey);
     deletedAtByKeyRef.current.delete(reqKey);
     const entry: WeeklyQuotaCalibration = {
@@ -324,8 +390,9 @@ export function useWeeklyCalibration({
       writeStoredJson(calStoreKey, next);
       return next;
     });
-    syncTimerRef.current = window.setTimeout(() => {
-      isUserEditingRef.current = false;
+    const flush = () => {
+      pendingTimersRef.current.delete(reqKey);
+      if (pendingTimersRef.current.size === 0) isUserEditingRef.current = false;
       void fetch(calUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -334,7 +401,9 @@ export function useWeeklyCalibration({
         .then((res) => (res.ok ? res.json() : null))
         .then((payload) => syncAuthoritativeKey(reqKey, reqSeq, payload))
         .catch(() => undefined);
-    }, 300);
+    };
+    const timer = window.setTimeout(flush, 300);
+    pendingTimersRef.current.set(reqKey, { timer, flush });
   };
 
   return {
@@ -346,6 +415,15 @@ export function useWeeklyCalibration({
     weeklyProjection,
     draftPct,
     handleRemainingPctChange,
-    onDraftBlur: () => { isUserEditingRef.current = false; },
+    onDraftBlur: () => {
+      isUserEditingRef.current = false;
+      const trimmed = draftPct.trim();
+      if (trimmed !== "") {
+        const parsed = Number(trimmed);
+        if (!Number.isFinite(parsed) || parsed < 0 || parsed >= 100) {
+          setDraftPct(activeCalibration ? String(activeCalibration.remainingPct) : "");
+        }
+      }
+    },
   };
 }
