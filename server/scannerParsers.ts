@@ -1,7 +1,7 @@
 /**
  * Input: node:fs、node:os、node:path、node:sqlite，以及 ./pricing、./protobuf 与 src/types/telemetry.ts。
- * Output: 导出 JsonlStepItem、JsonlTailState、openSqliteSafe、getFileMtimeMs、getFileSig、normalizeIsoTime、parsePbtxtAnnotation、parseTranscriptJsonl、parseTranscriptJsonlIncremental 与 mergeHybridSteps。
- * Pos: 服务端遥测采集底层解析模块，负责零拷贝优先 SQLite 只读访问、pbtxt 标注解码、transcript.jsonl 增量尾部快扫与双源步骤配对融合（server/scannerParsers.ts）。
+ * Output: 导出 JsonlStepItem、JsonlTailState、detectAntigravityQuotaExhaustion、openSqliteSafe、getFileMtimeMs、getFileSig、normalizeIsoTime、parsePbtxtAnnotation、parseTranscriptJsonl、parseTranscriptJsonlIncremental 与 mergeHybridSteps。
+ * Pos: 服务端遥测采集底层解析模块，负责零拷贝优先 SQLite 只读访问、pbtxt 标注解码、transcript.jsonl 增量尾部快扫（含配额耗尽报错捕获）与双源步骤配对融合（server/scannerParsers.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 
@@ -223,6 +223,14 @@ export function parsePbtxtAnnotation(pbtxtPath: string): { title: string; archiv
   } catch { return { title: "", archived: false, planExecute: false, sideQuestionTitles }; }
 }
 
+/** transcript.jsonl 中捕获的单条 Antigravity 配额耗尽报错记录 */
+export interface JsonlQuotaExhaustedItem {
+  timestamp: string;
+  modelHint: string;
+  resetTime?: string;
+  message: string;
+}
+
 /** transcript.jsonl 解析结果 */
 export interface ParsedTranscriptJsonl {
   steps: JsonlStepItem[];
@@ -231,6 +239,7 @@ export interface ParsedTranscriptJsonl {
   maxStepIndex: number;
   earliestAt: string;
   latestAt: string;
+  quotaExhausted?: JsonlQuotaExhaustedItem[];
 }
 
 /** transcript.jsonl 增量尾部读取游标状态（仅按完整换行行推进，支持追加秒读与原地覆写/截断自动回退全量） */
@@ -245,6 +254,49 @@ export interface JsonlTailState extends ParsedTranscriptJsonl {
 
 const STEP_IDX_RE = /"(?:step_index|stepIndex)"\s*:\s*(\d+)/;
 const CREATED_AT_RE = /"(?:created_at|timestamp)"\s*:\s*"([^"]+)"/;
+const QUOTA_EXHAUSTED_RE = /individual quota reached|baseline quota will refresh on|enable ai credit overages/i;
+const QUOTA_REFRESH_TIME_RE = /baseline quota will refresh on\s+(\d{4}[/-]\d{1,2}[/-]\d{1,2}[T\s]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)/i;
+
+/** 从报错文本中识别 Antigravity 官方配额耗尽信号，并尽量提取官方刷新时刻 ISO */
+export function detectAntigravityQuotaExhaustion(text: string): { resetTime?: string; message: string } | null {
+  if (!text || !QUOTA_EXHAUSTED_RE.test(text)) return null;
+  let resetTime: string | undefined;
+  const tm = text.match(QUOTA_REFRESH_TIME_RE);
+  if (tm && tm[1]) {
+    const raw = tm[1].trim();
+    if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(raw)) {
+      const ms = Date.parse(raw);
+      if (Number.isFinite(ms) && ms > 0) resetTime = new Date(ms).toISOString();
+    } else {
+      const parts = raw.match(/^(\d{4})[/-](\d{1,2})[/-](\d{1,2})[T\s](\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+      if (parts) {
+        const d = new Date(Number(parts[1]), Number(parts[2]) - 1, Number(parts[3]), Number(parts[4]), Number(parts[5]), Number(parts[6] ?? 0));
+        if (!Number.isNaN(d.getTime())) resetTime = d.toISOString();
+      }
+    }
+  }
+  return { ...(resetTime ? { resetTime } : {}), message: text.replace(/\s+/g, " ").trim().slice(0, 160) };
+}
+
+function extractErrorTextFromJsonlObj(obj: Record<string, unknown>): string {
+  const parts: string[] = [];
+  for (const key of ["error_message", "errorMessage", "status_message", "statusMessage"]) {
+    if (typeof obj[key] === "string" && obj[key]) parts.push(obj[key] as string);
+  }
+  if (typeof obj.error === "string" && obj.error) parts.push(obj.error);
+  else if (obj.error && typeof obj.error === "object") {
+    const e = obj.error as Record<string, unknown>;
+    for (const k of ["message", "details", "detail", "error", "reason"]) {
+      if (typeof e[k] === "string" && e[k]) parts.push(e[k] as string);
+    }
+  }
+  if (parts.length === 0 && typeof obj.type === "string" && /error|fail|quota|limit/i.test(obj.type)) {
+    for (const k of ["message", "content", "text"]) {
+      if (typeof obj[k] === "string" && obj[k]) parts.push(obj[k] as string);
+    }
+  }
+  return parts.join(" ");
+}
 
 /** 逐行增量解析 transcript.jsonl 文本片段并累加至目标状态对象 */
 function consumeJsonlChunk(
@@ -261,7 +313,8 @@ function consumeJsonlChunk(
     if (
       line.length > 1024 &&
       !line.includes('"PLANNER_RESPONSE"') &&
-      !line.includes('"USER_INPUT"')
+      !line.includes('"USER_INPUT"') &&
+      !QUOTA_EXHAUSTED_RE.test(line)
     ) {
       const head = line.slice(0, 512);
       const sm = head.match(STEP_IDX_RE) ?? line.slice(-256).match(STEP_IDX_RE);
@@ -296,20 +349,33 @@ function consumeJsonlChunk(
           const preview = cleaned.replace(/\s+/g, " ").trim();
           if (preview) state.firstPromptPreview = preview.slice(0, 140);
         }
-      } else if (obj.type === "PLANNER_RESPONSE") {
-        const calls = Array.isArray(obj.tool_calls) ? obj.tool_calls : [];
-        const toolNames = calls.map((t) => (t && typeof (t as { name?: unknown }).name === "string" ? (t as { name: string }).name : "")).filter(Boolean);
-        const hasInputTokens = obj.input_tokens !== undefined && obj.input_tokens !== null;
-        const hasCacheReadTokens = obj.cache_read_tokens !== undefined && obj.cache_read_tokens !== null;
-        const hasOutputTokens = obj.output_tokens !== undefined && obj.output_tokens !== null;
-        state.steps.push({
-          stepIndex, timestamp: ts || fallbackIso,
-          inputTokens: Math.max(0, Number(obj.input_tokens ?? 0)),
-          cacheReadTokens: Math.max(0, Number(obj.cache_read_tokens ?? 0)),
-          outputTokens: Math.max(0, Number(obj.output_tokens ?? 0)),
-          hasInputTokens, hasCacheReadTokens, hasOutputTokens,
-          inferredModelName: state.activeModelFromSettings, toolNames,
-        });
+      } else {
+        if (obj.type === "PLANNER_RESPONSE") {
+          const calls = Array.isArray(obj.tool_calls) ? obj.tool_calls : [];
+          const toolNames = calls.map((t) => (t && typeof (t as { name?: unknown }).name === "string" ? (t as { name: string }).name : "")).filter(Boolean);
+          const hasInputTokens = obj.input_tokens !== undefined && obj.input_tokens !== null;
+          const hasCacheReadTokens = obj.cache_read_tokens !== undefined && obj.cache_read_tokens !== null;
+          const hasOutputTokens = obj.output_tokens !== undefined && obj.output_tokens !== null;
+          state.steps.push({
+            stepIndex, timestamp: ts || fallbackIso,
+            inputTokens: Math.max(0, Number(obj.input_tokens ?? 0)),
+            cacheReadTokens: Math.max(0, Number(obj.cache_read_tokens ?? 0)),
+            outputTokens: Math.max(0, Number(obj.output_tokens ?? 0)),
+            hasInputTokens, hasCacheReadTokens, hasOutputTokens,
+            inferredModelName: state.activeModelFromSettings, toolNames,
+          });
+        }
+        const errText = extractErrorTextFromJsonlObj(obj);
+        const exhausted = errText ? detectAntigravityQuotaExhaustion(errText) : null;
+        if (exhausted) {
+          if (!state.quotaExhausted) state.quotaExhausted = [];
+          state.quotaExhausted.push({
+            timestamp: ts || fallbackIso,
+            modelHint: typeof obj.model === "string" && obj.model ? obj.model : state.activeModelFromSettings,
+            ...(exhausted.resetTime ? { resetTime: exhausted.resetTime } : {}),
+            message: exhausted.message,
+          });
+        }
       }
     } catch { /* 忽略损坏行 */ }
   }
@@ -367,6 +433,7 @@ export function parseTranscriptJsonlIncremental(
           maxStepIndex: prevTail.maxStepIndex,
           earliestAt: prevTail.earliestAt,
           latestAt: prevTail.latestAt,
+          ...(prevTail.quotaExhausted ? { quotaExhausted: prevTail.quotaExhausted } : {}),
         }
       : {
           ino: st.ino,
@@ -420,6 +487,7 @@ export function parseTranscriptJsonlIncremental(
         maxStepIndex: tail.maxStepIndex,
         earliestAt: tail.earliestAt,
         latestAt: tail.latestAt,
+        ...(tail.quotaExhausted ? { quotaExhausted: [...tail.quotaExhausted] } : {}),
       };
       consumeJsonlChunk(trailingText, fallbackIso, snap, tail.lineIndex);
       return { result: snap, tail };

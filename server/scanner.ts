@@ -9,7 +9,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { ConversationDetail, DataSourceHealth, ModelPriceRate, StepUsageRecord } from "../src/types/telemetry";
+import type { PoolQuotaExhaustedEvent, TelemetryScanSnapshot } from "./adapter";
 import { calculateStepCost, DEFAULT_MODEL_PRICING, matchModelRate } from "./pricing";
+import { matchesModelQuery } from "./quotaCycle";
 import { decodeGenMetadata, type ParsedGenMetadata } from "./protobuf";
 import { createPersistentScanCache, internStepRecords } from "./scanCache";
 import {
@@ -45,6 +47,7 @@ interface CachedConversationEntry {
   fingerprint: string; // 多源文件 mtimeMs:size 组合指纹
   detail: ConversationDetail; // 已构建的会话详情快照
   readMode: "wal-readonly" | "immutable-fallback" | "none"; // 最近一次 SQLite 读取模式
+  quotaExhaustedEvents?: PoolQuotaExhaustedEvent[]; // 可选：该会话捕获的配额耗尽报错事件
 }
 
 /** 活跃长会话增量尾部游标（仅缓存最近 8 条变更中的会话，支持 JSONL 追加读与 SQLite 主键尾部 O(log N) 增量读） */
@@ -96,7 +99,7 @@ export function createTelemetryScanner(
   const SCAN_TTL_MS = 4000; // 短时扫描结果复用窗口（4s），避免单次多源汇总或切池期间重复 stat/SQLite 阻塞
   let scanVersion = 0; // 数据实际变更版本号，供聚合层安全命中结果缓存
   let lastScanAt = 0; // 上次完整增量扫描的时间戳
-  let lastSnapshot: { conversations: ConversationDetail[]; health: DataSourceHealth; version: number } | null = null;
+  let lastSnapshot: TelemetryScanSnapshot | null = null;
   let lastSummarySig = ""; // conversation_summaries.db + -wal 指纹缓存，未变时免拷贝重开 SQLite
   let lastSummaryMap = new Map<string, SummaryDbRow>();
   let lastSummaryMode: "wal-readonly" | "immutable-fallback" | "none" = "none";
@@ -117,7 +120,7 @@ export function createTelemetryScanner(
       return lastSnapshot && Date.now() - lastScanAt < maxAgeMs ? lastSnapshot : null;
     },
     /** 执行增量或强制全量扫描（forceRefresh 清空指纹缓存重读）。 */
-    scan(forceRefresh = false): { conversations: ConversationDetail[]; health: DataSourceHealth; version: number } {
+    scan(forceRefresh = false): TelemetryScanSnapshot {
       const now = Date.now();
       if (!forceRefresh && lastSnapshot && now - lastScanAt < SCAN_TTL_MS) {
         return lastSnapshot;
@@ -208,6 +211,7 @@ export function createTelemetryScanner(
       // 3. 逐会话增量扫描（单会话读取异常隔离且不缓存失败快照，恢复后下次自动重试）
       const t3ThreadMap = t3ThreadIndex.load(forceRefresh);
       const conversations: ConversationDetail[] = [];
+      const quotaExhaustedEvents: PoolQuotaExhaustedEvent[] = [];
       let hadAnyReadError = false;
       for (const id of allIds) {
         const dbPath = path.join(convDir, `${id}.db`), jsonlPath = path.join(brainDir, id, ".system_generated", "logs", "transcript.jsonl");
@@ -222,7 +226,12 @@ export function createTelemetryScanner(
           hit.fingerprint === fp &&
           (!forceRefresh || now - Math.max(getFileMtimeMs(jsonlPath), getFileMtimeMs(dbPath)) > 60_000)
         );
-        if (canReuseHit && hit) { trackMode(hit.readMode); conversations.push(hit.detail); continue; }
+        if (canReuseHit && hit) {
+          trackMode(hit.readMode);
+          conversations.push(hit.detail);
+          if (hit.quotaExhaustedEvents?.length) quotaExhaustedEvents.push(...hit.quotaExhaustedEvents);
+          continue;
+        }
         changed = true;
         parsedCount += 1;
 
@@ -231,7 +240,7 @@ export function createTelemetryScanner(
         const latestMtime = Math.max(getFileMtimeMs(jsonlPath), getFileMtimeMs(dbPath));
         const fallbackIso = normalizeIsoTime(sRow?.last_modified_time, new Date(latestMtime > 0 ? latestMtime : Date.now()).toISOString());
         const pbtxt = parsePbtxtAnnotation(pbtxtPath);
-        let jsonl = { steps: [] as JsonlStepItem[], firstPromptPreview: "", activeModelFromSettings: "", maxStepIndex: -1, earliestAt: "", latestAt: "" };
+        let jsonl: ReturnType<typeof parseTranscriptJsonlIncremental>["result"] = { steps: [] as JsonlStepItem[], firstPromptPreview: "", activeModelFromSettings: "", maxStepIndex: -1, earliestAt: "", latestAt: "" };
         let nextJsonlTail: JsonlTailState | null = null;
         try {
           const parsedJsonl = parseTranscriptJsonlIncremental(jsonlPath, fallbackIso, prevTail?.jsonlTail);
@@ -366,12 +375,28 @@ export function createTelemetryScanner(
           ...(isOrchestrator ? { orchestrator: true } : {}),
           ...(isSwarm ? { swarm: true } : {}),
         };
+        const convExhausted: PoolQuotaExhaustedEvent[] = [];
+        if (jsonl.quotaExhausted?.length) {
+          for (const ev of jsonl.quotaExhausted) {
+            const modelName = ev.modelHint || lastStep?.modelName || detail.primaryModel;
+            const modelId = lastStep?.modelId || "";
+            const pool: PoolQuotaExhaustedEvent["pool"] | null = matchesModelQuery(modelName, modelId, "pool:claude")
+              ? "pool:claude"
+              : matchesModelQuery(modelName, modelId, "pool:gemini")
+                ? "pool:gemini"
+                : null;
+            if (pool) {
+              convExhausted.push({ pool, timestamp: ev.timestamp, ...(ev.resetTime ? { resetTime: ev.resetTime } : {}), message: ev.message });
+            }
+          }
+          if (convExhausted.length > 0) quotaExhaustedEvents.push(...convExhausted);
+        }
         if (hadConvReadError) {
           hadAnyReadError = true;
           cache.delete(id);
           activeTailCache.delete(id);
         } else {
-          cache.set(id, { fingerprint: fp, detail, readMode: convMode });
+          cache.set(id, { fingerprint: fp, detail, readMode: convMode, ...(convExhausted.length > 0 ? { quotaExhaustedEvents: convExhausted } : {}) });
           if (nextJsonlTail || dbIno > 0) {
             putActiveTail(id, {
               jsonlTail: nextJsonlTail,
@@ -508,6 +533,7 @@ export function createTelemetryScanner(
           sqliteReadMode, scanDurationMs: Math.round(performance.now() - t0), scannedAt: new Date().toISOString(), warnings,
         },
         version: scanVersion,
+        ...(quotaExhaustedEvents.length > 0 ? { quotaExhaustedEvents } : {}),
       };
       return lastSnapshot;
     },

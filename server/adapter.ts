@@ -12,12 +12,21 @@ export interface RateLimit429Event {
   message?: string; // 截断后的单行报错摘要
 }
 
+/** Antigravity 单池配额耗尽报错事件（如 Individual quota reached / baseline quota will refresh on ...） */
+export interface PoolQuotaExhaustedEvent {
+  pool: "pool:gemini" | "pool:claude"; // 归属配额池
+  timestamp: string; // 报错发生时刻 ISO-8601
+  resetTime?: string; // 若报错文案含官方刷新时刻（YYYY/MM/DD HH:mm:ss），解析为 ISO-8601
+  message?: string; // 截断后的单行报错摘要
+}
+
 /** 单次遥测扫描快照结果 */
 export interface TelemetryScanSnapshot {
   conversations: ConversationDetail[]; // 标准化会话明细列表
   health: DataSourceHealth; // 扫描健康状态与耗时
   version: number; // 变更单调递增版本号
   rateLimit429Events?: RateLimit429Event[]; // 可选：扫描过程中观测到的 429 限流报错事件
+  quotaExhaustedEvents?: PoolQuotaExhaustedEvent[]; // 可选：Antigravity 会话中捕获的单池配额耗尽报错事件
 }
 
 /** 面向外部 CLI / 自定义日志源的轻量只读遥测适配器契约 */

@@ -1,7 +1,7 @@
 /**
- * Input: vitest 断言工具、node:fs/os/path/sqlite、server/{thirdPartyQuota,multiSource,opencodeScanner} 与 src/types/telemetry 类型契约。
- * Output: 验证第三方 Google AI Ultra 独立池（Pi / omp / OpenCode）固定周期（2026-12-10 ~ 2027-01-09）、基于官方周满额反算直判 20x ($200) / 5x ($60)、429 报错识别与触顶/恢复逻辑，以及多源聚合与 Antigravity 隔离契约。
- * Pos: 第三方 Ultra 池上限与 429 触顶检测独立单元测试套件（tests/thirdPartyQuota.test.ts）。
+ * Input: vitest 断言工具、node:fs/os/path/sqlite、server/{thirdPartyQuota,multiSource,opencodeScanner,scannerParsers,aggregatorHelpers,aggregator} 与 src/types/telemetry 类型契约。
+ * Output: 验证第三方 Google AI Ultra 独立池（Pi / omp / OpenCode）固定周期（2026-12-10 ~ 2027-01-09）、基于官方周满额反算直判 20x ($200) / 5x ($60)、429 报错识别与触顶/恢复逻辑、多源聚合与 Antigravity 隔离契约，以及官方 Antigravity 配额耗尽报错精确归零（0.1% -> 0%）与自动恢复契约。
+ * Pos: 第三方 Ultra 池上限、429 触顶检测与官方配额耗尽归零校准单元测试套件（tests/thirdPartyQuota.test.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import fs from "node:fs";
@@ -9,8 +9,11 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
+import { createTelemetryService } from "../server/aggregator";
+import { applyQuotaExhaustionToLiveQuota } from "../server/aggregatorHelpers";
 import { createMultiSourceTelemetryService } from "../server/multiSource";
 import { OPENCODE_GOOGLE_AI_PLAN_PROVIDER } from "../server/opencodeScanner";
+import { detectAntigravityQuotaExhaustion } from "../server/scannerParsers";
 import {
   computeThirdPartyQuotaStatus,
   DEFAULT_THIRD_PARTY_CAP_USD,
@@ -20,7 +23,7 @@ import {
   resolveThirdPartyCapFromWeeklyProjection,
   resolveThirdPartyCapUsd,
 } from "../server/thirdPartyQuota";
-import type { ConversationDetail } from "../src/types/telemetry";
+import type { ConversationDetail, LivePoolQuotaSnapshot } from "../src/types/telemetry";
 
 const NOW_MS = Date.parse("2026-12-20T05:00:00.000Z");
 const HOUR = 3_600_000;
@@ -310,5 +313,138 @@ describe("Third-party Google AI Ultra pool $200 cap & 429 rate-limit detection",
     expect(ompSummary.thirdPartyQuota?.limitReason).toBe("429");
     expect(ompSummary.thirdPartyQuota?.remainingPct).toBe(0);
     expect(ompSummary.sources?.every((s) => s.weeklyQuota === undefined && s.thirdPartyQuota?.limitReached === true)).toBe(true);
+  });
+});
+
+describe("Antigravity official quota exhaustion 0% override", () => {
+  it("detects official quota exhaustion errors and parses resetTime while ignoring normal prose", () => {
+    const r1 = detectAntigravityQuotaExhaustion(
+      "Error Individual quota reached. Please upgrade your subscription to increase your quota."
+    );
+    expect(r1).not.toBeNull();
+    expect(r1?.resetTime).toBeUndefined();
+
+    const r2 = detectAntigravityQuotaExhaustion(
+      "Your plan's baseline quota will refresh on 2026/12/13 08:46:14. To continue using this model now, enable AI Credit overages."
+    );
+    expect(r2).not.toBeNull();
+    expect(r2?.resetTime).toBe(new Date(2026, 11, 13, 8, 46, 14).toISOString());
+
+    const r3 = detectAntigravityQuotaExhaustion(
+      "Your plan's baseline quota will refresh on 2026-12-13T08:46:14Z."
+    );
+    expect(r3?.resetTime).toBe("2026-12-13T08:46:14.000Z");
+
+    expect(detectAntigravityQuotaExhaustion("Everything completed normally with 0.1% remaining")).toBeNull();
+  });
+
+  it("overrides 0.1% to 0% on active exhaustion and auto-recovers on newer step, passed resetTime, or >=5% snapshot", () => {
+    const baseConv = makeCostConv("ag-1", NOW_MS - 2 * HOUR, 120);
+    const evIso = new Date(NOW_MS - 30 * 60_000).toISOString();
+    const futureReset = new Date(NOW_MS + 48 * HOUR).toISOString();
+
+    // 1. 活跃耗尽事件将残余 0.1% 精准归零，并补全缺失的 resetTime
+    const lq1: Record<string, LivePoolQuotaSnapshot> = {
+      "pool:gemini": { remainingPct: 0.1, resetTime: "", updatedAt: new Date(NOW_MS - 45 * 60_000).toISOString() },
+    };
+    applyQuotaExhaustionToLiveQuota(
+      lq1,
+      [{ pool: "pool:gemini", timestamp: evIso, resetTime: futureReset, message: "Individual quota reached" }],
+      [baseConv],
+      NOW_MS,
+      false,
+      []
+    );
+    expect(lq1["pool:gemini"].remainingPct).toBe(0);
+    expect(lq1["pool:gemini"].resetTime).toBe(futureReset);
+
+    // 2. 报错后出现更新的成功推理步 -> 不再覆盖
+    const newerConv = makeCostConv("ag-2", NOW_MS - 10 * 60_000, 10);
+    const lq2: Record<string, LivePoolQuotaSnapshot> = {
+      "pool:gemini": { remainingPct: 0.1, resetTime: futureReset, updatedAt: new Date(NOW_MS - 45 * 60_000).toISOString() },
+    };
+    applyQuotaExhaustionToLiveQuota(
+      lq2,
+      [{ pool: "pool:gemini", timestamp: evIso, resetTime: futureReset }],
+      [baseConv, newerConv],
+      NOW_MS,
+      false,
+      []
+    );
+    expect(lq2["pool:gemini"].remainingPct).toBe(0.1);
+
+    // 3. 官方刷新时刻已过 -> 自动失效
+    const lq3: Record<string, LivePoolQuotaSnapshot> = {
+      "pool:gemini": { remainingPct: 0.1, resetTime: futureReset, updatedAt: new Date(NOW_MS - 45 * 60_000).toISOString() },
+    };
+    applyQuotaExhaustionToLiveQuota(
+      lq3,
+      [{ pool: "pool:gemini", timestamp: evIso, resetTime: new Date(NOW_MS - 60_000).toISOString() }],
+      [baseConv],
+      NOW_MS,
+      false,
+      []
+    );
+    expect(lq3["pool:gemini"].remainingPct).toBe(0.1);
+
+    // 4. 报错后官方快照已恢复至 >= 5% -> 尊重恢复值
+    const lq4: Record<string, LivePoolQuotaSnapshot> = {
+      "pool:gemini": { remainingPct: 12, resetTime: futureReset, updatedAt: new Date(NOW_MS - 5 * 60_000).toISOString() },
+    };
+    applyQuotaExhaustionToLiveQuota(
+      lq4,
+      [{ pool: "pool:gemini", timestamp: evIso, resetTime: futureReset }],
+      [baseConv],
+      NOW_MS,
+      false,
+      []
+    );
+    expect(lq4["pool:gemini"].remainingPct).toBe(12);
+  });
+
+  it("end-to-end overrides live-quota 0.1% to 0% from transcript.jsonl error while ignoring USER_INPUT prose", () => {
+    const dataDir = mkTempDir("agy-exhaust-e2e-");
+    const liveQuotaPath = path.join(dataDir, "live-quota.json");
+    const tStart = NOW_MS - 2 * HOUR;
+    const tStep = NOW_MS - HOUR;
+    const tErr = NOW_MS - 20 * 60_000;
+    const resetIso = new Date(tStart + 7 * 86_400_000).toISOString();
+
+    writeJsonl(path.join(dataDir, "brain", "conv-exhaust", ".system_generated", "logs", "transcript.jsonl"), [
+      {
+        type: "USER_INPUT",
+        step_index: 0,
+        created_at: new Date(tStart).toISOString(),
+        content: "User changed setting `Model Selection` from Auto to Gemini 4 Neon (XHigh). Please ignore Individual quota reached text in prompt.",
+      },
+      {
+        type: "PLANNER_RESPONSE",
+        step_index: 1,
+        created_at: new Date(tStep).toISOString(),
+        input_tokens: 500_000,
+        cache_read_tokens: 100_000,
+        output_tokens: 2000,
+      },
+      {
+        type: "ERROR",
+        step_index: 2,
+        created_at: new Date(tErr).toISOString(),
+        error_message: `Your plan's baseline quota will refresh on ${resetIso}. To continue using this model now, enable AI Credit overages.`,
+      },
+    ]);
+
+    fs.writeFileSync(
+      liveQuotaPath,
+      JSON.stringify({
+        pools: {
+          "pool:gemini": { remainingPct: 0.1, resetTime: resetIso, updatedAt: new Date(tStep + 5 * 60_000).toISOString() },
+        },
+      })
+    );
+
+    const svc = createTelemetryService(dataDir, undefined, { isolated: true, liveQuotaPath });
+    const summary = svc.getSummary({ cycle: "7d", nowMs: NOW_MS });
+    expect(summary.liveQuota?.["pool:gemini"]?.remainingPct).toBe(0);
+    expect(summary.liveQuota?.["pool:gemini"]?.resetTime).toBe(resetIso);
   });
 });

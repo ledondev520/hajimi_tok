@@ -10,6 +10,7 @@ import type {
   StepUsageRecord, TelemetryFilterOptions, TelemetryProvider, UsageTimeBucket, WorkspaceUsageBreakdown,
 } from "../src/types/telemetry";
 import {
+  applyQuotaExhaustionToLiveQuota,
   computePrevCycleComparison,
   getLiveQuotaFileSig,
   projectConversationSteps,
@@ -156,7 +157,7 @@ export function createTelemetryService(
      */
     getSummary(options: SummaryQueryOptions = {}): DashboardSummaryPayload {
       // 0. 扫描本地数据；若扫描版本号未变且命中同条件缓存，直接 O(1) 返回避免切池重算
-      const { conversations: allDetails, health, version } = scanner.scan(Boolean(options.forceRefresh));
+      const { conversations: allDetails, health, version, quotaExhaustedEvents } = scanner.scan(Boolean(options.forceRefresh));
       if (version !== cachedScanVersion) {
         summaryCache.clear();
         cachedScanVersion = version;
@@ -639,6 +640,7 @@ export function createTelemetryService(
             }
           }
         }
+        applyQuotaExhaustionToLiveQuota(liveQuota, quotaExhaustedEvents, allDetails, nowMs, useEnvAnchors, registeredResets);
         if (liveCacheKey) {
           cachedLiveQuotaKey = liveCacheKey;
           cachedLiveQuotaVal = liveQuota;

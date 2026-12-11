@@ -15,7 +15,7 @@ import type {
   ModelPriceRate,
   SourcePoolQuotaBadge,
 } from "../src/types/telemetry";
-import type { RateLimit429Event, TelemetryScanSnapshot } from "./adapter";
+import type { PoolQuotaExhaustedEvent, RateLimit429Event, TelemetryScanSnapshot } from "./adapter";
 import type { InternalTelemetryProvider, TelemetryServiceOptions } from "./aggregator";
 import { hashAccountEmail } from "./peerLedger";
 import { createOpenCodeTelemetryScanner, OPENCODE_GOOGLE_AI_PLAN_SOURCE_ID } from "./opencodeScanner";
@@ -108,6 +108,7 @@ export function combineScanners(
       let sqliteReadMode: DataSourceHealth["sqliteReadMode"] = "none";
       const warnings: string[] = [];
       const rateLimit429Events: RateLimit429Event[] = [];
+      const quotaExhaustedEvents: PoolQuotaExhaustedEvent[] = [];
 
       for (const { item, snap } of snaps) {
         if (snap.health.exists) exists = true;
@@ -127,6 +128,9 @@ export function combineScanners(
         }
         if (snap.rateLimit429Events && snap.rateLimit429Events.length > 0) {
           rateLimit429Events.push(...snap.rateLimit429Events);
+        }
+        if (snap.quotaExhaustedEvents && snap.quotaExhaustedEvents.length > 0) {
+          quotaExhaustedEvents.push(...snap.quotaExhaustedEvents);
         }
         for (const c of snap.conversations) {
           const rec: ConversationDetail = item.tag
@@ -154,6 +158,7 @@ export function combineScanners(
         },
         version: combinedVersion,
         ...(rateLimit429Events.length > 0 ? { rateLimit429Events } : {}),
+        ...(quotaExhaustedEvents.length > 0 ? { quotaExhaustedEvents } : {}),
       };
       return lastCombined;
     },

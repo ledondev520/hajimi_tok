@@ -1,7 +1,7 @@
 /**
- * Input: node:fs、node:os、node:path、./quotaCycle、../src/lib/cacheTtl 与 ../src/types/telemetry 类型契约。
- * Output: 导出 CachedRawTtl、RAW_TTL_CACHE、getLiveQuotaFileSig、toLocalBucketKeys、stripSteps、projectConversationSteps 与 computePrevCycleComparison。
- * Pos: 服务端聚合计算辅助层，提供 TTL 缓存引用表、15 分钟日桶键缓存、轻量列表剥离、跨周期单步精确投影与紧邻上周期环比汇总（server/aggregatorHelpers.ts）。
+ * Input: node:fs、node:os、node:path、./adapter、./quotaCycle、../src/lib/cacheTtl 与 ../src/types/telemetry 类型契约。
+ * Output: 导出 CachedRawTtl、RAW_TTL_CACHE、getLiveQuotaFileSig、toLocalBucketKeys、stripSteps、projectConversationSteps、computePrevCycleComparison 与 applyQuotaExhaustionToLiveQuota。
+ * Pos: 服务端聚合计算辅助层，提供 TTL 缓存引用表、15 分钟日桶键缓存、轻量列表剥离、跨周期单步精确投影、紧邻上周期环比汇总及官方配额耗尽报错归零校准（server/aggregatorHelpers.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import fs from "node:fs";
@@ -11,10 +11,13 @@ import type {
   ConversationDetail,
   ConversationUsageSummary,
   CycleComparisonSummary,
+  LivePoolQuotaSnapshot,
+  QuotaResetEvent,
   StepUsageRecord,
 } from "../src/types/telemetry";
+import type { PoolQuotaExhaustedEvent } from "./adapter";
 import { analyzeStepCacheTtl } from "../src/lib/cacheTtl";
-import { getStepsTimestampMs, matchesModelQuery } from "./quotaCycle";
+import { computeQuotaCycleWindow, getStepsTimestampMs, matchesModelQuery } from "./quotaCycle";
 
 export interface CachedRawTtl {
   observations: ReturnType<typeof analyzeStepCacheTtl>["observations"];
@@ -204,4 +207,72 @@ export function computePrevCycleComparison(
     cacheHitRateDeltaPp: prevPrompt > 0 ? round1((current.cacheHitRate - prevCacheHitRate) * 100) : null,
     callsDeltaPct: calcDeltaPct(current.callCount, prevCalls),
   };
+}
+
+/** 若当前 7d 活跃窗口内捕获到官方配额耗尽报错且之后无新成功调用/未过刷新时刻，将对应池剩余精确归零（修正残余 0.1% 仍被拒单的显示） */
+export function applyQuotaExhaustionToLiveQuota(
+  liveQuota: Record<string, LivePoolQuotaSnapshot>,
+  events: PoolQuotaExhaustedEvent[] | undefined,
+  allDetails: ConversationDetail[],
+  nowMs: number,
+  useEnvAnchors: boolean,
+  registeredResets: QuotaResetEvent[]
+): void {
+  if (!events || events.length === 0) return;
+  for (const poolKey of ["pool:gemini", "pool:claude"] as const) {
+    const poolWin = computeQuotaCycleWindow(
+      allDetails, poolKey, "7d", undefined, nowMs, useEnvAnchors, registeredResets
+    ).quotaWindow;
+    if (poolWin.isIdleReset || !poolWin.windowStart || !poolWin.windowEnd) continue;
+    const winStartMs = Date.parse(poolWin.windowStart);
+    const winEndMs = Date.parse(poolWin.windowEnd);
+    if (!Number.isFinite(winStartMs) || !Number.isFinite(winEndMs) || winEndMs <= winStartMs) continue;
+
+    let latestEv: PoolQuotaExhaustedEvent | null = null;
+    let latestEvMs = 0;
+    for (const ev of events) {
+      if (ev.pool !== poolKey) continue;
+      const tsMs = Date.parse(ev.timestamp);
+      if (!Number.isFinite(tsMs) || tsMs < winStartMs || tsMs >= winEndMs) continue;
+      if (tsMs >= latestEvMs) { latestEvMs = tsMs; latestEv = ev; }
+    }
+    if (!latestEv) continue;
+    if (latestEv.resetTime) {
+      const parsedReset = Date.parse(latestEv.resetTime);
+      if (Number.isFinite(parsedReset) && parsedReset <= nowMs) continue;
+    }
+
+    let latestStepMs = 0, poolCostUsdAtSample = 0, poolTokensAtSample = 0;
+    for (const c of allDetails) {
+      const tsList = getStepsTimestampMs(c.steps);
+      for (let i = 0; i < c.steps.length; i++) {
+        const st = c.steps[i], stMs = tsList[i];
+        if (stMs < winStartMs || stMs >= winEndMs) continue;
+        if (!matchesModelQuery(st.modelName, st.modelId, poolKey)) continue;
+        if (st.totalTokens > 0 && stMs > latestStepMs) latestStepMs = stMs;
+        if (stMs <= latestEvMs) { poolCostUsdAtSample += st.estimatedCostUsd; poolTokensAtSample += st.totalTokens; }
+      }
+    }
+    if (latestStepMs > latestEvMs) continue;
+
+    const existing = liveQuota[poolKey];
+    if (existing) {
+      const existingUpdMs = Date.parse(existing.updatedAt);
+      if (Number.isFinite(existingUpdMs) && existingUpdMs > latestEvMs && existing.remainingPct >= 5) continue;
+      liveQuota[poolKey] = {
+        ...existing,
+        remainingPct: 0,
+        ...(latestEv.resetTime && !existing.resetTime ? { resetTime: latestEv.resetTime } : {}),
+      };
+    } else {
+      liveQuota[poolKey] = {
+        remainingPct: 0,
+        resetTime: latestEv.resetTime || poolWin.windowEnd,
+        updatedAt: latestEv.timestamp,
+        windowStart: poolWin.windowStart,
+        poolCostUsdAtSample,
+        poolTokensAtSample,
+      };
+    }
+  }
 }

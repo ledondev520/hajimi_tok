@@ -5,7 +5,7 @@
 - `workspaceNormalize.ts`｜git/T3/Swarm 工作树项目归并、未绑定与临时目录合为「临时对话」及无调用空壳会话过滤
 - `t3Threads.ts`｜`~/.t3/userdata/statev2.sqlite` 零拷贝优先只读索引（共享实例 + 短窗复用），关联同 T3 线程多次 `fresh_session` 运行与 T3 `/btw`（`sideChat`）/委派子线程父级归属、还原正式标题并同步 T3 侧归档/删除状态
 - `scanCache.ts`｜扫描结果持久化磁盘索引（`~/.hamiji-sta/scan-cache/*.json.gz`，自动跟踪源码（含 `piScanner.ts`）与费率指纹免手工维护，异步线程池 gzip 压缩防阻塞 HTTP 主线程与 8s 防抖落盘）
-- `scannerParsers.ts`｜底层只读解析辅助层：零拷贝优先 SQLite 打开器（`openSqliteSafe`）、`pbtxt` 标注解码、`transcript.jsonl` 非推理大行快扫与双源步骤 $O(N)$ 配对融合
+- `scannerParsers.ts`｜底层只读解析辅助层：零拷贝优先 SQLite 打开器（`openSqliteSafe`）、`pbtxt` 标注解码、`transcript.jsonl` 非推理大行快扫（含 Antigravity 配额耗尽报错捕获）与双源步骤 $O(N)$ 配对融合
 - `piScanner.ts`｜Pi 与 omp（Oh My Pi）独立会话数据源采集模块（递归只读扫描 `~/.pi/agent/sessions/**/*.jsonl` 与 `~/.omp/agent/sessions/**/*.jsonl`，仅采集 `provider=google-ai-ultra` 的 assistant 消息与 429 限流报错事件，支持 omp 标题、`inheritedThroughEntryId` 与旧版 `tan-fork-boundary` 继承防复算，标记条目缺失时 fail-open 保留新用量，排除其他 provider 与凭证文件，4s TTL + 文件指纹增量缓存 + 可选持久化磁盘预热）
 - `opencodeScanner.ts`｜OpenCode Google AI Ultra 独立会话数据源只读 SQLite 采集模块（零拷贝只读 `~/.local/share/opencode/opencode.db` 的 `session_v2` / `session_message` 表，仅采集 `providerID=google-ai-plan` 且过滤 fork 继承消息并捕获 429 报错事件，严禁读取凭证表，4s TTL + DB/WAL 指纹缓存）
 - `thirdPartyQuota.ts`｜第三方 Google AI Ultra 独立池（Pi / omp / OpenCode）固定周期（默认 `2026-12-10 ~ 2027-01-09`）上限核算（由官方 7d 周满额反算直判 20x `$200` / 5x `$60`，支持环境变量覆写）与 429 限流触顶判定纯函数模块
@@ -17,7 +17,7 @@
 - `adapter.ts`｜面向开源多 CLI 扩展的极简只读遥测适配器契约（`TelemetryAdapter`）与注册表（`createAdapterRegistry`）
 - `quotaAlert.ts`｜默认静默的可选低配额阈值预警模块（支持 `MITOK_QUOTA_ALERT_PCT` / `MITOK_ALERT_WEBHOOK` / macOS 通知及 6h 冷却去重）
 - `quotaWake.ts`｜官方周配额刷新执行与按需唤醒控制器（优先直连 `agy usage --json` 免 statusLine 配置并原子落盘 `live-quota.json`，旧版自动回退 `agy models`；新消耗 5m 陈旧即补刷、浏览器打开 30m 陈旧即补刷、夜间无消耗零请求）
-- `aggregatorHelpers.ts`｜服务端聚合辅助层：`WeakMap` TTL 缓存、15 分钟日桶键缓存、轻量列表剥离、跨周期单步精确投影与紧邻上周期环比汇总
+- `aggregatorHelpers.ts`｜服务端聚合辅助层：`WeakMap` TTL 缓存、15 分钟日桶键缓存、轻量列表剥离、跨周期单步精确投影、紧邻上周期环比汇总与官方配额耗尽报错归零校准
 - `aggregator.ts`｜KPI（含本机/远端同步 Token 拆解与 7d 周期环比 `prevCycleComparison`）、模型、项目、TTL、自动同步本机与同账号副机 `live-quota` 重置日历与已初始化周校准落盘及严格 `nodeLimit` 调用时间线聚合
 - `multiSourceHelpers.ts`｜多源编排辅助层：跨目录/跨源扫描器去重合并、按源类型分派 Antigravity / Pi 扫描器（`createSourceScanner`）、状态文件非破坏兼容继承与单账号 7d 周剩余配额徽章计算（Pi 源不计入 Antigravity 周配额）
 - `multiSource.ts`｜多账号共享扫描与 T3 索引、跨源 `conversationId` 去重、Pi/omp/OpenCode `google-ai-ultra` 独立拆源隔离（不绑定 `live-quota.json`/重置/校准，跨三方源共享核算 $200 上限与 429 触顶状态 `thirdPartyQuota`）、同账号多目录与副机脱敏账本及副机实时配额/健康状态（`peerStatuses`）合并、单源 `accountKey` 身份透出防云端副机误拆、融合已停用历史源与副机全历史总额的成就累计拆解、多源组合响应缓存、单账号周剩余配额直出与分账号状态隔离编排
