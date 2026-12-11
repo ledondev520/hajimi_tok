@@ -6,7 +6,7 @@
 - `t3Threads.ts`｜`~/.t3/userdata/statev2.sqlite` 零拷贝优先只读索引（共享实例 + 短窗复用），关联同 T3 线程多次 `fresh_session` 运行与 T3 `/btw`（`sideChat`）/委派子线程父级归属、还原正式标题并同步 T3 侧归档/删除状态
 - `scanCache.ts`｜扫描结果持久化磁盘索引（`~/.hamiji-sta/scan-cache/*.json.gz`，自动跟踪源码（含 `piScanner.ts`）与费率指纹免手工维护，异步线程池 gzip 压缩防阻塞 HTTP 主线程与 8s 防抖落盘）
 - `scannerParsers.ts`｜底层只读解析辅助层：零拷贝优先 SQLite 打开器（`openSqliteSafe`）、`pbtxt` 标注解码、`transcript.jsonl` 非推理大行快扫与双源步骤 $O(N)$ 配对融合
-- `piScanner.ts`｜Pi 与 omp（Oh My Pi）独立会话数据源采集模块（递归只读扫描 `~/.pi/agent/sessions/**/*.jsonl` 与 `~/.omp/agent/sessions/**/*.jsonl`，仅采集 `provider=google-ai-ultra` 的 assistant 消息与 429 限流报错事件，支持 omp 标题与 `inheritedThroughEntryId` 继承防复算，排除其他 provider 与凭证文件，4s TTL + 文件指纹增量缓存 + 可选持久化磁盘预热）
+- `piScanner.ts`｜Pi 与 omp（Oh My Pi）独立会话数据源采集模块（递归只读扫描 `~/.pi/agent/sessions/**/*.jsonl` 与 `~/.omp/agent/sessions/**/*.jsonl`，仅采集 `provider=google-ai-ultra` 的 assistant 消息与 429 限流报错事件，支持 omp 标题、`inheritedThroughEntryId` 与旧版 `tan-fork-boundary` 继承防复算，标记条目缺失时 fail-open 保留新用量，排除其他 provider 与凭证文件，4s TTL + 文件指纹增量缓存 + 可选持久化磁盘预热）
 - `opencodeScanner.ts`｜OpenCode Google AI Ultra 独立会话数据源只读 SQLite 采集模块（零拷贝只读 `~/.local/share/opencode/opencode.db` 的 `session_v2` / `session_message` 表，仅采集 `providerID=google-ai-plan` 且过滤 fork 继承消息并捕获 429 报错事件，严禁读取凭证表，4s TTL + DB/WAL 指纹缓存）
 - `thirdPartyQuota.ts`｜第三方 Google AI Ultra 独立池（Pi / omp / OpenCode）$200 美元上限（30 天滚动窗口，支持 `MITOK_THIRD_PARTY_CAP_USD` 覆盖）与 429 限流触顶判定纯函数模块
 - `scanner.ts`｜主扫描编排器 + 落盘扫描索引 + `peek()` 新鲜快照零阻塞直返（含 `conversation_summaries.db` 指纹复用、`/btw` 与分叉会话继承旧步剥离、工作区归并、T3 线程关联与归档继承、空壳过滤）

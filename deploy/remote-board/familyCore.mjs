@@ -1,7 +1,7 @@
 /**
  * Input: Node 22 内置 crypto 模块、./peerStore.mjs 的 sanitizePeerId、./modelPools.mjs 的 matchesModelQuery、主快照与副机/成员账本。
  * Output: 导出 generateMemberToken、sanitizeMemberId、defaultFamilyConfig、normalizeFamilyConfig、redactFamilyConfig、sanitizeMemberPeerPayload、resolvePeerMemberId、computeFamilyDashboard、buildMemberBudgetStatus 与 safeEqual/clampNum/toBjDayKey 辅助原语。
- * Pos: 家庭拼车共享配额池纯百分比平分与配置校验核心层（deploy/remote-board/familyCore.mjs），由远程与本地看板共享为唯一事实源。
+ * Pos: 家庭拼车共享配额池纯百分比平分与配置校验核心层（deploy/remote-board/familyCore.mjs），由远程与本地看板共享为唯一事实源；成员 peer 归属在多个前缀命中时取最长 id。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import crypto from "node:crypto";
@@ -185,13 +185,20 @@ export function sanitizeMemberPeerPayload(payload, member) {
   return { ...payload, peerId: lockedPeerId, label: lockedLabel, accounts };
 }
 
-/** 判定单条 peer 归属哪个成员 ID（按 `${memberId}__` 前缀精确匹配） */
+/** 判定单条 peer 归属哪个成员 ID（精确 id 或 `${memberId}__` 前缀；多个命中时取最长 id，避免短 id 抢走子成员） */
 export function resolvePeerMemberId(peerId, members) {
   const pid = String(peerId || "");
+  let best = null;
+  let bestLen = -1;
   for (const m of members || []) {
-    if (pid === m.id || pid.startsWith(`${m.id}__`)) return m.id;
+    const id = String(m?.id || "");
+    if (!id || (pid !== id && !pid.startsWith(`${id}__`))) continue;
+    if (id.length > bestLen) {
+      best = id;
+      bestLen = id.length;
+    }
   }
-  return null;
+  return best;
 }
 
 function resolveOfficialLiveQuota(snap, peerState, modelQuery, nowMs) {

@@ -1,7 +1,7 @@
 /**
  * Input: node:fs、node:os、node:path，以及 ./adapter、./multiSourceHelpers、./pricing、./scanCache、./scannerParsers、./thirdPartyQuota、./workspaceNormalize 与 src/types/telemetry.ts。
  * Output: 导出 Pi 与 omp（Oh My Pi）Google AI Ultra 源常量、resolveDefaultPiSessionsDir、resolveDefaultOmpSessionsDir、formatPiModelName、inferPiContextLimit、listPiSessionFiles、hasPiGoogleAiUltraSessions、parsePiSessionFile 与 createPiTelemetryScanner 只读采集 API（含 429 限流报错事件捕获）。
- * Pos: 服务端 Pi / omp 独立会话数据源采集模块（server/piScanner.ts），递归只读扫描 ~/.pi/agent/sessions 或 ~/.omp/agent/sessions 下 JSONL 会话账本，仅采集 provider=google-ai-ultra 的 assistant 消息与 429 报错事件并融合为共享 ConversationDetail 契约（支持 omp 标题与 inheritedThroughEntryId 继承防复算，严禁读取 auth.json/agent.db 等凭证文件）。
+ * Pos: 服务端 Pi / omp 独立会话数据源采集模块（server/piScanner.ts），递归只读扫描 ~/.pi/agent/sessions 或 ~/.omp/agent/sessions 下 JSONL 会话账本，仅采集 provider=google-ai-ultra 的 assistant 消息与 429 报错事件并融合为共享 ConversationDetail 契约（支持 omp 标题、inheritedThroughEntryId 与旧版 tan-fork-boundary 继承防复算；标记指向的条目不在文件中时 fail-open 保留新用量，严禁读取 auth.json/agent.db 等凭证文件）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import fs from "node:fs";
@@ -199,6 +199,42 @@ interface PiSessionParseResult {
   rateLimit429Events: RateLimit429Event[];
 }
 
+/** omp 旧版 /tan 克隆写在复制条目之后的 customType，其前一条才是继承前缀终点 */
+const TAN_FORK_BOUNDARY = "tan-fork-boundary";
+
+/**
+ * 职责：解析 omp 重置分叉应跳过的继承前缀终点 entry id。
+ * 思路：对齐 omp-stats 的 inheritedPrefixEnd。会话头 inheritedThroughEntryId 只有在文件里真有同 id 条目时才生效，否则 fail-open（头字段本身含这段引号文本，不能用整文件 includes 判定）；没有该标记时，回退到最后一条 tan-fork-boundary 之前的条目。
+ * 参数：records — 已解析的 JSONL 记录（损坏行以 null 占位）。
+ * 返回值：应跳过的最后一条 entry id；无需跳过时返回空串。
+ */
+function resolveInheritedThroughEntryId(records: Array<Record<string, unknown> | null>): string {
+  let marker = "";
+  let markerFound = false;
+  let previous = "";
+  let legacy = "";
+  for (const obj of records) {
+    if (!obj) continue;
+    if (obj.type === "session") {
+      if (typeof obj.inheritedThroughEntryId === "string" && obj.inheritedThroughEntryId.trim()) {
+        marker = obj.inheritedThroughEntryId.trim();
+      }
+      continue;
+    }
+    if (obj.type === "custom" && obj.customType === TAN_FORK_BOUNDARY) {
+      legacy = previous;
+      continue;
+    }
+    if (typeof obj.id === "string" && obj.id.trim()) {
+      const id = obj.id.trim();
+      previous = id;
+      if (marker && id === marker) markerFound = true;
+    }
+  }
+  if (!marker) return legacy;
+  return markerFound ? marker : "";
+}
+
 /**
  * 职责：解析单个 Pi JSONL 会话文件为共享 ConversationDetail 契约及 429 报错事件（逐行解析损坏行静默跳过，仅采集 provider=google-ai-ultra 的 assistant 消息，
  * 用官方费率表重算成本并忽略 Pi 自身全 0 的 usage.cost），汇总会话级指标；无有效步骤时 detail 返回 null，仍保留捕获到的 429 事件。
@@ -214,23 +250,31 @@ function parsePiSessionFileWithEvents(
   const sourceLabel = sourceMeta.label || PI_GOOGLE_AI_ULTRA_LABEL;
   const fallbackIso = normalizeIsoTime("", new Date(getFileMtimeMs(filePath) || Date.now()).toISOString());
   let sessionId = "", sessionTimestamp = "", sessionCwd = "", sessionName = "", firstPromptPreview = "", lastModelId = "", lastStopReason = "";
-  let skipInheritedUntilId = ""; // omp fork 标记：该 entry id 及之前的 assistant 步骤已由父会话计费，跳过防双算
-  const steps: StepUsageRecord[] = [];
-  const rateLimit429Events: RateLimit429Event[] = [];
+  const records: Array<Record<string, unknown> | null> = [];
   for (const line of raw.split("\n")) {
     const trimmed = line.trim();
     if (!trimmed) continue;
-    let obj: Record<string, unknown>;
-    try { obj = JSON.parse(trimmed) as Record<string, unknown>; } catch { continue; }
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      records.push(parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null);
+    } catch {
+      records.push(null);
+    }
+  }
+  // omp fork：该 entry id 及之前的 assistant 步骤已由父会话计费。标记对不上任何条目时保持空串，整段新用量照常计入。
+  let skipInheritedUntilId = resolveInheritedThroughEntryId(records);
+  const steps: StepUsageRecord[] = [];
+  const rateLimit429Events: RateLimit429Event[] = [];
+  for (const obj of records) {
+    if (!obj) continue;
+    const entryId = obj.type !== "session" && typeof obj.id === "string" ? obj.id.trim() : "";
+    const isInherited = obj.type !== "session" && Boolean(skipInheritedUntilId);
+    if (skipInheritedUntilId && entryId === skipInheritedUntilId) skipInheritedUntilId = "";
     if (obj.type === "session") {
       if (typeof obj.id === "string" && obj.id.trim()) sessionId = obj.id.trim();
       sessionTimestamp = normalizeIsoTime(obj.timestamp, "");
       if (typeof obj.cwd === "string" && obj.cwd.trim()) sessionCwd = obj.cwd.trim();
       if (typeof obj.title === "string" && obj.title.trim()) sessionName = obj.title.trim();
-      if (typeof obj.inheritedThroughEntryId === "string" && obj.inheritedThroughEntryId.trim()) {
-        const boundary = obj.inheritedThroughEntryId.trim();
-        if (raw.includes(`"${boundary}"`)) skipInheritedUntilId = boundary;
-      }
     } else if (obj.type === "session_info") {
       if (typeof obj.name === "string" && obj.name.trim()) sessionName = obj.name.trim();
     } else if (obj.type === "title" || obj.type === "title_change") {
@@ -242,9 +286,6 @@ function parsePiSessionFileWithEvents(
     } else if (obj.type === "message") {
       const msg = obj.message as Record<string, unknown> | undefined;
       if (!msg || typeof msg !== "object") continue;
-      const entryId = typeof obj.id === "string" ? obj.id : "";
-      const isInherited = Boolean(skipInheritedUntilId);
-      if (skipInheritedUntilId && entryId === skipInheritedUntilId) skipInheritedUntilId = "";
       const ts = normalizeIsoTime(obj.timestamp ?? msg.timestamp, fallbackIso);
       if (msg.role === "user") {
         if (!firstPromptPreview) {

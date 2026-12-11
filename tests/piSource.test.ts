@@ -1,6 +1,6 @@
 /**
  * Input: vitest 断言工具、node:crypto/fs/os/path/sqlite/zlib/url、server/{piScanner,opencodeScanner,scannerParsers,protobuf,sources,multiSource,peerLedger} 与 scripts/peer-push.mjs 导出纯函数。
- * Output: 验证 Pi/omp JSONL 解析（含 omp 标题与 inheritedThroughEntryId 防复算）与 OpenCode SQLite（providerID=google-ai-plan）只读采集、四模型官方牌价核算与增量缓存、零凭证发现与多源服务严格拆源隔离、副机账本隔离及脱敏 peer-push 载荷与增量补丁。
+ * Output: 验证 Pi/omp JSONL 解析（含 omp 标题、inheritedThroughEntryId 防复算、标记缺失 fail-open 与旧版 tan-fork-boundary）与 OpenCode SQLite（providerID=google-ai-plan）只读采集、四模型官方牌价核算与增量缓存、零凭证发现与多源服务严格拆源隔离、副机账本隔离及脱敏 peer-push 载荷与增量补丁。
  * Pos: Pi Google AI Ultra 独立数据源（server/piScanner.ts 链路）端到端单元测试套件（tests/piSource.test.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -553,6 +553,31 @@ describe("omp (Oh My Pi) & OpenCode Google AI Ultra sources (zero-guess upstream
     } finally {
       fs.chmodSync(agentDbPath, 0o600);
     }
+  });
+
+  it("keeps new omp usage when inheritedThroughEntryId is absent, and skips only the legacy tan-fork prefix", () => {
+    const dir = mkTempDir("agy-omp-inherit-");
+    const missingFile = path.join(dir, "missing-marker.jsonl");
+    writeJsonl(missingFile, [
+      { type: "session", id: "omp-missing", inheritedThroughEntryId: "e-not-in-file", timestamp: new Date(NOW_MS - HOUR).toISOString() },
+      { ...piAssistant({ tsMs: NOW_MS - 30 * 60_000, model: "gemini-4-neon", input: 4_000, output: 1_000, totalTokens: 5_000 }), id: "e-new" },
+    ]);
+    const missing = parsePiSessionFile(missingFile, undefined, { id: OMP_GOOGLE_AI_ULTRA_SOURCE_ID, label: OMP_GOOGLE_AI_ULTRA_LABEL });
+    expect(missing?.totalTokens).toBe(5_000);
+    expect(missing?.steps).toHaveLength(1);
+
+    const legacyFile = path.join(dir, "tan-boundary.jsonl");
+    writeJsonl(legacyFile, [
+      { type: "session", id: "omp-tan", parentSession: "parent-sess", timestamp: new Date(NOW_MS - 2 * HOUR).toISOString() },
+      { ...piAssistant({ tsMs: NOW_MS - 2 * HOUR + 1000, model: "gemini-4-neon", input: 80_000, output: 8_000, totalTokens: 88_000 }), id: "e-copied" },
+      { type: "custom", id: "tan-boundary", customType: "tan-fork-boundary" },
+      { type: "model_change", id: "e-model", provider: "google-ai-ultra", modelId: "gemini-4-hydrogen" },
+      { ...piAssistant({ tsMs: NOW_MS - HOUR, input: 2_500, output: 500, totalTokens: 3_000 }), id: "e-after" },
+    ]);
+    const legacy = parsePiSessionFile(legacyFile, undefined, { id: OMP_GOOGLE_AI_ULTRA_SOURCE_ID, label: OMP_GOOGLE_AI_ULTRA_LABEL });
+    expect(legacy?.steps).toHaveLength(1);
+    expect(legacy?.totalTokens).toBe(3_000);
+    expect(legacy?.steps[0].modelName).toBe("Gemini 4 Hydrogen");
   });
 
   it("reads OpenCode opencode.db google-ai-plan rows read-only with fork dedupe, reasoning output split, and peer-push isolation", async () => {
