@@ -1,11 +1,225 @@
 /**
- * Input: node:fs 与 ./app 的 LiveQuotaRefreshOutcome 类型。
- * Output: 导出 getLatestQuotaFileMtimeMs 与 createWakeQuotaRefresher，实现「新消耗触发（5m 冷却）+ 浏览器长空闲唤醒（30m 陈旧阈值）」的非阻塞官方配额自动刷新，快速感知官方提前重置且夜间空闲零请求。
- * Pos: 服务端按需唤醒配额刷新控制器（server/quotaWake.ts），衔接 HTTP /api/summary 与 agy 官方周剩刷新器。
+ * Input: node:child_process、node:crypto、node:fs、node:os、node:path、./app 的 LiveQuotaRefreshOutcome 与 ./sources 的日志邮箱探测。
+ * Output: 导出 getLatestQuotaFileMtimeMs、createWakeQuotaRefresher，以及直连 `agy usage --json`（免 statusLine 配置，旧版自动回退 `agy models`）的解析、原子落盘与执行器。
+ * Pos: 服务端官方配额刷新执行与按需唤醒控制器（server/quotaWake.ts），衔接 HTTP /api/summary、/api/quota/refresh 与 agy CLI。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
+import { execFile } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type { LiveQuotaRefreshOutcome } from "./app";
+import { detectAccountEmailFromLogs } from "./sources";
+
+const SIMPLE_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+/** 官方周配额池单条解析快照（与 scripts/statusline-bridge.mjs 落盘结构一致） */
+export interface ParsedWeeklyQuotaPool {
+  remainingPct: number;
+  resetTime: string;
+  resetInSeconds: number;
+  bucketId: string;
+}
+
+/** 单个官方配额同步目标（原生钥匙串或 T3 隔离账号） */
+export interface AgyQuotaSyncTarget {
+  env: NodeJS.ProcessEnv;
+  liveQuotaPath: string;
+  sourceId?: string;
+  bridgeEnabled?: boolean;
+  cliDir?: string;
+  fallbackAccountEmail?: string;
+  mirrorOnEmailMatch?: { accountEmail: string; liveQuotaPath: string };
+}
+
+/** 单个同步目标的执行结果 */
+export interface AgyQuotaExecResult {
+  ok: boolean;
+  error?: string;
+}
+
+/** 可注入的 agy 子进程执行原语（供单测隔离宿主机 CLI） */
+export type AgyCommandRunner = (
+  agyBin: string,
+  args: string[],
+  env: NodeJS.ProcessEnv
+) => Promise<{ ok: boolean; stdout: string; stderr: string }>;
+
+const defaultAgyCommandRunner: AgyCommandRunner = (agyBin, args, env) =>
+  new Promise((resolve) => {
+    execFile(
+      agyBin,
+      args,
+      { cwd: os.tmpdir(), env, timeout: 25_000, maxBuffer: 512 * 1024 },
+      (err, stdout, stderr) =>
+        resolve({
+          ok: !err,
+          stdout: typeof stdout === "string" ? stdout : "",
+          stderr: typeof stderr === "string" ? stderr : "",
+        })
+    );
+  });
+
+/** 从 `agy usage --json` 标准输出中提取各配额池的 7d 周剩余百分比与重置时刻 */
+export function parseAgyUsageQuotaJson(
+  rawStdout: string,
+  nowMs = Date.now()
+): Record<string, ParsedWeeklyQuotaPool> | null {
+  const trimmed = (rawStdout || "").trim();
+  if (!trimmed) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    const start = trimmed.indexOf("{");
+    const end = trimmed.lastIndexOf("}");
+    if (start < 0 || end <= start) return null;
+    try {
+      parsed = JSON.parse(trimmed.slice(start, end + 1));
+    } catch {
+      return null;
+    }
+  }
+  const groups = (parsed as { command?: { data?: { groups?: unknown } } })?.command?.data?.groups;
+  if (!Array.isArray(groups)) return null;
+
+  const pools: Record<string, ParsedWeeklyQuotaPool> = {};
+  for (const group of groups) {
+    if (!group || typeof group !== "object") continue;
+    const g = group as { name?: unknown; buckets?: unknown };
+    const groupName = typeof g.name === "string" ? g.name.toLowerCase() : "";
+    if (!Array.isArray(g.buckets)) continue;
+    for (const entry of g.buckets) {
+      if (!entry || typeof entry !== "object") continue;
+      const b = entry as { id?: unknown; window?: unknown; remaining_fraction?: unknown; reset_time?: unknown };
+      const bucketId = typeof b.id === "string" ? b.id : "";
+      const lowerId = bucketId.toLowerCase();
+      const win = typeof b.window === "string" ? b.window.toLowerCase() : "";
+      if (win !== "weekly" && !lowerId.includes("week") && !lowerId.includes("7d")) continue;
+
+      let poolKey = "";
+      if (lowerId.includes("gemini") || (!lowerId && groupName.includes("gemini"))) {
+        poolKey = "pool:gemini";
+      } else if (
+        /(^|[-_])3p([-_]|$)/.test(lowerId) ||
+        lowerId.includes("claude") ||
+        lowerId.includes("anthropic") ||
+        lowerId.includes("gpt") ||
+        (!lowerId && (groupName.includes("claude") || groupName.includes("gpt")))
+      ) {
+        poolKey = "pool:claude";
+      }
+      if (!poolKey) continue;
+
+      const rawFrac = b.remaining_fraction;
+      if (typeof rawFrac !== "number" || !Number.isFinite(rawFrac) || rawFrac < 0 || rawFrac > 1) continue;
+      const remainingPct = Math.round(rawFrac * 1000) / 10;
+      const resetTime = typeof b.reset_time === "string" ? b.reset_time : "";
+      const resetTs = resetTime ? Date.parse(resetTime) : Number.NaN;
+      const resetInSeconds = Number.isFinite(resetTs) ? Math.max(0, Math.round((resetTs - nowMs) / 1000)) : 0;
+      pools[poolKey] = { remainingPct, resetTime, resetInSeconds, bucketId };
+    }
+  }
+  return Object.keys(pools).length > 0 ? pools : null;
+}
+
+/** 原子合并写入 live-quota.json（换号时自动清空旧账号池数据防串号） */
+export function writeLiveQuotaFileAtomic(
+  filePath: string,
+  incomingPools: Record<string, ParsedWeeklyQuotaPool>,
+  accountEmail = "",
+  nowIso = new Date().toISOString()
+): void {
+  let prevPools: Record<string, unknown> = {};
+  let prevEmail = "";
+  if (fs.existsSync(filePath)) {
+    try {
+      const prev = JSON.parse(fs.readFileSync(filePath, "utf8")) as {
+        accountEmail?: unknown;
+        pools?: unknown;
+      };
+      if (typeof prev?.accountEmail === "string") prevEmail = prev.accountEmail.trim().toLowerCase();
+      if (prev?.pools && typeof prev.pools === "object" && !Array.isArray(prev.pools)) {
+        prevPools = prev.pools as Record<string, unknown>;
+      }
+    } catch {
+      prevPools = {};
+    }
+  }
+  const cleanEmail = typeof accountEmail === "string" ? accountEmail.trim().toLowerCase() : "";
+  const resolvedEmail = SIMPLE_EMAIL_RE.test(cleanEmail) ? cleanEmail : prevEmail;
+  const basePools = resolvedEmail && prevEmail && resolvedEmail !== prevEmail ? {} : prevPools;
+  const merged: Record<string, unknown> = { ...basePools };
+  for (const [k, v] of Object.entries(incomingPools)) {
+    merged[k] = { ...v, updatedAt: nowIso };
+  }
+  const doc = {
+    updatedAt: nowIso,
+    ...(resolvedEmail ? { accountEmail: resolvedEmail } : {}),
+    pools: merged,
+  };
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString("hex")}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(doc, null, 2), "utf8");
+  fs.renameSync(tmp, filePath);
+}
+
+/**
+ * 职责：执行单目标官方周配额刷新——优先直连 `agy usage --json`（无需 statusLine 配置），旧版 CLI 且已装桥接时自动回退 `agy models`。
+ */
+export async function executeAgyQuotaTarget(
+  agyBin: string,
+  target: AgyQuotaSyncTarget,
+  runCmd: AgyCommandRunner = defaultAgyCommandRunner
+): Promise<AgyQuotaExecResult> {
+  const usageRes = await runCmd(agyBin, ["usage", "--json"], target.env);
+  if (usageRes.ok) {
+    const pools = parseAgyUsageQuotaJson(usageRes.stdout);
+    if (pools) {
+      const logEmail = target.cliDir ? detectAccountEmailFromLogs([target.cliDir]) : undefined;
+      const resolvedEmail = logEmail || target.fallbackAccountEmail || "";
+      writeLiveQuotaFileAtomic(target.liveQuotaPath, pools, resolvedEmail);
+      if (target.mirrorOnEmailMatch) {
+        if (logEmail && logEmail === target.mirrorOnEmailMatch.accountEmail) {
+          writeLiveQuotaFileAtomic(target.mirrorOnEmailMatch.liveQuotaPath, pools, logEmail);
+          return { ok: true };
+        }
+        return { ok: false, error: "当前 agy 登录账号与该 T3 账号不一致，请运行 npm run statusline:login" };
+      }
+      return { ok: true };
+    }
+  }
+
+  if (target.bridgeEnabled) {
+    const beforeMtime = getLatestQuotaFileMtimeMs([target.liveQuotaPath]);
+    const modelsRes = await runCmd(agyBin, ["models"], target.env);
+    if (modelsRes.ok) {
+      if (target.mirrorOnEmailMatch) {
+        try {
+          const afterMtime = getLatestQuotaFileMtimeMs([target.liveQuotaPath]);
+          const parsed = JSON.parse(fs.readFileSync(target.liveQuotaPath, "utf8")) as {
+            accountEmail?: unknown;
+            pools?: Record<string, ParsedWeeklyQuotaPool>;
+          };
+          const email = typeof parsed.accountEmail === "string" ? parsed.accountEmail.trim().toLowerCase() : "";
+          if (afterMtime >= beforeMtime && email === target.mirrorOnEmailMatch.accountEmail && parsed.pools) {
+            writeLiveQuotaFileAtomic(target.mirrorOnEmailMatch.liveQuotaPath, parsed.pools, email);
+            return { ok: true };
+          }
+        } catch { /* 邮箱无法核验时拒绝镜像防串号 */ }
+        return { ok: false, error: "当前 agy 登录账号与该 T3 账号不一致，请运行 npm run statusline:login" };
+      }
+      return { ok: true };
+    }
+  }
+
+  const combinedOut = `${usageRes.stderr}\n${usageRes.stdout}`;
+  if (/unexpected argument\s+["']?usage["']?|unknown command\s+["']?usage["']?/i.test(combinedOut)) {
+    return { ok: false, error: "当前 agy 版本不支持 agy usage，请升级 agy 或运行 npm run statusline:install" };
+  }
+  return { ok: false };
+}
 
 /** 读取一组 live-quota.json 文件中的最新修改时间戳（毫秒，无有效文件返回 0） */
 export function getLatestQuotaFileMtimeMs(paths: string[]): number {

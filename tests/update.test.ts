@@ -425,6 +425,7 @@ describe("lean scripts/update.mjs & scripts/service.mjs", () => {
       expect(optOutXml).toMatch(/<key>MITOK_DISABLE_QUOTA_POLL<\/key>\s*<string>1<\/string>/);
       // 新 shell 不再显式传环境变量时，restart 与重装仍延续 plist 中的退订开关
       expect((await runScript(SERVICE_SCRIPT, sb, ["restart"], { HOME: fakeHome })).status).toBe(0);
+      expect(fs.existsSync(bridgeMarker)).toBe(false);
       expect(fs.existsSync(compactMarker)).toBe(false);
       expect((await runScript(SERVICE_SCRIPT, sb, ["install"], { HOME: fakeHome })).status).toBe(0);
       expect(fs.existsSync(bridgeMarker)).toBe(false);
@@ -433,6 +434,12 @@ describe("lean scripts/update.mjs & scripts/service.mjs", () => {
       expect(fs.existsSync(plistPath)).toBe(true);
       expect((await runScript(SERVICE_SCRIPT, sb, ["stop"])).status).toBe(0);
       expect(fs.existsSync(plistPath)).toBe(false);
+      // 未退订时，restart 同样自动自愈 statusline-bridge 与 compact-reminder-hook
+      expect((await runScript(SERVICE_SCRIPT, sb, ["install"], { HOME: fakeHome, AGY_SKIP_COMPACT_HOOK: "1" })).status).toBe(0);
+      fs.rmSync(bridgeMarker, { force: true });
+      expect((await runScript(SERVICE_SCRIPT, sb, ["restart"], { HOME: fakeHome })).status).toBe(0);
+      expect(fs.existsSync(bridgeMarker)).toBe(true);
+      expect((await runScript(SERVICE_SCRIPT, sb, ["stop"], { HOME: fakeHome })).status).toBe(0);
       // 纯 T3 Code 机器（无 ~/.gemini）安装常驻时也应自动触发 400K Hook 注册
       const t3OnlyHome = path.join(sb.baseDir, "t3-only-home");
       fs.mkdirSync(path.join(t3OnlyHome, ".t3", "userdata", "providers", "antigravity"), { recursive: true });

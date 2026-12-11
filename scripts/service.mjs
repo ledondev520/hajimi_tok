@@ -243,6 +243,22 @@ function resolveEffectiveEnvFlag(key, persistedEnv) {
   return typeof persistedEnv[key] === "string" ? persistedEnv[key].trim() : "";
 }
 
+/** 幂等接入官方 agy statusLine 桥接（尊重 AGY_SKIP_STATUSLINE_INSTALL=1 且绝不覆盖自定义 statusLine，不阻塞服务启停） */
+function ensureStatuslineBridge(persistedEnv = readPersistedPlistEnv()) {
+  const bridgeScript = path.join(ROOT, "scripts", "statusline-bridge.mjs");
+  if (resolveEffectiveEnvFlag("AGY_SKIP_STATUSLINE_INSTALL", persistedEnv) === "1" || !fs.existsSync(bridgeScript)) {
+    return;
+  }
+  try {
+    execFileSync(process.execPath, [bridgeScript, "--install"], {
+      stdio: "inherit",
+      timeout: 5000,
+    });
+  } catch {
+    /* 桥接安装失败不影响常驻服务启动 */
+  }
+}
+
 /** 幂等自动注册 400K 压缩软提醒 Hook（覆盖原生 ~/.gemini 与 T3 Code 隔离目录，尊重用户退订与 AGY_SKIP_COMPACT_HOOK=1，不阻塞服务启停） */
 function ensureCompactReminderHook(persistedEnv = readPersistedPlistEnv()) {
   const compactHookScript = path.join(ROOT, "scripts", "compact-reminder-hook.mjs");
@@ -322,17 +338,7 @@ async function main(action) {
     console.log(`✓ 已注册并启动常驻服务 ${LABEL} (${PLIST_PATH})`);
     // 1.1.1. 若本机装有 agy CLI 且未设置（含 plist 持久化）AGY_SKIP_STATUSLINE_INSTALL=1，顺手无侵入接入官方 statusLine 配额桥接
     const persistedEnv = readPersistedPlistEnv();
-    const bridgeScript = path.join(ROOT, "scripts", "statusline-bridge.mjs");
-    if (resolveEffectiveEnvFlag("AGY_SKIP_STATUSLINE_INSTALL", persistedEnv) !== "1" && fs.existsSync(bridgeScript)) {
-      try {
-        execFileSync(process.execPath, [bridgeScript, "--install"], {
-          stdio: "inherit",
-          timeout: 5000,
-        });
-      } catch {
-        /* 桥接安装失败不影响常驻服务启动 */
-      }
-    }
+    ensureStatuslineBridge(persistedEnv);
     // 1.1.2. 若本机存在 ~/.gemini 目录且未退订，自动无侵入注册 400K 上下文压缩软提醒 Hook
     ensureCompactReminderHook(persistedEnv);
     return;
@@ -346,7 +352,9 @@ async function main(action) {
     }
     execFileSync("launchctl", ["kickstart", "-k", SERVICE_TARGET], { stdio: "inherit" });
     await new Promise((r) => setTimeout(r, 600));
-    ensureCompactReminderHook();
+    const persistedEnv = readPersistedPlistEnv();
+    ensureStatuslineBridge(persistedEnv);
+    ensureCompactReminderHook(persistedEnv);
     console.log(`✓ 已重启常驻服务 ${LABEL}`);
     return;
   }

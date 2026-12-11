@@ -14,7 +14,8 @@ import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import type { TelemetryProvider } from "../src/types/telemetry";
 import { createTelemetryHttpServer } from "../server/app";
-import { createManualQuotaRefresher } from "../server/index";
+import { createManualQuotaRefresher, resolveAgyQuotaSyncTargets } from "../server/index";
+import { executeAgyQuotaTarget, parseAgyUsageQuotaJson } from "../server/quotaWake";
 import { createMultiSourceTelemetryService } from "../server/multiSource";
 import {
   buildLifetimeSummaryPatch,
@@ -613,5 +614,112 @@ describe("manual live quota refresh", () => {
     expect(merged.totals.peerTotalTokens).toBe(9_500_000_000);
     expect(merged.lifetimeBreakdown).toEqual({ localTokens: 3_000_000_000, peerTokens: 15_500_000_000, archivedTokens: 2_000_000_000 });
     expect(merged.lifetimeTotalTokens).toBe(20_500_000_000);
+  });
+
+  it("refreshes quota directly via `agy usage --json` without statusLine, falls back to `agy models`, and guards T3 email mirroring", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mitok-usage-direct-"));
+    tempDirs.push(tmp);
+    const usageJson = JSON.stringify({
+      status: "SUCCESS",
+      command: {
+        name: "usage",
+        data: {
+          groups: [
+            {
+              name: "Gemini Models",
+              buckets: [
+                { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.00069, reset_time: "2026-12-13T00:46:14Z" },
+                { id: "gemini-5h", window: "5h", remaining_fraction: 0.99, reset_time: "2026-12-11T11:38:41Z" },
+              ],
+            },
+            {
+              name: "Claude and GPT models",
+              buckets: [
+                { id: "3p-weekly", window: "weekly", remaining_fraction: 0.4123, reset_time: "2026-12-17T09:34:16Z" },
+              ],
+            },
+          ],
+        },
+      },
+    });
+    const parsed = parseAgyUsageQuotaJson(`spinner\n${usageJson}`, Date.parse("2026-12-11T07:00:00Z"));
+    expect(parsed?.["pool:gemini"]).toMatchObject({ remainingPct: 0.1, resetTime: "2026-12-13T00:46:14Z", bucketId: "gemini-weekly" });
+    expect(parsed?.["pool:claude"]).toMatchObject({ remainingPct: 41.2, resetTime: "2026-12-17T09:34:16Z", bucketId: "3p-weekly" });
+
+    // 1. 原生 ~/.gemini/antigravity-cli 无 statusLine（或有自定义 statusLine）时仍可直连 agy usage --json 落盘
+    const homeDir = path.join(tmp, "home");
+    const cliDir = path.join(homeDir, ".gemini", "antigravity-cli");
+    const stateRoot = path.join(homeDir, ".hamiji-sta");
+    fs.mkdirSync(cliDir, { recursive: true });
+    fs.writeFileSync(path.join(cliDir, "settings.json"), JSON.stringify({ statusLine: { type: "command", command: "my-custom-statusline", enabled: true } }));
+    fs.writeFileSync(path.join(cliDir, "cli.log"), "applyAuthResult: email=magic@example.com, authMethod=consumer\n");
+    const nativeTargets = resolveAgyQuotaSyncTargets({ homeDir, customDataDir: "", stateRootDir: stateRoot });
+    expect(nativeTargets).toHaveLength(1);
+    expect(nativeTargets[0].bridgeEnabled).toBe(false);
+    const directRes = await executeAgyQuotaTarget("/bin/agy", nativeTargets[0], async (_bin, args) => {
+      expect(args).toEqual(["usage", "--json"]);
+      return { ok: true, stdout: usageJson, stderr: "" };
+    });
+    expect(directRes.ok).toBe(true);
+    const written = JSON.parse(fs.readFileSync(nativeTargets[0].liveQuotaPath, "utf8")) as {
+      accountEmail?: string;
+      pools?: Record<string, { remainingPct?: number }>;
+    };
+    expect(written.accountEmail).toBe("magic@example.com");
+    expect(written.pools?.["pool:claude"]?.remainingPct).toBe(41.2);
+
+    // 2. 旧版 agy 不支持 usage 子命令：无桥接返回明确升级/安装提示，有桥接自动回退 agy models
+    const oldNoBridge = await executeAgyQuotaTarget("/bin/agy", nativeTargets[0], async () => ({
+      ok: false, stdout: "", stderr: 'Error: unexpected argument "usage".',
+    }));
+    expect(oldNoBridge.ok).toBe(false);
+    expect(oldNoBridge.error).toContain("statusline:install");
+
+    const calls: string[][] = [];
+    const oldWithBridge = await executeAgyQuotaTarget(
+      "/bin/agy",
+      { ...nativeTargets[0], bridgeEnabled: true },
+      async (_bin, args) => {
+        calls.push(args);
+        return args[0] === "models" ? { ok: true, stdout: "", stderr: "" } : { ok: false, stdout: "", stderr: 'Error: unexpected argument "usage".' };
+      }
+    );
+    expect(oldWithBridge.ok).toBe(true);
+    expect(calls).toEqual([["usage", "--json"], ["models"]]);
+
+    // 3. T3 首次破局：同号邮箱严格匹配时镜像至 T3 stateDir；异号严禁镜像并返回清晰错误
+    const t3Root = path.join(homeDir, ".t3", "userdata");
+    const hashA = crypto.createHash("sha256").update("acct_a").digest("hex");
+    const hashB = crypto.createHash("sha256").update("acct_b").digest("hex");
+    const acpA = path.join(t3Root, "providers", "antigravity", hashA, "antigravity-acp");
+    const acpB = path.join(t3Root, "providers", "antigravity", hashB, "antigravity-acp");
+    fs.mkdirSync(path.join(acpA, "log"), { recursive: true });
+    fs.mkdirSync(path.join(acpB, "log"), { recursive: true });
+    fs.writeFileSync(path.join(t3Root, "settings.json"), JSON.stringify({
+      providerInstances: {
+        acct_a: { driver: "antigravity", displayName: "A", enabled: true },
+        acct_b: { driver: "antigravity", displayName: "B", enabled: true },
+      },
+    }));
+    fs.writeFileSync(path.join(acpA, "log", "acp-20261211.log"), "Using file-based token storage\napplyAuthResult: email=magic@example.com\n");
+    fs.writeFileSync(path.join(acpB, "log", "acp-20261211.log"), "Using file-based token storage\napplyAuthResult: email=other@example.com\n");
+    fs.rmSync(nativeTargets[0].liveQuotaPath, { force: true });
+    fs.rmSync(path.join(cliDir, "cli.log"), { force: true });
+
+    const t3TargetsA = resolveAgyQuotaSyncTargets({ homeDir, customDataDir: "", t3UserdataDir: t3Root, stateRootDir: stateRoot, sourceId: "t3:acct_a" });
+    expect(t3TargetsA).toHaveLength(1);
+    expect(t3TargetsA[0].mirrorOnEmailMatch?.accountEmail).toBe("magic@example.com");
+    const t3MatchOk = await executeAgyQuotaTarget("/bin/agy", t3TargetsA[0], async () => {
+      fs.writeFileSync(path.join(cliDir, "cli.log"), "applyAuthResult: email=magic@example.com\n");
+      return { ok: true, stdout: usageJson, stderr: "" };
+    });
+    expect(t3MatchOk.ok).toBe(true);
+    expect(fs.existsSync(t3TargetsA[0].mirrorOnEmailMatch!.liveQuotaPath)).toBe(true);
+
+    // 已知原生为 magic@example.com 时，异号 t3:acct_b 直接被拦截，不误跑原生 agy
+    expect(resolveAgyQuotaSyncTargets({ homeDir, customDataDir: "", t3UserdataDir: t3Root, stateRootDir: stateRoot, sourceId: "t3:acct_b" })).toEqual([]);
+    const noTargetRefresher = createManualQuotaRefresher({ findAgyBin: () => "/bin/agy", resolveTargets: () => [] });
+    expect((await noTargetRefresher("t3:acct_b")).error).toContain("statusline:login");
+    expect((await noTargetRefresher("pi:google-ai-ultra")).error).toContain("第三方 Ultra 池");
   });
 });

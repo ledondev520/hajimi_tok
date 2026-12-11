@@ -15,10 +15,16 @@ import { createCompactHookController, createTelemetryHttpServer, type LiveQuotaR
 import { createLocalFamilyController } from "./familyLocal";
 import { createMultiSourceTelemetryService } from "./multiSource";
 import { startQuotaAlertLoop } from "./quotaAlert";
-import { createWakeQuotaRefresher, getLatestQuotaFileMtimeMs } from "./quotaWake";
+import {
+  createWakeQuotaRefresher,
+  executeAgyQuotaTarget,
+  getLatestQuotaFileMtimeMs,
+  type AgyQuotaExecResult,
+  type AgyQuotaSyncTarget,
+} from "./quotaWake";
 import { fetchAndCacheRemoteSharedResets, readLiveQuotaSnapshots } from "./resetStore";
 import { fetchCrowdSharedResets, reportOfficialResetsToSupabase } from "./sharedResetSync";
-import { discoverLocalDataSources, sanitizeSourceSlug } from "./sources";
+import { detectAccountEmailFromLogs, discoverLocalDataSources, sanitizeSourceSlug } from "./sources";
 
 const PORT = Number(process.env.PORT || 4318); // 主 HTTP 监听端口
 const HOST = process.env.HOST || "127.0.0.1"; // 默认绑定本地回环保障隐私安全
@@ -355,103 +361,127 @@ export interface ResolveAgyQuotaSyncTargetsOptions {
   sourceId?: string;
 }
 
-/** 收集全部已启用 statusline-bridge 的同步目标（原生钥匙串 + 隔离 CLI 登录的 T3 账号），支持按 sourceId 精准过滤。 */
+function readLiveQuotaEmailFast(filePath: string): string | undefined {
+  try {
+    const email = (JSON.parse(fs.readFileSync(filePath, "utf8")) as { accountEmail?: unknown })?.accountEmail;
+    return typeof email === "string" && email.trim() ? email.trim().toLowerCase() : undefined;
+  } catch { return undefined; }
+}
+
+/** 收集全部官方配额同步目标（原生钥匙串 + 隔离 CLI 登录的 T3 账号，支持无 statusLine 直连 agy usage --json），支持按 sourceId 精准过滤。 */
 export function resolveAgyQuotaSyncTargets(
   options: ResolveAgyQuotaSyncTargetsOptions = {}
-): Array<{ env: NodeJS.ProcessEnv; liveQuotaPath: string; sourceId?: string }> {
-  const targets: Array<{ env: NodeJS.ProcessEnv; liveQuotaPath: string; sourceId?: string }> = [];
-  const agySettingsPath =
-    options.agySettingsPath ??
-    (options.homeDir ? path.join(options.homeDir, ".gemini", "antigravity-cli", "settings.json") : AGY_SETTINGS_PATH);
+): AgyQuotaSyncTarget[] {
+  const targets: AgyQuotaSyncTarget[] = [];
+  const homeDir = options.homeDir ?? os.homedir();
+  const nativeCliDir = options.agySettingsPath
+    ? path.dirname(options.agySettingsPath)
+    : path.join(homeDir, ".gemini", "antigravity-cli");
+  const agySettingsPath = options.agySettingsPath ?? path.join(nativeCliDir, "settings.json");
   const rootLiveQuotaPath =
     process.env.AGY_LIVE_QUOTA_FILE?.trim() ||
-    path.join(options.stateRootDir ?? path.join(options.homeDir ?? os.homedir(), ".hamiji-sta"), "live-quota.json");
-  if (isAgyBridgeEnabled(agySettingsPath)) {
-    const env: NodeJS.ProcessEnv = { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" };
-    delete env.GEMINI_HOME;
-    delete env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE;
-    delete env.AGY_ACP_FORCE_FILE_STORAGE;
-    targets.push({ env, liveQuotaPath: rootLiveQuotaPath });
-  }
+    path.join(options.stateRootDir ?? path.join(homeDir, ".hamiji-sta"), "live-quota.json");
   const discoveredSources = discoverLocalDataSources({
     customDataDir: options.customDataDir ?? process.env.AGY_DATA_DIR,
     homeDir: options.homeDir,
     t3UserdataDir: options.t3UserdataDir,
     stateRootDir: options.stateRootDir,
   });
+  const nativeBridgeEnabled = isAgyBridgeEnabled(agySettingsPath);
+  const hasNativeOrCustom = discoveredSources.some(
+    (s) => s.kind === "native" || s.kind === "custom" || Boolean(s.mergedKinds?.includes("native"))
+  );
+  if (nativeBridgeEnabled || hasNativeOrCustom || fs.existsSync(nativeCliDir)) {
+    const env: NodeJS.ProcessEnv = { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" };
+    delete env.GEMINI_HOME;
+    delete env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE;
+    delete env.AGY_ACP_FORCE_FILE_STORAGE;
+    targets.push({ env, liveQuotaPath: rootLiveQuotaPath, bridgeEnabled: nativeBridgeEnabled, cliDir: nativeCliDir });
+  }
   const explicitEnvLiveQuota = process.env.AGY_LIVE_QUOTA_FILE?.trim()
     ? path.resolve(process.env.AGY_LIVE_QUOTA_FILE.trim())
     : "";
   for (const src of discoveredSources) {
     if (src.kind !== "t3" || !src.profileDir || !src.stateDir) continue;
-    const cliSettingsPath = path.join(src.profileDir, "antigravity-cli", "settings.json");
-    if (!isAgyBridgeEnabled(cliSettingsPath)) continue;
+    const t3CliDir = path.join(src.profileDir, "antigravity-cli");
+    const cliSettingsPath = path.join(t3CliDir, "settings.json");
+    const t3BridgeEnabled = isAgyBridgeEnabled(cliSettingsPath);
+    if (!t3BridgeEnabled && !detectAccountEmailFromLogs([t3CliDir])) continue;
     // 与 server/multiSource.ts 单 T3 读端保持一致：单账号且显式配置 AGY_LIVE_QUOTA_FILE 时复用同一路径
     const liveQuotaPath =
       discoveredSources.length === 1 && explicitEnvLiveQuota
         ? explicitEnvLiveQuota
         : path.join(src.stateDir, "live-quota.json");
-    const rawSlug = sanitizeSourceSlug(src.id);
-    const activeStateRoot = path.dirname(path.dirname(src.stateDir));
-    const homeStateRoot = path.join(options.homeDir ?? os.homedir(), ".hamiji-sta");
-    const knownLegacyOutputs = [
-      ...(src.legacyStateDir ? [path.join(src.legacyStateDir, "live-quota.json")] : []),
-      path.join(src.stateDir, "live-quota.json"),
-      path.join(activeStateRoot, "sources", rawSlug, "live-quota.json"),
-      path.join(homeStateRoot, "sources", rawSlug, "live-quota.json"),
-    ];
-    syncOwnedT3StatuslineCommand(cliSettingsPath, liveQuotaPath, options.bridgeScriptPath, knownLegacyOutputs);
+    if (t3BridgeEnabled) {
+      const rawSlug = sanitizeSourceSlug(src.id);
+      const activeStateRoot = path.dirname(path.dirname(src.stateDir));
+      const homeStateRoot = path.join(homeDir, ".hamiji-sta");
+      const knownLegacyOutputs = [
+        ...(src.legacyStateDir ? [path.join(src.legacyStateDir, "live-quota.json")] : []),
+        path.join(src.stateDir, "live-quota.json"),
+        path.join(activeStateRoot, "sources", rawSlug, "live-quota.json"),
+        path.join(homeStateRoot, "sources", rawSlug, "live-quota.json"),
+      ];
+      syncOwnedT3StatuslineCommand(cliSettingsPath, liveQuotaPath, options.bridgeScriptPath, knownLegacyOutputs);
+    }
     let isolatedHome: string;
     try { isolatedHome = ensureIsolatedAgyHome(src.stateDir, src.profileDir); } catch { continue; }
     const env: NodeJS.ProcessEnv = {
-      ...process.env,
-      HOME: isolatedHome,
-      AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
-      AGY_CLI_DISABLE_AUTO_UPDATE: "true",
-      AGY_LIVE_QUOTA_FILE: liveQuotaPath,
+      ...process.env, HOME: isolatedHome, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
+      AGY_CLI_DISABLE_AUTO_UPDATE: "true", AGY_LIVE_QUOTA_FILE: liveQuotaPath,
     };
-    delete env.GEMINI_HOME;
-    delete env.SSH_CONNECTION;
-    delete env.AGY_ACP_FORCE_FILE_STORAGE;
-    targets.push({ env, liveQuotaPath, sourceId: src.id });
+    delete env.GEMINI_HOME; delete env.SSH_CONNECTION; delete env.AGY_ACP_FORCE_FILE_STORAGE;
+    targets.push({ env, liveQuotaPath, sourceId: src.id, bridgeEnabled: t3BridgeEnabled, cliDir: t3CliDir, fallbackAccountEmail: src.accountEmail });
   }
   if (options.sourceId && options.sourceId !== "all") {
     const matchedSource = discoveredSources.find((s) => s.id === options.sourceId);
+    if (matchedSource?.kind === "pi") return [];
     const wantedQuotaPath = matchedSource?.liveQuotaPath
       ? canonicalPath(matchedSource.liveQuotaPath)
-      : matchedSource?.kind === "native"
+      : matchedSource?.kind === "native" || matchedSource?.kind === "custom"
         ? canonicalPath(rootLiveQuotaPath)
         : "";
-    return targets.filter(
+    const direct = targets.filter(
       (t) =>
         t.sourceId === options.sourceId ||
         (Boolean(wantedQuotaPath) && canonicalPath(t.liveQuotaPath) === wantedQuotaPath)
     );
+    if (direct.length > 0) return direct;
+    // 破局：T3 账号尚未建立 root live-quota 绑定且原生 agy 邮箱未知或同号时，先探测原生并在邮箱严格匹配后镜像
+    if (matchedSource?.kind === "t3" && matchedSource.accountEmail) {
+      const nativeTarget = targets.find((t) => !t.sourceId);
+      const knownNativeEmail = readLiveQuotaEmailFast(rootLiveQuotaPath) || detectAccountEmailFromLogs([nativeCliDir]);
+      if (nativeTarget && (!knownNativeEmail || knownNativeEmail === matchedSource.accountEmail)) {
+        return [{
+          ...nativeTarget,
+          ...(matchedSource.stateDir
+            ? { mirrorOnEmailMatch: { accountEmail: matchedSource.accountEmail, liveQuotaPath: path.join(matchedSource.stateDir, "live-quota.json") } }
+            : {}),
+        }];
+      }
+    }
+    return [];
   }
   return targets;
 }
 
-/** 创建带单飞防重与短冷却节流的手动 `agy models` 配额刷新器，供 POST /api/quota/refresh 调用。 */
+/** 创建带单飞防重与短冷却节流的手动官方配额刷新器，供 POST /api/quota/refresh 调用。 */
 export function createManualQuotaRefresher(deps?: {
   findAgyBin?: () => string | null;
-  resolveTargets?: (sourceId?: string) => Array<{ env: NodeJS.ProcessEnv; liveQuotaPath: string }>;
-  execTarget?: (agyBin: string, env: NodeJS.ProcessEnv) => Promise<boolean>;
+  resolveTargets?: (sourceId?: string) => AgyQuotaSyncTarget[];
+  execTarget?: (agyBin: string, env: NodeJS.ProcessEnv, target?: AgyQuotaSyncTarget) => Promise<boolean | AgyQuotaExecResult>;
   cooldownMs?: number;
   now?: () => number;
 }): (sourceId?: string) => Promise<LiveQuotaRefreshOutcome> {
   const findBin = deps?.findAgyBin ?? findAgyBinary;
   const getTargets = deps?.resolveTargets ?? ((sourceId?: string) => resolveAgyQuotaSyncTargets({ sourceId }));
-  const runTarget =
-    deps?.execTarget ??
-    ((agyBin: string, env: NodeJS.ProcessEnv) =>
-      new Promise<boolean>((resolve) => {
-        execFile(
-          agyBin,
-          ["models"],
-          { cwd: os.tmpdir(), env, timeout: 25_000, maxBuffer: 512 * 1024 },
-          (err) => resolve(!err)
-        );
-      }));
+  const runTarget = async (agyBin: string, target: AgyQuotaSyncTarget): Promise<AgyQuotaExecResult> => {
+    if (deps?.execTarget) {
+      const res = await deps.execTarget(agyBin, target.env, target);
+      return typeof res === "boolean" ? { ok: res } : res;
+    }
+    return executeAgyQuotaTarget(agyBin, target);
+  };
   const cooldownMs = deps?.cooldownMs ?? MANUAL_QUOTA_REFRESH_COOLDOWN_MS;
   const now = deps?.now ?? Date.now;
   const inFlight = new Map<string, Promise<LiveQuotaRefreshOutcome>>();
@@ -466,53 +496,47 @@ export function createManualQuotaRefresher(deps?: {
     const elapsed = now() - lastOk;
     if (lastOk > 0 && elapsed < cooldownMs) {
       const retryAfterSec = Math.max(1, Math.ceil((cooldownMs - elapsed) / 1000));
-      return Promise.resolve({
-        ok: false,
-        throttled: true,
-        retryAfterSec,
-        error: `刷新过于频繁，请 ${retryAfterSec}s 后重试`,
-      });
+      return Promise.resolve({ ok: false, throttled: true, retryAfterSec, error: `刷新过于频繁，请 ${retryAfterSec}s 后重试` });
     }
 
     const task = (async (): Promise<LiveQuotaRefreshOutcome> => {
       const agyBin = findBin();
-      if (!agyBin) {
-        return { ok: false, error: "未检测到 agy CLI，无法刷新官方周剩" };
-      }
+      if (!agyBin) return { ok: false, error: "未检测到 agy CLI，无法刷新官方周剩" };
       const targets = getTargets(sourceId);
       if (targets.length === 0) {
-        return { ok: false, error: "当前账号未接入 agy statusLine，无法刷新" };
+        const error = sourceId?.startsWith("pi:")
+          ? "第三方 Ultra 池不支持官方 agy 周剩刷新"
+          : sourceId?.startsWith("t3:")
+            ? "该 T3 账号未接入独立 agy 登录，请运行 npm run statusline:login"
+            : "当前账号未接入 agy 配额同步，请先执行 agy login 或 npm run statusline:install";
+        return { ok: false, error };
       }
       let refreshed = 0;
+      let lastError = "";
       for (const target of targets) {
-        if (await runTarget(agyBin, target.env)) refreshed += 1;
+        const res = await runTarget(agyBin, target);
+        if (res.ok) refreshed += 1;
+        else if (res.error) lastError = res.error;
       }
       if (refreshed === 0) {
-        return { ok: false, refreshed: 0, total: targets.length, error: "刷新失败，请检查 agy 登录与网络" };
+        return { ok: false, refreshed: 0, total: targets.length, error: lastError || "刷新失败，请检查 agy 登录与网络" };
       }
       lastSuccessAt.set(scope, now());
       return { ok: true, refreshed, total: targets.length };
-    })().finally(() => {
-      inFlight.delete(scope);
-    });
+    })().finally(() => { inFlight.delete(scope); });
 
     inFlight.set(scope, task);
     return task;
   };
 }
 
-/** 按需且带随机抖动地串行运行 `agy models` 触发官方 statusLine 刷新周剩配额（空闲/夜间零请求，零 Token 消耗）。 */
+/** 按需且带随机抖动地串行刷新官方周剩配额（优先 agy usage --json，旧版回退 agy models，空闲/夜间零请求）。 */
 function startAgyQuotaSyncLoop(provider: TelemetryProvider): () => void {
   const intervalMs = resolveQuotaSyncIntervalMs();
   if (!IS_CANONICAL_PROD_INSTANCE || intervalMs <= 0) return () => undefined;
   let running = false;
   let disposed = false;
-  let syncState: QuotaSyncLoopState = {
-    hasSyncedOnce: false,
-    lastSyncedAtMs: 0,
-    lastUsageSig: "",
-    consecutiveFailures: 0,
-  };
+  let syncState: QuotaSyncLoopState = { hasSyncedOnce: false, lastSyncedAtMs: 0, lastUsageSig: "", consecutiveFailures: 0 };
   let timer: ReturnType<typeof setTimeout> | null = null;
 
   const scheduleNext = (delayMs: number) => {
@@ -524,7 +548,7 @@ function startAgyQuotaSyncLoop(provider: TelemetryProvider): () => void {
   const runOnce = () => {
     if (disposed || running) return;
     let agyBin: string | null = null;
-    let targets: Array<{ env: NodeJS.ProcessEnv; liveQuotaPath: string }> = [];
+    let targets: AgyQuotaSyncTarget[] = [];
     let startedAtMs = Date.now();
     let signal: { usageSig: string; resetTimestampsMs: number[] };
     try {
@@ -535,56 +559,30 @@ function startAgyQuotaSyncLoop(provider: TelemetryProvider): () => void {
         return;
       }
       startedAtMs = Date.now();
-      signal = collectQuotaSyncSignal(
-        provider,
-        targets.map((t) => t.liveQuotaPath),
-        startedAtMs
-      );
+      signal = collectQuotaSyncSignal(provider, targets.map((t) => t.liveQuotaPath), startedAtMs);
     } catch {
-      // 防止瞬时扫盘/文件系统竞态异常从 setTimeout 冒泡导致常驻进程退出或调度停摆
       scheduleNext(computeJitteredDelayMs(intervalMs));
       return;
     }
-    if (
-      !shouldRunQuotaSync({
-        hasSyncedOnce: syncState.hasSyncedOnce,
-        lastSyncedAtMs: syncState.lastSyncedAtMs,
-        lastUsageSig: syncState.lastUsageSig,
-        currentUsageSig: signal.usageSig,
-        resetTimestampsMs: signal.resetTimestampsMs,
-        nowMs: startedAtMs,
-      })
-    ) {
+    if (!shouldRunQuotaSync({ ...syncState, currentUsageSig: signal.usageSig, resetTimestampsMs: signal.resetTimestampsMs, nowMs: startedAtMs })) {
       scheduleNext(computeJitteredDelayMs(intervalMs));
       return;
     }
     running = true;
     let succeededCount = 0;
     const step = (idx: number) => {
-      if (disposed) {
-        running = false;
-        return;
-      }
+      if (disposed) { running = false; return; }
       if (idx >= targets.length) {
         running = false;
-        syncState = advanceQuotaSyncState(syncState, {
-          succeededCount,
-          usageSig: signal.usageSig,
-          nowMs: startedAtMs,
-        });
+        syncState = advanceQuotaSyncState(syncState, { succeededCount, usageSig: signal.usageSig, nowMs: startedAtMs });
         if (succeededCount > 0) void reportOfficialResetsToSupabase();
         scheduleNext(computeJitteredDelayMs(intervalMs));
         return;
       }
-      execFile(
-        agyBin,
-        ["models"],
-        { cwd: os.tmpdir(), env: targets[idx].env, timeout: 25_000, maxBuffer: 512 * 1024 },
-        (err) => {
-          if (!err) succeededCount += 1;
-          step(idx + 1);
-        }
-      );
+      void executeAgyQuotaTarget(agyBin!, targets[idx]).then((res) => {
+        if (res.ok) succeededCount += 1;
+        step(idx + 1);
+      });
     };
     step(0);
   };
