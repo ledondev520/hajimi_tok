@@ -396,7 +396,7 @@ export function resolveAgyQuotaSyncTargets(
     delete env.GEMINI_HOME;
     delete env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE;
     delete env.AGY_ACP_FORCE_FILE_STORAGE;
-    targets.push({ env, liveQuotaPath: rootLiveQuotaPath, bridgeEnabled: nativeBridgeEnabled, cliDir: nativeCliDir });
+    targets.push({ env, liveQuotaPath: rootLiveQuotaPath, bridgeEnabled: nativeBridgeEnabled, cliDir: nativeCliDir, settingsPath: agySettingsPath, bridgeScriptPath: options.bridgeScriptPath ?? DEFAULT_STATUSLINE_BRIDGE_SCRIPT });
   }
   const explicitEnvLiveQuota = process.env.AGY_LIVE_QUOTA_FILE?.trim()
     ? path.resolve(process.env.AGY_LIVE_QUOTA_FILE.trim())
@@ -431,7 +431,7 @@ export function resolveAgyQuotaSyncTargets(
       AGY_CLI_DISABLE_AUTO_UPDATE: "true", AGY_LIVE_QUOTA_FILE: liveQuotaPath,
     };
     delete env.GEMINI_HOME; delete env.SSH_CONNECTION; delete env.AGY_ACP_FORCE_FILE_STORAGE;
-    targets.push({ env, liveQuotaPath, sourceId: src.id, bridgeEnabled: t3BridgeEnabled, cliDir: t3CliDir, fallbackAccountEmail: src.accountEmail });
+    targets.push({ env, liveQuotaPath, sourceId: src.id, bridgeEnabled: t3BridgeEnabled, cliDir: t3CliDir, settingsPath: cliSettingsPath, bridgeScriptPath: options.bridgeScriptPath ?? DEFAULT_STATUSLINE_BRIDGE_SCRIPT, fallbackAccountEmail: src.accountEmail });
   }
   if (options.sourceId && options.sourceId !== "all") {
     const matchedSource = discoveredSources.find((s) => s.id === options.sourceId);

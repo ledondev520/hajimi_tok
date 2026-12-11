@@ -668,13 +668,43 @@ describe("manual live quota refresh", () => {
     expect(written.accountEmail).toBe("magic@example.com");
     expect(written.pools?.["pool:claude"]?.remainingPct).toBe(41.2);
 
-    // 2. 旧版 agy 不支持 usage 子命令：无桥接返回明确升级/安装提示，有桥接自动回退 agy models
-    const oldNoBridge = await executeAgyQuotaTarget("/bin/agy", nativeTargets[0], async () => ({
+    // 2. 旧版 agy 不支持 usage 子命令：
+    // 2a. 已有自定义 statusLine 时绝不覆盖，返回清晰提示
+    const oldCustomSl = await executeAgyQuotaTarget("/bin/agy", nativeTargets[0], async () => ({
       ok: false, stdout: "", stderr: 'Error: unexpected argument "usage".',
     }));
-    expect(oldNoBridge.ok).toBe(false);
-    expect(oldNoBridge.error).toContain("statusline:install");
+    expect(oldCustomSl.ok).toBe(false);
+    expect(oldCustomSl.error).toContain("自定义 statusLine");
+    expect(JSON.parse(fs.readFileSync(path.join(cliDir, "settings.json"), "utf8")).statusLine.command).toBe("my-custom-statusline");
 
+    // 2b. 未配置 statusLine（如 npm start / 非 launchd / 首次使用）且旧版 agy 不支持 usage -> 自动无侵入挂载桥接并当场回退 agy models
+    const cleanHome = path.join(tmp, "home-auto-heal");
+    const cleanCliDir = path.join(cleanHome, ".gemini", "antigravity-cli");
+    fs.mkdirSync(cleanCliDir, { recursive: true });
+    const cleanTargets = resolveAgyQuotaSyncTargets({ homeDir: cleanHome, customDataDir: "", stateRootDir: path.join(cleanHome, ".hamiji-sta") });
+    expect(cleanTargets).toHaveLength(1);
+    expect(cleanTargets[0].bridgeEnabled).toBe(false);
+    // 尊重 AGY_SKIP_STATUSLINE_INSTALL=1 不写 settings.json
+    const skipRes = await executeAgyQuotaTarget(
+      "/bin/agy",
+      { ...cleanTargets[0], env: { ...cleanTargets[0].env, AGY_SKIP_STATUSLINE_INSTALL: "1" } },
+      async () => ({ ok: false, stdout: "", stderr: "error: unrecognized subcommand 'usage'" })
+    );
+    expect(skipRes.ok).toBe(false);
+    expect(fs.existsSync(path.join(cleanCliDir, "settings.json"))).toBe(false);
+    // 正常自动自愈挂载并回退 agy models
+    const autoCalls: string[][] = [];
+    const autoHealRes = await executeAgyQuotaTarget("/bin/agy", cleanTargets[0], async (_bin, args) => {
+      autoCalls.push(args);
+      return args[0] === "models" ? { ok: true, stdout: "", stderr: "" } : { ok: false, stdout: "", stderr: "error: unrecognized subcommand 'usage'" };
+    });
+    expect(autoHealRes.ok).toBe(true);
+    expect(autoCalls).toEqual([["usage", "--json"], ["models"]]);
+    const installedSl = JSON.parse(fs.readFileSync(path.join(cleanCliDir, "settings.json"), "utf8")).statusLine;
+    expect(installedSl.enabled).toBe(true);
+    expect(installedSl.command).toContain("statusline-bridge.mjs");
+
+    // 2c. 已有桥接时直接回退 agy models
     const calls: string[][] = [];
     const oldWithBridge = await executeAgyQuotaTarget(
       "/bin/agy",

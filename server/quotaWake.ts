@@ -1,6 +1,6 @@
 /**
  * Input: node:child_process、node:crypto、node:fs、node:os、node:path、./app 的 LiveQuotaRefreshOutcome 与 ./sources 的日志邮箱探测。
- * Output: 导出 getLatestQuotaFileMtimeMs、createWakeQuotaRefresher，以及直连 `agy usage --json`（免 statusLine 配置，旧版自动回退 `agy models`）的解析、原子落盘与执行器。
+ * Output: 导出 getLatestQuotaFileMtimeMs、createWakeQuotaRefresher、tryAutoInstallStatuslineBridge，以及直连 `agy usage --json`（旧版无 statusLine 时自动无侵入挂载桥接并回退 `agy models`）的解析、原子落盘与执行器。
  * Pos: 服务端官方配额刷新执行与按需唤醒控制器（server/quotaWake.ts），衔接 HTTP /api/summary、/api/quota/refresh 与 agy CLI。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -29,6 +29,8 @@ export interface AgyQuotaSyncTarget {
   sourceId?: string;
   bridgeEnabled?: boolean;
   cliDir?: string;
+  settingsPath?: string;
+  bridgeScriptPath?: string;
   fallbackAccountEmail?: string;
   mirrorOnEmailMatch?: { accountEmail: string; liveQuotaPath: string };
 }
@@ -165,8 +167,71 @@ export function writeLiveQuotaFileAtomic(
   fs.renameSync(tmp, filePath);
 }
 
+const OWNED_SL_KEYS = new Set(["type", "command", "enabled", "stack_with_default"]);
+const SHELL_META_RE = /&&|\|\||[;|`<>\r\n]|\$\(/;
+const USAGE_UNSUPPORTED_RE =
+  /unexpected argument\s+["']?usage["']?|unknown (?:command|subcommand)\s+["']?usage["']?|unrecognized subcommand\s+["']?usage["']?|no such subcommand\s+["']?usage["']?/i;
+
+function isOwnedBridgeStatusLine(existing: unknown): boolean {
+  if (existing === undefined) return true;
+  if (!existing || typeof existing !== "object" || Array.isArray(existing)) return false;
+  const obj = existing as Record<string, unknown>;
+  if (Object.keys(obj).some((k) => !OWNED_SL_KEYS.has(k))) return false;
+  if (typeof obj.command !== "string" || SHELL_META_RE.test(obj.command)) return false;
+  return obj.command.includes("statusline-bridge.mjs");
+}
+
+/** 旧版 agy 不支持 `agy usage` 时，无侵入自动挂载 statusLine 桥接（绝不覆盖自定义 statusLine 或符号链接，尊重 AGY_SKIP_STATUSLINE_INSTALL=1） */
+export function tryAutoInstallStatuslineBridge(opts: {
+  settingsPath: string;
+  bridgeScriptPath: string;
+  liveQuotaPath?: string;
+  env?: NodeJS.ProcessEnv;
+}): { installed: boolean; conflict?: "custom" | "skipped" | "invalid" } {
+  if ((opts.env?.AGY_SKIP_STATUSLINE_INSTALL ?? process.env.AGY_SKIP_STATUSLINE_INSTALL) === "1") {
+    return { installed: false, conflict: "skipped" };
+  }
+  if (!opts.settingsPath || !opts.bridgeScriptPath || !fs.existsSync(opts.bridgeScriptPath)) {
+    return { installed: false, conflict: "skipped" };
+  }
+  let settings: Record<string, unknown> = {};
+  let origMode = 0o600;
+  if (fs.existsSync(opts.settingsPath)) {
+    try {
+      const lst = fs.lstatSync(opts.settingsPath);
+      if (lst.isSymbolicLink()) return { installed: false, conflict: "invalid" };
+      origMode = lst.mode & 0o777;
+      const parsed: unknown = JSON.parse(fs.readFileSync(opts.settingsPath, "utf8"));
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return { installed: false, conflict: "invalid" };
+      }
+      settings = parsed as Record<string, unknown>;
+    } catch {
+      return { installed: false, conflict: "invalid" };
+    }
+  }
+  if (!isOwnedBridgeStatusLine(settings.statusLine)) {
+    return { installed: false, conflict: "custom" };
+  }
+  const cmd = opts.liveQuotaPath
+    ? `"${process.execPath}" "${opts.bridgeScriptPath}" --output "${path.resolve(opts.liveQuotaPath)}"`
+    : `"${process.execPath}" "${opts.bridgeScriptPath}"`;
+  settings.statusLine = { type: "command", command: cmd, enabled: true, stack_with_default: true };
+  const tmp = `${opts.settingsPath}.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString("hex")}.tmp`;
+  try {
+    fs.mkdirSync(path.dirname(opts.settingsPath), { recursive: true });
+    fs.writeFileSync(tmp, `${JSON.stringify(settings, null, 2)}\n`, { encoding: "utf8", mode: origMode });
+    fs.chmodSync(tmp, origMode);
+    fs.renameSync(tmp, opts.settingsPath);
+    return { installed: true };
+  } catch {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    return { installed: false, conflict: "invalid" };
+  }
+}
+
 /**
- * 职责：执行单目标官方周配额刷新——优先直连 `agy usage --json`（无需 statusLine 配置），旧版 CLI 且已装桥接时自动回退 `agy models`。
+ * 职责：执行单目标官方周配额刷新——优先直连 `agy usage --json`（无需 statusLine 配置），旧版 CLI 自动无侵入挂载桥接并回退 `agy models`。
  */
 export async function executeAgyQuotaTarget(
   agyBin: string,
@@ -191,7 +256,22 @@ export async function executeAgyQuotaTarget(
     }
   }
 
-  if (target.bridgeEnabled) {
+  const combinedOut = `${usageRes.stderr}\n${usageRes.stdout}`;
+  const usageUnsupported = USAGE_UNSUPPORTED_RE.test(combinedOut);
+  let bridgeReady = Boolean(target.bridgeEnabled);
+  let installConflict: "custom" | "skipped" | "invalid" | undefined;
+  if (!bridgeReady && usageUnsupported && target.settingsPath && target.bridgeScriptPath) {
+    const autoRes = tryAutoInstallStatuslineBridge({
+      settingsPath: target.settingsPath,
+      bridgeScriptPath: target.bridgeScriptPath,
+      liveQuotaPath: target.sourceId ? target.liveQuotaPath : undefined,
+      env: target.env,
+    });
+    if (autoRes.installed) bridgeReady = true;
+    else installConflict = autoRes.conflict;
+  }
+
+  if (bridgeReady) {
     const beforeMtime = getLatestQuotaFileMtimeMs([target.liveQuotaPath]);
     const modelsRes = await runCmd(agyBin, ["models"], target.env);
     if (modelsRes.ok) {
@@ -214,8 +294,10 @@ export async function executeAgyQuotaTarget(
     }
   }
 
-  const combinedOut = `${usageRes.stderr}\n${usageRes.stdout}`;
-  if (/unexpected argument\s+["']?usage["']?|unknown command\s+["']?usage["']?/i.test(combinedOut)) {
+  if (usageUnsupported) {
+    if (installConflict === "custom") {
+      return { ok: false, error: "当前 agy 版本不支持 agy usage，且检测到已有自定义 statusLine 未覆盖，请升级 agy" };
+    }
     return { ok: false, error: "当前 agy 版本不支持 agy usage，请升级 agy 或运行 npm run statusline:install" };
   }
   return { ok: false };
