@@ -1,18 +1,19 @@
 /**
- * Input: node:fs、node:os、node:path，以及 ./adapter、./multiSourceHelpers、./pricing、./scanCache、./scannerParsers、./workspaceNormalize 与 src/types/telemetry.ts。
- * Output: 导出 Pi 与 omp（Oh My Pi）Google AI Ultra 源常量、resolveDefaultPiSessionsDir、resolveDefaultOmpSessionsDir、formatPiModelName、inferPiContextLimit、listPiSessionFiles、hasPiGoogleAiUltraSessions、parsePiSessionFile 与 createPiTelemetryScanner 只读采集 API。
- * Pos: 服务端 Pi / omp 独立会话数据源采集模块（server/piScanner.ts），递归只读扫描 ~/.pi/agent/sessions 或 ~/.omp/agent/sessions 下 JSONL 会话账本，仅采集 provider=google-ai-ultra 的 assistant 消息并融合为共享 ConversationDetail 契约（支持 omp 标题与 inheritedThroughEntryId 继承防复算，严禁读取 auth.json/agent.db 等凭证文件）。
+ * Input: node:fs、node:os、node:path，以及 ./adapter、./multiSourceHelpers、./pricing、./scanCache、./scannerParsers、./thirdPartyQuota、./workspaceNormalize 与 src/types/telemetry.ts。
+ * Output: 导出 Pi 与 omp（Oh My Pi）Google AI Ultra 源常量、resolveDefaultPiSessionsDir、resolveDefaultOmpSessionsDir、formatPiModelName、inferPiContextLimit、listPiSessionFiles、hasPiGoogleAiUltraSessions、parsePiSessionFile 与 createPiTelemetryScanner 只读采集 API（含 429 限流报错事件捕获）。
+ * Pos: 服务端 Pi / omp 独立会话数据源采集模块（server/piScanner.ts），递归只读扫描 ~/.pi/agent/sessions 或 ~/.omp/agent/sessions 下 JSONL 会话账本，仅采集 provider=google-ai-ultra 的 assistant 消息与 429 报错事件并融合为共享 ConversationDetail 契约（支持 omp 标题与 inheritedThroughEntryId 继承防复算，严禁读取 auth.json/agent.db 等凭证文件）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { ConversationDetail, ModelPriceRate, StepUsageRecord } from "../src/types/telemetry";
-import type { TelemetryAdapter, TelemetryScanSnapshot } from "./adapter";
+import type { RateLimit429Event, TelemetryAdapter, TelemetryScanSnapshot } from "./adapter";
 import type { TelemetryScannerInstance } from "./multiSourceHelpers";
 import { calculateStepCost, DEFAULT_MODEL_PRICING, matchModelRate } from "./pricing";
 import { createPersistentScanCache, internStepRecords, type PersistedScanEntry } from "./scanCache";
 import { getFileMtimeMs, getFileSig, normalizeIsoTime } from "./scannerParsers";
+import { detectRateLimit429 } from "./thirdPartyQuota";
 import { parseWorkspaceUris } from "./workspaceNormalize";
 
 /** Pi 与 omp Google AI Ultra 源常量：provider 匹配键 / 聚合层全局源 ID / 前端展示名称 */
@@ -192,23 +193,30 @@ const PI_STATUS_BY_STOP_REASON: Readonly<Record<string, string>> = {
   stop: "done", toolUse: "running", aborted: "aborted", error: "error",
 };
 
+/** 单个 Pi JSONL 会话解析结果（含会话详情与 429 限流报错事件） */
+interface PiSessionParseResult {
+  detail: ConversationDetail | null;
+  rateLimit429Events: RateLimit429Event[];
+}
+
 /**
- * 职责：解析单个 Pi JSONL 会话文件为共享 ConversationDetail 契约（逐行解析损坏行静默跳过，仅采集 provider=google-ai-ultra 的 assistant 消息，
- * 用官方费率表重算成本并忽略 Pi 自身全 0 的 usage.cost），汇总会话级指标；无有效步骤返回 null。
+ * 职责：解析单个 Pi JSONL 会话文件为共享 ConversationDetail 契约及 429 报错事件（逐行解析损坏行静默跳过，仅采集 provider=google-ai-ultra 的 assistant 消息，
+ * 用官方费率表重算成本并忽略 Pi 自身全 0 的 usage.cost），汇总会话级指标；无有效步骤时 detail 返回 null，仍保留捕获到的 429 事件。
  */
-export function parsePiSessionFile(
+function parsePiSessionFileWithEvents(
   filePath: string,
   rates: ModelPriceRate[] = DEFAULT_MODEL_PRICING,
   sourceMeta: { id?: string; label?: string } = {},
-): ConversationDetail | null {
+): PiSessionParseResult {
   let raw: string;
-  try { raw = fs.readFileSync(filePath, "utf8"); } catch { return null; }
+  try { raw = fs.readFileSync(filePath, "utf8"); } catch { return { detail: null, rateLimit429Events: [] }; }
   const sourceId = sourceMeta.id || PI_GOOGLE_AI_ULTRA_SOURCE_ID;
   const sourceLabel = sourceMeta.label || PI_GOOGLE_AI_ULTRA_LABEL;
   const fallbackIso = normalizeIsoTime("", new Date(getFileMtimeMs(filePath) || Date.now()).toISOString());
   let sessionId = "", sessionTimestamp = "", sessionCwd = "", sessionName = "", firstPromptPreview = "", lastModelId = "", lastStopReason = "";
   let skipInheritedUntilId = ""; // omp fork 标记：该 entry id 及之前的 assistant 步骤已由父会话计费，跳过防双算
   const steps: StepUsageRecord[] = [];
+  const rateLimit429Events: RateLimit429Event[] = [];
   for (const line of raw.split("\n")) {
     const trimmed = line.trim();
     if (!trimmed) continue;
@@ -248,7 +256,17 @@ export function parsePiSessionFile(
       if (isInherited) continue;
       if (msg.role !== "assistant" || msg.provider !== PI_GOOGLE_AI_ULTRA_PROVIDER) continue;
       const usage = parsePiUsage(msg.usage);
-      if (!usage) continue; // 超时报错等 0 token 消息直接跳过
+      const rateLimitMsg = detectRateLimit429({
+        stopReason: msg.stopReason,
+        errorMessage: msg.errorMessage,
+        error: msg.error ?? obj.error,
+        status: msg.status,
+        statusCode: msg.statusCode,
+        code: msg.code,
+        text: !usage ? extractPiText(msg.content) : undefined,
+      });
+      if (rateLimitMsg) rateLimit429Events.push({ timestamp: ts, message: rateLimitMsg });
+      if (!usage) continue; // 超时报错等 0 token 消息不计入步数与 Token 统计
       const modelId = typeof msg.model === "string" && msg.model.trim() ? msg.model.trim() : lastModelId;
       const modelName = formatPiModelName(modelId, typeof msg.thinkingLevel === "string" ? msg.thinkingLevel : undefined);
       const rate = matchModelRate(modelName, modelId, rates);
@@ -273,7 +291,7 @@ export function parsePiSessionFile(
     }
   }
 
-  if (steps.length === 0) return null;
+  if (steps.length === 0) return { detail: null, rateLimit429Events };
   if (!sessionId) sessionId = path.basename(filePath, ".jsonl");
   internStepRecords(steps);
   // 将 cwd 包装为单元素 URIs 数组，复用标准工作区归一化链路（git worktree / T3 / 临时目录归并）
@@ -294,21 +312,33 @@ export function parsePiSessionFile(
   const promptSum = inputTokens + cacheReadTokens, totalTokens = promptSum + outputTokens;
   const lastStep = steps[steps.length - 1];
   return {
-    conversationId: sessionId,
-    title: sessionName || firstPromptPreview || `Pi 会话 ${sessionId.slice(0, 8)}`,
-    firstPromptPreview,
-    workspaceUri: ws.workspaceUri, workspaceName: ws.workspaceName, workspacePath: ws.workspacePath,
-    parentConversationId: "", nestingDepth: 0, agentName: "", archived: false,
-    status: PI_STATUS_BY_STOP_REASON[lastStopReason] ?? "done",
-    createdAt: steps[0].timestamp || sessionTimestamp, lastModifiedAt: lastStep.timestamp,
-    models, primaryModel: models[0] || "Unknown Model", callCount: steps.length, stepCount: steps.length,
-    inputTokens, cacheReadTokens, outputTokens, thinkingTokens, responseTokens, totalTokens,
-    cacheHitRate: promptSum > 0 ? cacheReadTokens / promptSum : 0,
-    peakContextUsed, latestContextUsed: lastStep.contextUsed, contextLimit,
-    totalLatencyMs, estimatedCostUsd, cacheSavedUsd, subagentCount: 0,
-    sourceId, sourceLabel,
-    steps, toolUsageCounts,
+    detail: {
+      conversationId: sessionId,
+      title: sessionName || firstPromptPreview || `Pi 会话 ${sessionId.slice(0, 8)}`,
+      firstPromptPreview,
+      workspaceUri: ws.workspaceUri, workspaceName: ws.workspaceName, workspacePath: ws.workspacePath,
+      parentConversationId: "", nestingDepth: 0, agentName: "", archived: false,
+      status: PI_STATUS_BY_STOP_REASON[lastStopReason] ?? "done",
+      createdAt: steps[0].timestamp || sessionTimestamp, lastModifiedAt: lastStep.timestamp,
+      models, primaryModel: models[0] || "Unknown Model", callCount: steps.length, stepCount: steps.length,
+      inputTokens, cacheReadTokens, outputTokens, thinkingTokens, responseTokens, totalTokens,
+      cacheHitRate: promptSum > 0 ? cacheReadTokens / promptSum : 0,
+      peakContextUsed, latestContextUsed: lastStep.contextUsed, contextLimit,
+      totalLatencyMs, estimatedCostUsd, cacheSavedUsd, subagentCount: 0,
+      sourceId, sourceLabel,
+      steps, toolUsageCounts,
+    },
+    rateLimit429Events,
   };
+}
+
+/** 解析单个 Pi JSONL 会话文件为共享 ConversationDetail 契约；无有效步骤返回 null */
+export function parsePiSessionFile(
+  filePath: string,
+  rates: ModelPriceRate[] = DEFAULT_MODEL_PRICING,
+  sourceMeta: { id?: string; label?: string } = {},
+): ConversationDetail | null {
+  return parsePiSessionFileWithEvents(filePath, rates, sourceMeta).detail;
 }
 
 /** 跨文件同 conversationId 冲突时判定保留方：步数更多或总 Token 更大者胜出 */
@@ -318,7 +348,7 @@ function isRicherDetail(candidate: ConversationDetail, current: ConversationDeta
 }
 
 /** 按文件路径键控的 Pi 会话增量缓存项（sig 为 mtimeMs:size:ino 指纹；detail 为 null 表示已确认无 google-ai-ultra 记录，避免重复读取） */
-interface PiFileCacheEntry { sig: string; detail: ConversationDetail | null; }
+interface PiFileCacheEntry { sig: string; detail: ConversationDetail | null; rateLimit429Events: RateLimit429Event[]; }
 
 /**
  * 职责：创建 Pi Google AI Ultra 只读遥测扫描器（同时兼容 TelemetryAdapter 与 TelemetryScannerInstance）：4s TTL 快照 +
@@ -357,8 +387,9 @@ export function createPiTelemetryScanner(
       if (diskCache && !diskCacheLoaded) {
         diskCacheLoaded = true;
         for (const [fileKey, entry] of diskCache.load()) {
-          if (entry.detail) {
-            fileCache.set(fileKey, { sig: entry.fingerprint, detail: entry.detail });
+          // 跳过状态为 error 的历史缓存项，冷启动时重解析一次以补齐 429 报错事件
+          if (entry.detail && entry.detail.status !== "error") {
+            fileCache.set(fileKey, { sig: entry.fingerprint, detail: entry.detail, rateLimit429Events: [] });
             hadDiskSeed = true;
           }
         }
@@ -366,19 +397,25 @@ export function createPiTelemetryScanner(
       const exists = fs.existsSync(dataDir);
       const files = exists ? listPiSessionFiles(dataDir) : [];
       const conversationsById = new Map<string, ConversationDetail>();
+      const rateLimit429Events: RateLimit429Event[] = [];
       const diskEntries = new Map<string, PersistedScanEntry>();
       let transcriptCount = 0, parsedCount = 0, evicted = false;
       for (const file of files) {
         const sig = getFileSig(file);
         const cached = fileCache.get(file);
         let detail: ConversationDetail | null;
+        let fileEvents: RateLimit429Event[];
         if (cached && !forceRefresh && cached.sig === sig) {
           detail = cached.detail;
+          fileEvents = cached.rateLimit429Events;
         } else {
-          detail = parsePiSessionFile(file, rates, { id: sourceId, label: sourceLabel });
-          fileCache.set(file, { sig, detail });
+          const parsed = parsePiSessionFileWithEvents(file, rates, { id: sourceId, label: sourceLabel });
+          detail = parsed.detail;
+          fileEvents = parsed.rateLimit429Events;
+          fileCache.set(file, { sig, detail, rateLimit429Events: fileEvents });
           parsedCount++;
         }
+        if (fileEvents.length > 0) rateLimit429Events.push(...fileEvents);
         if (!detail) continue;
         transcriptCount++;
         if (diskCache) diskEntries.set(file, { fingerprint: sig, detail, readMode: "none" });
@@ -395,6 +432,7 @@ export function createPiTelemetryScanner(
       lastScanAt = Date.now();
       lastSnapshot = {
         conversations: [...conversationsById.values()],
+        ...(rateLimit429Events.length > 0 ? { rateLimit429Events } : {}),
         health: {
           dataDir, exists, summaryDbAvailable: false, conversationDbCount: 0, transcriptCount,
           sqliteReadMode: "none", scanDurationMs: Math.round(performance.now() - t0),

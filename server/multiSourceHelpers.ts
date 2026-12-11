@@ -15,6 +15,7 @@ import type {
   ModelPriceRate,
   SourcePoolQuotaBadge,
 } from "../src/types/telemetry";
+import type { RateLimit429Event, TelemetryScanSnapshot } from "./adapter";
 import type { InternalTelemetryProvider, TelemetryServiceOptions } from "./aggregator";
 import { hashAccountEmail } from "./peerLedger";
 import { createOpenCodeTelemetryScanner, OPENCODE_GOOGLE_AI_PLAN_SOURCE_ID } from "./opencodeScanner";
@@ -25,7 +26,10 @@ import { createTelemetryScanner } from "./scanner";
 import type { DiscoveredDataSource } from "./sources";
 import type { T3ThreadIndex } from "./t3Threads";
 
-export type TelemetryScannerInstance = ReturnType<typeof createTelemetryScanner>;
+export type TelemetryScannerInstance = {
+  scan: (forceRefresh?: boolean) => TelemetryScanSnapshot;
+  peek?: (maxAgeMs?: number) => TelemetryScanSnapshot | null;
+};
 
 export interface SourceEntry {
   meta: DiscoveredDataSource;
@@ -103,6 +107,7 @@ export function combineScanners(
       let scanDurationMs = 0;
       let sqliteReadMode: DataSourceHealth["sqliteReadMode"] = "none";
       const warnings: string[] = [];
+      const rateLimit429Events: RateLimit429Event[] = [];
 
       for (const { item, snap } of snaps) {
         if (snap.health.exists) exists = true;
@@ -119,6 +124,9 @@ export function combineScanners(
           for (const w of snap.health.warnings) warnings.push(`[${item.tag.label}] ${w}`);
         } else {
           warnings.push(...snap.health.warnings);
+        }
+        if (snap.rateLimit429Events && snap.rateLimit429Events.length > 0) {
+          rateLimit429Events.push(...snap.rateLimit429Events);
         }
         for (const c of snap.conversations) {
           const rec: ConversationDetail = item.tag
@@ -145,6 +153,7 @@ export function combineScanners(
           warnings,
         },
         version: combinedVersion,
+        ...(rateLimit429Events.length > 0 ? { rateLimit429Events } : {}),
       };
       return lastCombined;
     },
@@ -344,11 +353,12 @@ export function resolveSourceWeeklyQuota(
   return out.gemini || out.claude ? out : undefined;
 }
 
-/** 根据单源摘要结果构建对外展示的 DataSourceInfo 账单行（附带同账号归并端标记与 7d 周剩余摘要） */
+/** 根据单源摘要结果构建对外展示的 DataSourceInfo 账单行（附带同账号归并端标记、7d 周剩余摘要与第三方池上限状态） */
 export function buildSourceInfo(
   entry: Omit<SourceEntry, "scanner">,
   summary: DashboardSummaryPayload,
-  weeklyQuota?: DataSourceInfo["weeklyQuota"]
+  weeklyQuota?: DataSourceInfo["weeklyQuota"],
+  thirdPartyQuota?: DataSourceInfo["thirdPartyQuota"]
 ): DataSourceInfo {
   const { meta } = entry;
   const lastActiveAt = summary.conversations.reduce(
@@ -374,5 +384,6 @@ export function buildSourceInfo(
     ...(meta.accountEmail ? { accountEmail: meta.accountEmail } : {}),
     ...(meta.mergedKinds && meta.mergedKinds.length > 1 ? { mergedKinds: meta.mergedKinds } : {}),
     ...(weeklyQuota ? { weeklyQuota } : {}),
+    ...(thirdPartyQuota ? { thirdPartyQuota } : {}),
   };
 }

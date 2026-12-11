@@ -304,6 +304,22 @@ export interface SourcePoolQuotaBadge {
   updatedAt?: string; // 采样或校准时刻 ISO-8601
 }
 
+/** 第三方 Google AI Ultra 独立池（Pi / omp / OpenCode）额度上限与 429 触顶状态 */
+export interface ThirdPartyQuotaStatus {
+  capUsd: number; // 滚动窗口内额度上限（默认 200 USD）
+  usedUsd: number; // 30 天滚动窗口内该第三方池汇总已用等效成本（USD）
+  sourceUsedUsd: number; // 当前数据源自身在 30 天滚动窗口内的等效成本（USD）
+  remainingUsd: number; // 剩余可用等效金额（USD，触顶或 429 时为 0）
+  usedPct: number; // 已用百分比（0 ~ 100，触顶或 429 时为 100）
+  remainingPct: number; // 剩余百分比（0 ~ 100，精确到 0.1；触顶或 429 时为 0）
+  limitReached: boolean; // 是否已达到上限（usedUsd >= capUsd 或命中活跃 429 报错）
+  limitReason?: "cap" | "429" | "both"; // 达到上限的触发原因
+  rateLimit429Count: number; // 30 天窗口内观测到的 429 报错次数
+  lastRateLimit429At?: string; // 最近一次 429 报错时刻 ISO-8601
+  lastRateLimit429Message?: string; // 最近一次 429 报错摘要（单行截断）
+  windowDays: number; // 滚动统计窗口天数（默认 30）
+}
+
 /** 单个本地数据源（账号实例）汇总信息 */
 export interface DataSourceInfo {
   id: string; // 唯一数据源 ID（如 native、t3:antigravity）
@@ -326,6 +342,7 @@ export interface DataSourceInfo {
     gemini?: SourcePoolQuotaBadge; // Gemini 池当前 7d 周剩余摘要
     claude?: SourcePoolQuotaBadge; // Claude 池当前 7d 周剩余摘要
   };
+  thirdPartyQuota?: ThirdPartyQuotaStatus; // 第三方 Google AI Ultra 独立池上限与 429 状态（仅 kind="pi" 源返回）
 }
 
 /** 查询过滤参数 */
@@ -403,6 +420,7 @@ export interface DashboardSummaryPayload {
   availableModels: string[]; // 全量可选模型筛选项
   cacheTtl?: CacheTtlSummary; // 当前筛选范围全局实测缓存 TTL 摘要与 6 档衰减曲线
   liveQuota?: Record<string, LivePoolQuotaSnapshot>; // 若本机装有 agy CLI 并接入 statusLine，返回各池实时官方周剩余
+  thirdPartyQuota?: ThirdPartyQuotaStatus; // 当前聚焦第三方 Google AI Ultra 独立池时的上限与 429 状态
   activeSource?: string; // 当前选中的数据源 ID（多源模式下为 "all" 或单账号 ID）
   sources?: DataSourceInfo[]; // 本机发现的全部数据源及各自消耗拆解（仅多源或显式启用时返回）
 }

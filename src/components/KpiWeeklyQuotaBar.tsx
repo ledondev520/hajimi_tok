@@ -1,12 +1,12 @@
 /**
- * Input: 周配额校准控制态、反算满额结果、@/lib/format、@/lib/quotaForecast 环比格式化函数及 UI 基础组件。
- * Output: 导出 WowDeltaPill 极简周期环比徽标与 KpiWeeklyQuotaBar 单池 7d 周剩余校准及满额反算单行底栏组件。
- * Pos: KpiCards 配套子视图层（src/components/KpiWeeklyQuotaBar.tsx），承载周期环比徽标与单行周配额校准底栏，保持 KpiCards 布局紧凑齐平。
+ * Input: 周配额校准控制态、第三方池上限状态（ThirdPartyQuotaStatus）、反算满额结果、@/lib/format、@/lib/quotaForecast 环比格式化函数及 UI 基础组件。
+ * Output: 导出 WowDeltaPill 极简周期环比徽标、KpiWeeklyQuotaBar 单池 7d 周剩余校准底栏与 KpiThirdPartyQuotaBar 第三方 Ultra 池 $200 / 429 上限底栏组件。
+ * Pos: KpiCards 配套子视图层（src/components/KpiWeeklyQuotaBar.tsx），承载周期环比徽标与单行配额底栏，保持 KpiCards 布局紧凑齐平。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
-import { RefreshCw } from "lucide-react";
-import type { WeeklyQuotaCalibration } from "@/types/telemetry";
-import { formatTokens, formatUsd } from "@/lib/format";
+import { AlertTriangle, RefreshCw } from "lucide-react";
+import type { ThirdPartyQuotaStatus, WeeklyQuotaCalibration } from "@/types/telemetry";
+import { formatDateTime, formatTokens, formatUsd } from "@/lib/format";
 import { formatDeltaText } from "@/lib/quotaForecast";
 import { Input } from "@/components/ui/input";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -154,6 +154,81 @@ export function KpiWeeklyQuotaBar({
           填剩余%反算满额
         </span>
       )}
+    </div>
+  );
+}
+
+/** 第三方 Google AI Ultra 独立池（Pi / omp / OpenCode）$200 上限与 429 触顶单行底栏 */
+export function KpiThirdPartyQuotaBar({ quota }: { quota: ThirdPartyQuotaStatus }) {
+  const pctText = `${Math.max(0, Math.min(100, quota.remainingPct)).toFixed(1).replace(/\.0$/, "")}%`;
+  const barWidth = quota.limitReached ? 100 : Math.max(0, Math.min(100, quota.usedPct));
+  const barColor = quota.limitReached
+    ? "bg-rose-500"
+    : quota.usedPct >= 80
+      ? "bg-amber-500"
+      : "bg-emerald-500";
+  const statusTone = quota.limitReached
+    ? "text-rose-600 dark:text-rose-400"
+    : quota.remainingPct >= 50
+      ? "text-emerald-600 dark:text-emerald-400"
+      : quota.remainingPct >= 20
+        ? "text-amber-600 dark:text-amber-400"
+        : "text-rose-600 dark:text-rose-400";
+  const limitLabel =
+    quota.limitReason === "429"
+      ? "429 触发上限（剩余 0%）"
+      : quota.limitReason === "both"
+        ? `已达 ${formatUsd(quota.capUsd)} 上限 · 429`
+        : `已达 ${formatUsd(quota.capUsd)} 上限（剩余 0%）`;
+
+  return (
+    <div className="flex items-center justify-between gap-2 border-t border-[var(--theme-border)] bg-[var(--theme-surface)] px-3 py-2 text-[11px] tabular-nums sm:px-5">
+      <div className="flex min-w-0 items-center gap-2 text-[var(--theme-text-muted)]">
+        <span className="shrink-0 font-medium text-[var(--theme-text-secondary)]">
+          三方 Ultra 池上限
+        </span>
+        <div className="hidden h-[3px] w-24 overflow-hidden rounded-full bg-[var(--theme-surface-muted)] sm:block md:w-32">
+          <div style={{ width: `${barWidth}%` }} className={`h-full rounded-full transition-all duration-300 ${barColor}`} />
+        </div>
+        <span className="truncate font-mono text-[10.5px] sm:text-[11px]">
+          {formatUsd(quota.usedUsd)} / {formatUsd(quota.capUsd)}
+        </span>
+      </div>
+
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <span className={`inline-flex min-w-0 shrink-0 cursor-default items-center gap-1 font-mono text-[11px] font-medium ${statusTone}`}>
+            {quota.limitReached && <AlertTriangle className="size-3 shrink-0" />}
+            <span className="truncate">
+              {quota.limitReached ? limitLabel : `剩余 ${formatUsd(quota.remainingUsd)} (${pctText})`}
+            </span>
+          </span>
+        </TooltipTrigger>
+        <TooltipContent className="max-w-xs space-y-1 p-2.5 text-[11px] tabular-nums">
+          <div className="font-medium">
+            近 {quota.windowDays} 天三方 Ultra 池：{formatUsd(quota.usedUsd)} / {formatUsd(quota.capUsd)}
+          </div>
+          {Math.abs(quota.sourceUsedUsd - quota.usedUsd) > 0.0001 && (
+            <div className="font-mono text-[10.5px] opacity-85">
+              当前客户端贡献：{formatUsd(quota.sourceUsedUsd)}
+            </div>
+          )}
+          <div className="text-[10.5px] opacity-85">
+            达到 {formatUsd(quota.capUsd)} 或捕获到 429 报错即视为触顶（与 Antigravity 周配额独立）
+          </div>
+          {quota.rateLimit429Count > 0 && (
+            <div className="border-t border-white/15 pt-1 font-mono text-[10.5px] text-rose-300">
+              <div>
+                已捕获 {quota.rateLimit429Count} 次 429 限流报错
+                {quota.lastRateLimit429At ? `（最近 ${formatDateTime(quota.lastRateLimit429At)}）` : ""}
+              </div>
+              {quota.lastRateLimit429Message && (
+                <div className="mt-0.5 line-clamp-2 opacity-85">{quota.lastRateLimit429Message}</div>
+              )}
+            </div>
+          )}
+        </TooltipContent>
+      </Tooltip>
     </div>
   );
 }

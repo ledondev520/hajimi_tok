@@ -1,6 +1,6 @@
 /**
- * Input: node:os/path、./sources、./scanner、./pricing、./aggregator、./resetStore、./peerLedger、./multiSourceHelpers 与 ../src/types/telemetry 类型契约。
- * Output: 导出 createMultiSourceTelemetryService()，统一管理本机原生、T3 Code 多账号与 Pi Google AI Ultra（kind === "pi"，严格拆源隔离：不绑定 live-quota.json、不计算周配额徽章、无参重置/校准绝不落到 Pi 源）遥测聚合、同账号多目录合并、周剩余摘要及状态隔离。
+ * Input: node:os/path、./adapter、./sources、./scanner、./pricing、./aggregator、./resetStore、./peerLedger、./multiSourceHelpers、./thirdPartyQuota 与 ../src/types/telemetry 类型契约。
+ * Output: 导出 createMultiSourceTelemetryService()，统一管理本机原生、T3 Code 多账号与 Pi/omp/OpenCode Google AI Ultra（kind === "pi"，严格拆源隔离：不绑定 live-quota.json、不计算 Antigravity 周配额徽章、无参重置/校准绝不落到 Pi 源，独立核算 $200 第三方池上限与 429 触顶状态）遥测聚合、同账号多目录合并、周剩余摘要及状态隔离。
  * Pos: 服务端多数据源编排层，对上透明实现 TelemetryProvider 接口，零重复扫盘并隔离各账号校准与重置记录。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -16,6 +16,7 @@ import type {
   TelemetryFilterOptions,
   TelemetryProvider,
 } from "../src/types/telemetry";
+import type { RateLimit429Event } from "./adapter";
 import {
   createTelemetryService,
   type SummaryQueryOptions,
@@ -41,6 +42,7 @@ import { computePerPoolQuotaRanges } from "./quotaCycle";
 import { resolveSharedResetsPath } from "./resetStore";
 import { openSqliteSafe } from "./scanner";
 import { createT3ThreadIndex } from "./t3Threads";
+import { computeThirdPartyQuotaStatus } from "./thirdPartyQuota";
 import { discoverDisabledLocalDataDirs, discoverLocalDataSources, type DiscoveredDataSource, type DiscoverSourcesOptions } from "./sources";
 
 /** 多数据源服务可选配置 */
@@ -206,34 +208,47 @@ export function createMultiSourceTelemetryService(
       singleWeeklyKey = key;
       return singleWeeklyVal;
     };
+    const getSingleThirdPartyQuota = (explicitNowMs?: number): DataSourceInfo["thirdPartyQuota"] => {
+      if (!isPiOnly || !singleScanner) return undefined;
+      const snap = singleScanner.scan(false);
+      return computeThirdPartyQuotaStatus({
+        sourceConversations: snap.conversations,
+        poolConversations: snap.conversations,
+        rateLimit429Events: snap.rateLimit429Events,
+        nowMs: explicitNowMs,
+      });
+    };
     return {
       ...base,
       getSourceMetas: () => [{ id: only.id, label: only.label, kind: only.kind, dataDir: only.dataDir, ...(only.accountEmail ? { accountEmail: only.accountEmail } : {}) }],
       getSources: () => {
         const wq = getSingleWeeklyQuota();
+        const tpq = getSingleThirdPartyQuota();
         if (singleSourcesVal && singleSourcesKey === singleWeeklyKey) return singleSourcesVal;
-        singleSourcesVal = [buildSourceInfo(onlyEntry, base.getSummary({ cycle: "all", nodeLimit: 0 }), wq)];
+        singleSourcesVal = [buildSourceInfo(onlyEntry, base.getSummary({ cycle: "all", nodeLimit: 0 }), wq, tpq)];
         singleSourcesKey = singleWeeklyKey;
         return singleSourcesVal;
       },
       getSummary: (filterOpts = {}) => {
         const s = base.getSummary(filterOpts);
         const wq = getSingleWeeklyQuota(filterOpts.nowMs);
+        const tpq = getSingleThirdPartyQuota(filterOpts.nowMs);
         const peerRefConvs = filterOpts.peer
           ? base.getSummary({ ...filterOpts, peer: undefined, nodeLimit: 0 }).conversations
           : s.conversations;
         const peerStatuses = readPeerSyncStatuses(peersDir, filterOpts.nowMs, collectActivePeerCounts(peerRefConvs));
         const peerKey = peerStatuses.map((p) => `${p.peerId}:${p.syncedAt}:${p.status}:${p.conversationCount}`).join(",");
-        const cacheKey = `${singleWeeklyKey}|${peerKey}`;
+        const cacheKey = `${singleWeeklyKey}|${peerKey}|${tpq?.usedUsd ?? ""}|${tpq?.rateLimit429Count ?? 0}`;
         const hit = singleAssembledCache.get(s);
         if (hit && hit.key === cacheKey) return hit.payload;
         const lt = singleScanner ? readLifetimePatch(singleScanner.scan(false).conversations, singlePeerMatch ?? { matchAll: true }) : undefined;
         const assembled: DashboardSummaryPayload = {
           ...s,
           ...(lt ?? {}),
+          ...(tpq ? { thirdPartyQuota: tpq } : {}),
           ...(peerStatuses.length > 0 ? { peerStatuses } : {}),
           activeSource: only.id,
-          sources: [buildSourceInfo(onlyEntry, s, wq)],
+          sources: [buildSourceInfo(onlyEntry, s, wq, tpq)],
         };
         singleAssembledCache.set(s, { key: cacheKey, payload: assembled });
         return assembled;
@@ -351,11 +366,36 @@ export function createMultiSourceTelemetryService(
     return computed;
   };
 
+  const piEntries = entries.filter((e) => e.meta.kind === "pi");
+  const getThirdPartyQuotaForEntry = (entry: SourceEntry, explicitNowMs?: number): DataSourceInfo["thirdPartyQuota"] => {
+    if (entry.meta.kind !== "pi") return undefined;
+    const poolConversations: ConversationDetail[] = [];
+    const rateLimit429Events: RateLimit429Event[] = [];
+    let sourceConversations: ConversationDetail[] = [];
+    for (const piEntry of piEntries) {
+      const snap = piEntry.scanner.scan(false);
+      if (piEntry === entry) sourceConversations = snap.conversations;
+      poolConversations.push(...snap.conversations);
+      if (snap.rateLimit429Events?.length) rateLimit429Events.push(...snap.rateLimit429Events);
+    }
+    return computeThirdPartyQuotaStatus({
+      sourceConversations,
+      poolConversations,
+      rateLimit429Events,
+      nowMs: explicitNowMs,
+    });
+  };
+
   const buildSourcesList = (filterOpts: SummaryQueryOptions = {}): DataSourceInfo[] => {
     const perSourceOpts: SummaryQueryOptions = { ...filterOpts, source: undefined, nodeLimit: 0 };
     return entries
       .map((entry) =>
-        buildSourceInfo(entry, entry.provider.getSummary(perSourceOpts), getCachedWeeklyQuota(entry, filterOpts.nowMs))
+        buildSourceInfo(
+          entry,
+          entry.provider.getSummary(perSourceOpts),
+          getCachedWeeklyQuota(entry, filterOpts.nowMs),
+          getThirdPartyQuotaForEntry(entry, filterOpts.nowMs),
+        )
       )
       .sort((a, b) => b.estimatedCostUsd - a.estimatedCostUsd || b.totalTokens - a.totalTokens);
   };
@@ -449,7 +489,14 @@ export function createMultiSourceTelemetryService(
           ? { ...mergedRaw, quotaWindow: { ...mergedRaw.quotaWindow, active7dTokens: sumActive7d, active5hTokens: sumActive5h } }
           : mergedRaw;
         sources = perEntry
-          .map(({ entry, sum }) => buildSourceInfo(entry, sum, getCachedWeeklyQuota(entry, baseOpts.nowMs)))
+          .map(({ entry, sum }) =>
+            buildSourceInfo(
+              entry,
+              sum,
+              getCachedWeeklyQuota(entry, baseOpts.nowMs),
+              getThirdPartyQuotaForEntry(entry, baseOpts.nowMs),
+            )
+          )
           .sort((a, b) => b.estimatedCostUsd - a.estimatedCostUsd || b.totalTokens - a.totalTokens);
       } else {
         payload = targetEntry
@@ -484,9 +531,13 @@ export function createMultiSourceTelemetryService(
           ).conversations
         : payload.conversations;
       const peerStatuses = readPeerSyncStatuses(peersDir, nowMs, collectActivePeerCounts(peerRefConvs));
+      const activeThirdPartyQuota = targetEntry?.meta.kind === "pi"
+        ? getThirdPartyQuotaForEntry(targetEntry, baseOpts.nowMs)
+        : undefined;
       const assembled: DashboardSummaryPayload = {
         ...payload,
         ...lt,
+        ...(activeThirdPartyQuota ? { thirdPartyQuota: activeThirdPartyQuota } : {}),
         ...(peerStatuses.length > 0 ? { peerStatuses } : {}),
         activeSource,
         sources,

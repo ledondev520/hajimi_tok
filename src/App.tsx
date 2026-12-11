@@ -715,6 +715,7 @@ export function App() {
                 activePoolKey={appliedModelShortcut.modelQuery}
                 quotaWindow={isNonQuotaPoolSource ? undefined : summary.quotaWindow}
                 liveQuota={isNonQuotaPoolSource ? undefined : (appliedModelShortcut.modelQuery ? summary.liveQuota?.[appliedModelShortcut.modelQuery] : undefined)}
+                thirdPartyQuota={isNonQuotaPoolSource ? summary.thirdPartyQuota : undefined}
                 isWorkspaceFiltered={
                   Boolean(selectedWorkspace || appliedWorkspace || selectedPeer || appliedPeer) ||
                   selectedModel !== appliedModel ||

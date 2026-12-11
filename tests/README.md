@@ -24,4 +24,5 @@
 - `incrementalScan.test.ts`｜`transcript.jsonl` 增量尾部/半行/截断解析、SQLite `gen_metadata` 主键尾部增量扫描、`GET /api/sources?lite=1` 与根静态 PNG `ETag`/304 缓存回归测试
 - `resetCrowdSync.test.ts`｜本机官方 `live-quota` 锚点优先覆盖 18h 公共偏移、远端/共建重置表 12h 择早归并，以及 Supabase 全网共建重置日历匿名拉取与已登录脱敏上报单测
 - `piSource.test.ts`｜Pi / omp（`google-ai-ultra`）只读 JSONL 采集与 `inheritedThroughEntryId` 防复算、OpenCode（`opencode.db` `providerID=google-ai-plan`）只读 SQLite 采集与 fork 去重/推理输出拆分、Gemini 4 官方牌价估算、零凭证读取、严格拆源不并入 Antigravity 周池及脱敏 `peer-push` 载荷单测
+- `thirdPartyQuota.test.ts`｜第三方 Google AI Ultra 独立池（Pi / omp / OpenCode）$200 上限、30 天滚动窗口、429 报错捕获与触顶/恢复逻辑及多源共享核算单测
 - `peerLabelOverrides.test.ts`｜远程看板服务端 `PEER_LABEL_OVERRIDES` 别名映射解析、`upsert`/`applyDelta` 覆写与 `rawRevision` 兼容、映射变更触发 `epoch`/`revision`/`ETag` 更新防 304 漏拉，以及云端直合引擎 Pi 源隔离单测

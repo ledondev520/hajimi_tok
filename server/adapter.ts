@@ -6,11 +6,18 @@
  */
 import type { ConversationDetail, DataSourceHealth, DataSourceKind } from "../src/types/telemetry";
 
+/** 单次观测到的上游 429 限流/触顶报错事件 */
+export interface RateLimit429Event {
+  timestamp: string; // 报错发生时刻 ISO-8601
+  message?: string; // 截断后的单行报错摘要
+}
+
 /** 单次遥测扫描快照结果 */
 export interface TelemetryScanSnapshot {
   conversations: ConversationDetail[]; // 标准化会话明细列表
   health: DataSourceHealth; // 扫描健康状态与耗时
   version: number; // 变更单调递增版本号
+  rateLimit429Events?: RateLimit429Event[]; // 可选：扫描过程中观测到的 429 限流报错事件
 }
 
 /** 面向外部 CLI / 自定义日志源的轻量只读遥测适配器契约 */

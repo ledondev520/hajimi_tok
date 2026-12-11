@@ -508,6 +508,23 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
                         {cQuota && <InlineQuotaBadge provider="claude" badge={cQuota} />}
                       </span>
                     )}
+                    {src.kind === "pi" && src.thirdPartyQuota && (
+                      <span className="inline-flex shrink-0 items-center border-l border-[var(--theme-border)] pl-1.5 font-mono text-[10.5px] tabular-nums">
+                        <span
+                          className={`font-medium ${
+                            src.thirdPartyQuota.limitReached
+                              ? "text-rose-600 dark:text-rose-400"
+                              : quotaToneText(src.thirdPartyQuota.remainingPct)
+                          }`}
+                        >
+                          {src.thirdPartyQuota.limitReached
+                            ? src.thirdPartyQuota.limitReason === "429"
+                              ? "429上限"
+                              : "已达上限"
+                            : formatQuotaPct(src.thirdPartyQuota.remainingPct)}
+                        </span>
+                      </span>
+                    )}
                   </button>
                   <button
                     type="button"
@@ -547,7 +564,26 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
                   </div>
                 )}
                 {src.kind === "pi" && (
-                  <div className="border-t border-white/15 pt-1 text-[10px] opacity-85">独立月度试点池（不计入 Antigravity 周配额）</div>
+                  <div className="space-y-0.5 border-t border-white/15 pt-1 text-[10px] opacity-90">
+                    {src.thirdPartyQuota ? (
+                      <>
+                        <div className="font-mono">
+                          三方池 {src.thirdPartyQuota.windowDays}d：{formatUsd(src.thirdPartyQuota.usedUsd)} / {formatUsd(src.thirdPartyQuota.capUsd)}
+                          {src.thirdPartyQuota.limitReached
+                            ? `（${src.thirdPartyQuota.limitReason === "429" ? "429 触发上限" : "已达上限"}）`
+                            : `（余 ${formatQuotaPct(src.thirdPartyQuota.remainingPct)}）`}
+                        </div>
+                        {src.thirdPartyQuota.rateLimit429Count > 0 && (
+                          <div className="font-mono text-rose-300">
+                            429 限流报错 {src.thirdPartyQuota.rateLimit429Count} 次
+                            {src.thirdPartyQuota.lastRateLimit429At ? ` · 最近 ${formatDateTime(src.thirdPartyQuota.lastRateLimit429At).slice(0, 11)}` : ""}
+                          </div>
+                        )}
+                      </>
+                    ) : (
+                      <div className="opacity-85">独立月度试点池（不计入 Antigravity 周配额）</div>
+                    )}
+                  </div>
                 )}
                 <div className="border-t border-white/15 pt-1 text-[10px] opacity-70">点铅笔或双击可自定义名称</div>
               </TooltipContent>

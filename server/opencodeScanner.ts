@@ -1,19 +1,20 @@
 /**
- * Input: node:fs、node:os、node:path，以及 ./adapter、./multiSourceHelpers、./piScanner、./pricing、./scanCache、./scannerParsers、./workspaceNormalize 与 src/types/telemetry.ts。
- * Output: 导出 OpenCode Google AI Ultra（providerID="google-ai-plan"）常量、resolveDefaultOpenCodeDbPath、hasOpenCodeGoogleAiPlanSessions 与 createOpenCodeTelemetryScanner 只读 SQLite 采集 API。
- * Pos: 服务端 OpenCode 独立会话数据源采集模块（server/opencodeScanner.ts），仅以只读零拷贝模式读取 ~/.local/share/opencode/opencode.db 中的 session_v2 与 session_message 表（严禁触碰 credential/account 等表），仅采集 providerID="google-ai-plan" 的非 fork 继承步骤。
+ * Input: node:fs、node:os、node:path，以及 ./adapter、./multiSourceHelpers、./piScanner、./pricing、./scanCache、./scannerParsers、./thirdPartyQuota、./workspaceNormalize 与 src/types/telemetry.ts。
+ * Output: 导出 OpenCode Google AI Ultra（providerID="google-ai-plan"）常量、resolveDefaultOpenCodeDbPath、hasOpenCodeGoogleAiPlanSessions 与 createOpenCodeTelemetryScanner 只读 SQLite 采集 API（含 429 报错采集）。
+ * Pos: 服务端 OpenCode 独立会话数据源采集模块（server/opencodeScanner.ts），仅以只读零拷贝模式读取 ~/.local/share/opencode/opencode.db 中的 session_v2 与 session_message 表（严禁触碰 credential/account 等表），仅采集 providerID="google-ai-plan" 的非 fork 继承步骤与 429 报错事件。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { ConversationDetail, ModelPriceRate, StepUsageRecord } from "../src/types/telemetry";
-import type { TelemetryAdapter, TelemetryScanSnapshot } from "./adapter";
+import type { RateLimit429Event, TelemetryAdapter, TelemetryScanSnapshot } from "./adapter";
 import type { TelemetryScannerInstance } from "./multiSourceHelpers";
 import { formatPiModelName, inferPiContextLimit } from "./piScanner";
 import { calculateStepCost, DEFAULT_MODEL_PRICING, matchModelRate } from "./pricing";
 import { internStepRecords } from "./scanCache";
 import { getFileSig, normalizeIsoTime, openSqliteSafe } from "./scannerParsers";
+import { detectRateLimit429 } from "./thirdPartyQuota";
 import { parseWorkspaceUris } from "./workspaceNormalize";
 
 /** OpenCode Google AI Ultra 订阅源常量（上游 packages/core/src/plugin/provider/google-ai-plan.ts 固定 providerID） */
@@ -149,17 +150,18 @@ function readUntitledPreviews(
 export function scanOpenCodeGoogleAiPlanDb(
   dbPath: string,
   rates: ModelPriceRate[] = DEFAULT_MODEL_PRICING,
-): { conversations: ConversationDetail[]; readMode: "wal-readonly" | "immutable-fallback" | "none"; warnings: string[] } {
+): { conversations: ConversationDetail[]; readMode: "wal-readonly" | "immutable-fallback" | "none"; warnings: string[]; rateLimit429Events: RateLimit429Event[] } {
   const warnings: string[] = [];
-  if (!dbPath || !fs.existsSync(dbPath)) return { conversations: [], readMode: "none", warnings };
+  const rateLimit429Events: RateLimit429Event[] = [];
+  if (!dbPath || !fs.existsSync(dbPath)) return { conversations: [], readMode: "none", warnings, rateLimit429Events };
   const opened = openSqliteSafe(dbPath);
   if (!opened) {
     warnings.push(`无法只读打开 OpenCode 数据库: ${dbPath}`);
-    return { conversations: [], readMode: "none", warnings };
+    return { conversations: [], readMode: "none", warnings, rateLimit429Events };
   }
   try {
     if (!hasOpenCodeSessionTables(opened.db)) {
-      return { conversations: [], readMode: opened.mode, warnings };
+      return { conversations: [], readMode: opened.mode, warnings, rateLimit429Events };
     }
     const rows = opened.db
       .prepare(
@@ -186,6 +188,18 @@ export function scanOpenCodeGoogleAiPlanDb(
     for (const row of rows) {
       let data: Record<string, unknown>;
       try { data = JSON.parse(row.msgData) as Record<string, unknown>; } catch { continue; }
+      const timeObjPre = (data.time ?? {}) as Record<string, unknown>;
+      const createdMsPre = toNonNegInt(timeObjPre.created) || toNonNegInt(row.msgTimeCreated);
+      const hit429 = detectRateLimit429({
+        error: data.error,
+        status: data.status,
+        statusCode: data.statusCode,
+        code: data.code,
+      });
+      if (hit429) {
+        const errTs = normalizeIsoTime(createdMsPre > 0 ? new Date(createdMsPre).toISOString() : "", new Date().toISOString());
+        rateLimit429Events.push({ timestamp: errTs, message: hit429 });
+      }
       const tokens = (data.tokens ?? {}) as Record<string, unknown>;
       const cache = (tokens.cache ?? {}) as Record<string, unknown>;
       const rawInput = toNonNegInt(tokens.input);
@@ -296,10 +310,10 @@ export function scanOpenCodeGoogleAiPlanDb(
         steps: b.steps, toolUsageCounts,
       });
     }
-    return { conversations, readMode: opened.mode, warnings };
+    return { conversations, readMode: opened.mode, warnings, rateLimit429Events };
   } catch (err) {
     warnings.push(`OpenCode 数据库读取失败: ${err instanceof Error ? err.message : String(err)}`);
-    return { conversations: [], readMode: opened.mode, warnings };
+    return { conversations: [], readMode: opened.mode, warnings, rateLimit429Events };
   } finally {
     try { opened.db.close(); } catch { /* ignore */ }
     opened.cleanup();
@@ -335,9 +349,9 @@ export function createOpenCodeTelemetryScanner(
         return lastSnapshot;
       }
       const t0 = performance.now();
-      const { conversations, readMode, warnings } = exists
+      const { conversations, readMode, warnings, rateLimit429Events } = exists
         ? scanOpenCodeGoogleAiPlanDb(targetDbPath, rates)
-        : { conversations: [], readMode: "none" as const, warnings: [] };
+        : { conversations: [], readMode: "none" as const, warnings: [], rateLimit429Events: [] };
       scanVersion++;
       lastDbSig = sig;
       lastScanAt = Date.now();
@@ -350,6 +364,7 @@ export function createOpenCodeTelemetryScanner(
           scannedAt: new Date().toISOString(), warnings,
         },
         version: scanVersion,
+        ...(rateLimit429Events.length > 0 ? { rateLimit429Events } : {}),
       };
       return lastSnapshot;
     },
