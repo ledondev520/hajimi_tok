@@ -16,7 +16,7 @@
 - `sharedResetSync.ts`｜Supabase 全网共建公共重置日历客户端（匿名只读拉取 `mitok_public_shared_resets` 共识表 + 已登录用户零隐私脱敏上报本机官方周期起点）
 - `adapter.ts`｜面向开源多 CLI 扩展的极简只读遥测适配器契约（`TelemetryAdapter`）与注册表（`createAdapterRegistry`）
 - `quotaAlert.ts`｜默认静默的可选低配额阈值预警模块（支持 `MITOK_QUOTA_ALERT_PCT` / `MITOK_ALERT_WEBHOOK` / macOS 通知及 6h 冷却去重）
-- `quotaWake.ts`｜按需唤醒官方配额刷新控制器（新消耗 5m 陈旧即补刷、浏览器打开 30m 陈旧即补刷、夜间无消耗零请求，秒级感知隔夜提前重置）
+- `quotaWake.ts`｜官方周配额刷新执行与按需唤醒控制器（优先直连 `agy usage --json` 免 statusLine 配置并原子落盘 `live-quota.json`，旧版自动回退 `agy models`；新消耗 5m 陈旧即补刷、浏览器打开 30m 陈旧即补刷、夜间无消耗零请求）
 - `aggregatorHelpers.ts`｜服务端聚合辅助层：`WeakMap` TTL 缓存、15 分钟日桶键缓存、轻量列表剥离、跨周期单步精确投影与紧邻上周期环比汇总
 - `aggregator.ts`｜KPI（含本机/远端同步 Token 拆解与 7d 周期环比 `prevCycleComparison`）、模型、项目、TTL、自动同步本机与同账号副机 `live-quota` 重置日历与已初始化周校准落盘及严格 `nodeLimit` 调用时间线聚合
 - `multiSourceHelpers.ts`｜多源编排辅助层：跨目录/跨源扫描器去重合并、按源类型分派 Antigravity / Pi 扫描器（`createSourceScanner`）、状态文件非破坏兼容继承与单账号 7d 周剩余配额徽章计算（Pi 源不计入 Antigravity 周配额）

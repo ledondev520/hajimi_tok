@@ -120,7 +120,7 @@ export function KpiWeeklyQuotaBar({
           </button>
         )}
         {quotaRefreshNotice && (
-          <span className="truncate text-[10.5px] text-amber-600 dark:text-amber-400">
+          <span title={quotaRefreshNotice} className="truncate text-[10.5px] text-amber-600 dark:text-amber-400">
             {quotaRefreshNotice}
           </span>
         )}
