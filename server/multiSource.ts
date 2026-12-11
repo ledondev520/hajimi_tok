@@ -30,6 +30,7 @@ import {
   createTaggedScanner,
   getFileStatSig,
   inheritStateFileIfMissing,
+  resolveSourceWeeklyFullCostUsd,
   resolveSourceWeeklyQuota,
   type SourceEntry,
 } from "./multiSourceHelpers";
@@ -367,6 +368,26 @@ export function createMultiSourceTelemetryService(
   };
 
   const piEntries = entries.filter((e) => e.meta.kind === "pi");
+  const nonPiEntries = entries.filter((e) => e.meta.kind !== "pi");
+  let weeklyFullCostMemoKey = "";
+  let weeklyFullCostMemoVal: number | undefined = undefined;
+  const getWeeklyFullCostUsdForThirdParty = (explicitNowMs?: number): number | undefined => {
+    if (nonPiEntries.length === 0) return undefined;
+    const timeBucket = explicitNowMs !== undefined ? explicitNowMs : Math.floor(Date.now() / 60_000);
+    const sig = nonPiEntries
+      .map((e) => `${e.meta.id}:${e.scanner.scan(false).version}:${getFileStatSig(e.liveQuotaPath)}:${e.peerLiveQuota?.sig() ?? ""}`)
+      .join("|");
+    const key = `${sig}|${stateMutationGen}|${timeBucket}`;
+    if (key === weeklyFullCostMemoKey) return weeklyFullCostMemoVal;
+    let best: number | undefined;
+    for (const e of nonPiEntries) {
+      const val = resolveSourceWeeklyFullCostUsd(e, explicitNowMs);
+      if (val !== undefined && (best === undefined || val > best)) best = val;
+    }
+    weeklyFullCostMemoKey = key;
+    weeklyFullCostMemoVal = best;
+    return best;
+  };
   const getThirdPartyQuotaForEntry = (entry: SourceEntry, explicitNowMs?: number): DataSourceInfo["thirdPartyQuota"] => {
     if (entry.meta.kind !== "pi") return undefined;
     const poolConversations: ConversationDetail[] = [];
@@ -382,6 +403,7 @@ export function createMultiSourceTelemetryService(
       sourceConversations,
       poolConversations,
       rateLimit429Events,
+      weeklyFullCostUsd: getWeeklyFullCostUsdForThirdParty(explicitNowMs),
       nowMs: explicitNowMs,
     });
   };

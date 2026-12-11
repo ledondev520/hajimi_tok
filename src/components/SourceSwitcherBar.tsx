@@ -1,6 +1,6 @@
 /**
- * Input: DataSourceInfo、SourcePoolQuotaBadge 与 PeerSyncStatus 类型、@/lib/format 与 @/lib/quotaForecast 格式化工具、@/components/ui/tooltip 与 lucide-react 图标。
- * Output: 导出 SourceSwitcherBar 上下分层极简多账号切换条与多机设备切换条（账号条支持邮箱打码/开闭眼切换、就地自定义账号别名持久化与 Pi Ultra 紧凑简称；多机条独立展示全部与活跃远端副机紧凑徽标，互不挤压）及可复用的别名/邮箱脱敏读写工具。
+ * Input: DataSourceInfo、SourcePoolQuotaBadge 与 PeerSyncStatus 类型、@/lib/format 与 @/lib/quotaForecast 格式化工具、@/components/KpiWeeklyQuotaBar 固定周期格式化函数、@/components/ui/tooltip 与 lucide-react 图标。
+ * Output: 导出 SourceSwitcherBar 上下分层极简多账号切换条与多机设备切换条（账号条支持邮箱打码/开闭眼切换、就地自定义账号别名持久化、Pi Ultra 紧凑简称与三方固定周期上限徽标；多机条独立展示全部与活跃远端副机紧凑徽标，互不挤压）及可复用的别名/邮箱脱敏读写工具。
  * Pos: 看板顶部紧凑账号与多机双层状态条层（src/components/SourceSwitcherBar.tsx），将多账号与多机拆分为上下两条独立横滑轨道，并与家庭车账号选择器共享自定义短名与邮箱隐私开关。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -10,6 +10,7 @@ import type { DataSourceInfo, PeerSyncStatus, SourcePoolQuotaBadge } from "@/typ
 import { formatDateTime, formatPercent, formatTokens, formatUsd } from "@/lib/format";
 import { formatPeerAgeShort } from "@/lib/quotaForecast";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { formatThirdPartyWindowLabel } from "@/components/KpiWeeklyQuotaBar";
 
 /** SourceSwitcherBar 组件入参 */
 export interface SourceSwitcherBarProps {
@@ -431,6 +432,7 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
                   : "目录";
           const gQuota = src.weeklyQuota?.gemini;
           const cQuota = src.weeklyQuota?.claude;
+          const tpQuota = src.kind === "pi" ? src.thirdPartyQuota : undefined;
           const emailDistinct = Boolean(src.accountEmail && !displayLabel.toLowerCase().includes(src.accountEmail.toLowerCase()));
           const tooltipEmail = src.accountEmail ? (showEmail ? src.accountEmail : maskAccountEmail(src.accountEmail)) : "";
 
@@ -508,20 +510,20 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
                         {cQuota && <InlineQuotaBadge provider="claude" badge={cQuota} />}
                       </span>
                     )}
-                    {src.kind === "pi" && src.thirdPartyQuota && (
+                    {tpQuota && (
                       <span className="inline-flex shrink-0 items-center border-l border-[var(--theme-border)] pl-1.5 font-mono text-[10.5px] tabular-nums">
                         <span
                           className={`font-medium ${
-                            src.thirdPartyQuota.limitReached
+                            tpQuota.limitReached
                               ? "text-rose-600 dark:text-rose-400"
-                              : quotaToneText(src.thirdPartyQuota.remainingPct)
+                              : quotaToneText(tpQuota.remainingPct)
                           }`}
                         >
-                          {src.thirdPartyQuota.limitReached
-                            ? src.thirdPartyQuota.limitReason === "429"
+                          {tpQuota.limitReached
+                            ? tpQuota.limitReason === "429"
                               ? "429上限"
                               : "已达上限"
-                            : formatQuotaPct(src.thirdPartyQuota.remainingPct)}
+                            : formatQuotaPct(tpQuota.remainingPct)}
                         </span>
                       </span>
                     )}
@@ -565,23 +567,23 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
                 )}
                 {src.kind === "pi" && (
                   <div className="space-y-0.5 border-t border-white/15 pt-1 text-[10px] opacity-90">
-                    {src.thirdPartyQuota ? (
+                    {tpQuota ? (
                       <>
                         <div className="font-mono">
-                          三方池 {src.thirdPartyQuota.windowDays}d：{formatUsd(src.thirdPartyQuota.usedUsd)} / {formatUsd(src.thirdPartyQuota.capUsd)}
-                          {src.thirdPartyQuota.limitReached
-                            ? `（${src.thirdPartyQuota.limitReason === "429" ? "429 触发上限" : "已达上限"}）`
-                            : `（余 ${formatQuotaPct(src.thirdPartyQuota.remainingPct)}）`}
+                          三方池 {formatThirdPartyWindowLabel(tpQuota.windowStart, tpQuota.windowEnd)}（{tpQuota.tier ?? (tpQuota.capUsd <= 100 ? "5x" : "20x")}）：{formatUsd(tpQuota.usedUsd)} / {formatUsd(tpQuota.capUsd)}
+                          {tpQuota.limitReached
+                            ? `（${tpQuota.limitReason === "429" ? "429 触发上限" : "已达上限"}）`
+                            : `（余 ${formatQuotaPct(tpQuota.remainingPct)}）`}
                         </div>
-                        {src.thirdPartyQuota.rateLimit429Count > 0 && (
+                        {tpQuota.rateLimit429Count > 0 && (
                           <div className="font-mono text-rose-300">
-                            429 限流报错 {src.thirdPartyQuota.rateLimit429Count} 次
-                            {src.thirdPartyQuota.lastRateLimit429At ? ` · 最近 ${formatDateTime(src.thirdPartyQuota.lastRateLimit429At).slice(0, 11)}` : ""}
+                            429 限流报错 {tpQuota.rateLimit429Count} 次
+                            {tpQuota.lastRateLimit429At ? ` · 最近 ${formatDateTime(tpQuota.lastRateLimit429At).slice(0, 11)}` : ""}
                           </div>
                         )}
                       </>
                     ) : (
-                      <div className="opacity-85">独立月度试点池（不计入 Antigravity 周配额）</div>
+                      <div className="opacity-85">独立固定周期池（不计入 Antigravity 周配额）</div>
                     )}
                   </div>
                 )}

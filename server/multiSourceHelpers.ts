@@ -1,7 +1,7 @@
 /**
  * Input: node:fs、node:path、../src/lib/format、../src/types/telemetry、./aggregator、./opencodeScanner、./peerLedger、./piScanner、./resetStore、./scanCache、./scanner、./t3Threads 与 ./sources。
- * Output: 导出 SourceEntry、TelemetryScannerInstance、inheritStateFileIfMissing、combineScanners、createAccountDirScanner、createSourceScanner、createTaggedScanner、createMergedScanner、getFileStatSig、resolveSourceWeeklyQuota 与 buildSourceInfo。
- * Pos: 多数据源编排辅助层，承载跨目录/跨源扫描器去重合并、按源类型分派 Antigravity / Pi 专属扫描器、状态文件兼容继承与单账号周剩余配额汇总（server/multiSourceHelpers.ts，Pi 源为 Google 30 天试点月度池，绝不计算 Antigravity 每周配额徽章）。
+ * Output: 导出 SourceEntry、TelemetryScannerInstance、inheritStateFileIfMissing、combineScanners、createAccountDirScanner、createSourceScanner、createTaggedScanner、createMergedScanner、getFileStatSig、resolveSourceWeeklyQuota、resolveSourceWeeklyFullCostUsd 与 buildSourceInfo。
+ * Pos: 多数据源编排辅助层，承载跨目录/跨源扫描器去重合并、按源类型分派 Antigravity / Pi 专属扫描器、状态文件兼容继承与单账号周剩余配额及周满额反算汇总（server/multiSourceHelpers.ts，Pi 源绝不计算 Antigravity 每周配额徽章）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import fs from "node:fs";
@@ -351,6 +351,53 @@ export function resolveSourceWeeklyQuota(
   }
 
   return out.gemini || out.claude ? out : undefined;
+}
+
+/** 根据单个非 Pi 账号当前 7d 官方周剩余（live-quota 优先，其次手工校准）反算 100% 周满额美元上限（取各池有效最大值，供三方 Ultra 池直判 20x/5x） */
+export function resolveSourceWeeklyFullCostUsd(
+  entry: Omit<SourceEntry, "scanner">,
+  explicitNowMs?: number
+): number | undefined {
+  if (entry.meta.kind === "pi") return undefined;
+  const nowMs = explicitNowMs ?? Date.now();
+  const local = entry.liveQuotaPath
+    ? readLiveQuotaSnapshots(entry.liveQuotaPath, nowMs, entry.meta.accountEmail)
+    : {};
+  const rawLive = mergeLiveQuotaSnapshots(local, entry.peerLiveQuota?.read(nowMs));
+  const calibrations = entry.provider.getCalibrations?.() ?? {};
+  let maxFullCostUsd = 0;
+
+  for (const poolKey of ["pool:gemini", "pool:claude"] as const) {
+    const poolSummary = entry.provider.getSummary({
+      cycle: "7d",
+      model: poolKey,
+      nodeLimit: 0,
+      ...(explicitNowMs !== undefined ? { nowMs: explicitNowMs } : {}),
+    });
+    const live = poolSummary.liveQuota?.[poolKey] ?? rawLive[poolKey];
+    const costUsd = poolSummary.totals.estimatedCostUsd;
+    let fullCostUsd = 0;
+    if (live && Number.isFinite(live.remainingPct) && live.remainingPct >= 0 && live.remainingPct <= 99 && costUsd > 0) {
+      const baseCost =
+        typeof live.poolCostUsdAtSample === "number" && Number.isFinite(live.poolCostUsdAtSample) && live.poolCostUsdAtSample > 0
+          ? live.poolCostUsdAtSample
+          : costUsd;
+      fullCostUsd = baseCost / ((100 - live.remainingPct) / 100);
+    } else {
+      const matchedCal = resolveWeeklyCalibration(
+        calibrations,
+        poolKey,
+        poolSummary.quotaWindow?.windowStart,
+        poolSummary.quotaWindow?.windowEnd
+      )?.calibration;
+      const proj = computeWeeklyQuotaProjection(matchedCal, costUsd, poolSummary.totals.totalTokens);
+      if (proj && proj.fullCostUsd > 0) fullCostUsd = proj.fullCostUsd;
+    }
+    if (Number.isFinite(fullCostUsd) && fullCostUsd > maxFullCostUsd) {
+      maxFullCostUsd = fullCostUsd;
+    }
+  }
+  return maxFullCostUsd > 0 ? maxFullCostUsd : undefined;
 }
 
 /** 根据单源摘要结果构建对外展示的 DataSourceInfo 账单行（附带同账号归并端标记、7d 周剩余摘要与第三方池上限状态） */

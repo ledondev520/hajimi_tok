@@ -1,6 +1,6 @@
 /**
  * Input: 周配额校准控制态、第三方池上限状态（ThirdPartyQuotaStatus）、反算满额结果、@/lib/format、@/lib/quotaForecast 环比格式化函数及 UI 基础组件。
- * Output: 导出 WowDeltaPill 极简周期环比徽标、KpiWeeklyQuotaBar 单池 7d 周剩余校准底栏与 KpiThirdPartyQuotaBar 第三方 Ultra 池 $200 / 429 上限底栏组件。
+ * Output: 导出 WowDeltaPill、KpiWeeklyQuotaBar、KpiThirdPartyQuotaBar（展示固定周期 12/10~01/09、由官方周满额反算直判的 20x/5x 上限与 429 触顶状态）及 formatThirdPartyWindowLabel。
  * Pos: KpiCards 配套子视图层（src/components/KpiWeeklyQuotaBar.tsx），承载周期环比徽标与单行配额底栏，保持 KpiCards 布局紧凑齐平。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -158,8 +158,21 @@ export function KpiWeeklyQuotaBar({
   );
 }
 
-/** 第三方 Google AI Ultra 独立池（Pi / omp / OpenCode）$200 上限与 429 触顶单行底栏 */
+/** 将固定周期起止 ISO 格式化为 MM/DD~MM/DD */
+export function formatThirdPartyWindowLabel(windowStart?: string, windowEnd?: string): string {
+  const fmt = (iso?: string) => {
+    if (!iso || iso.length < 10) return "";
+    return `${iso.slice(5, 7)}/${iso.slice(8, 10)}`;
+  };
+  const s = fmt(windowStart);
+  const e = fmt(windowEnd);
+  return s && e ? `${s}~${e}` : "12/10~01/09";
+}
+
+/** 第三方 Google AI Ultra 独立池（Pi / omp / OpenCode）固定周期上限与 429 触顶单行底栏 */
 export function KpiThirdPartyQuotaBar({ quota }: { quota: ThirdPartyQuotaStatus }) {
+  const tier = quota.tier ?? (quota.capUsd <= 100 ? "5x" : "20x");
+  const windowLabel = formatThirdPartyWindowLabel(quota.windowStart, quota.windowEnd);
   const pctText = `${Math.max(0, Math.min(100, quota.remainingPct)).toFixed(1).replace(/\.0$/, "")}%`;
   const barWidth = quota.limitReached ? 100 : Math.max(0, Math.min(100, quota.usedPct));
   const barColor = quota.limitReached
@@ -185,9 +198,12 @@ export function KpiThirdPartyQuotaBar({ quota }: { quota: ThirdPartyQuotaStatus 
     <div className="flex items-center justify-between gap-2 border-t border-[var(--theme-border)] bg-[var(--theme-surface)] px-3 py-2 text-[11px] tabular-nums sm:px-5">
       <div className="flex min-w-0 items-center gap-2 text-[var(--theme-text-muted)]">
         <span className="shrink-0 font-medium text-[var(--theme-text-secondary)]">
-          三方 Ultra 池上限
+          三方 Ultra 池
         </span>
-        <div className="hidden h-[3px] w-24 overflow-hidden rounded-full bg-[var(--theme-surface-muted)] sm:block md:w-32">
+        <span className="hidden shrink-0 font-mono text-[10px] opacity-80 sm:inline">
+          {windowLabel} · {tier}
+        </span>
+        <div className="hidden h-[3px] w-20 overflow-hidden rounded-full bg-[var(--theme-surface-muted)] md:block lg:w-28">
           <div style={{ width: `${barWidth}%` }} className={`h-full rounded-full transition-all duration-300 ${barColor}`} />
         </div>
         <span className="truncate font-mono text-[10.5px] sm:text-[11px]">
@@ -206,15 +222,22 @@ export function KpiThirdPartyQuotaBar({ quota }: { quota: ThirdPartyQuotaStatus 
         </TooltipTrigger>
         <TooltipContent className="max-w-xs space-y-1 p-2.5 text-[11px] tabular-nums">
           <div className="font-medium">
-            近 {quota.windowDays} 天三方 Ultra 池：{formatUsd(quota.usedUsd)} / {formatUsd(quota.capUsd)}
+            固定周期 {windowLabel} · {tier} 档位：{formatUsd(quota.usedUsd)} / {formatUsd(quota.capUsd)}
           </div>
+          {quota.weeklyFullCostUsd !== undefined ? (
+            <div className="font-mono text-[10.5px] opacity-85">
+              由官方 7d 周满额反算（{formatUsd(quota.weeklyFullCostUsd)}）自动判定
+            </div>
+          ) : (
+            <div className="text-[10.5px] opacity-85">未获取到官方周满额反算，默认按 20x ($200) 计算</div>
+          )}
           {Math.abs(quota.sourceUsedUsd - quota.usedUsd) > 0.0001 && (
             <div className="font-mono text-[10.5px] opacity-85">
               当前客户端贡献：{formatUsd(quota.sourceUsedUsd)}
             </div>
           )}
           <div className="text-[10.5px] opacity-85">
-            达到 {formatUsd(quota.capUsd)} 或捕获到 429 报错即视为触顶（与 Antigravity 周配额独立）
+            达到上限或捕获到 429 报错即视为触顶（与 Antigravity 周配额独立）
           </div>
           {quota.rateLimit429Count > 0 && (
             <div className="border-t border-white/15 pt-1 font-mono text-[10.5px] text-rose-300">

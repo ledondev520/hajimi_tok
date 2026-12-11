@@ -1,6 +1,6 @@
 /**
  * Input: vitest 断言工具、node:fs/os/path/sqlite、server/{thirdPartyQuota,multiSource,opencodeScanner} 与 src/types/telemetry 类型契约。
- * Output: 验证第三方 Google AI Ultra 独立池（Pi / omp / OpenCode）$200 美元上限、30 天滚动窗口、429 报错识别与触顶/恢复逻辑，以及多源聚合与 Antigravity 隔离契约。
+ * Output: 验证第三方 Google AI Ultra 独立池（Pi / omp / OpenCode）固定周期（2026-12-10 ~ 2027-01-09）、基于官方周满额反算直判 20x ($200) / 5x ($60)、429 报错识别与触顶/恢复逻辑，以及多源聚合与 Antigravity 隔离契约。
  * Pos: 第三方 Ultra 池上限与 429 触顶检测独立单元测试套件（tests/thirdPartyQuota.test.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -14,17 +14,23 @@ import { OPENCODE_GOOGLE_AI_PLAN_PROVIDER } from "../server/opencodeScanner";
 import {
   computeThirdPartyQuotaStatus,
   DEFAULT_THIRD_PARTY_CAP_USD,
+  DEFAULT_THIRD_PARTY_WINDOW_END,
+  DEFAULT_THIRD_PARTY_WINDOW_START,
   detectRateLimit429,
+  resolveThirdPartyCapFromWeeklyProjection,
   resolveThirdPartyCapUsd,
 } from "../server/thirdPartyQuota";
 import type { ConversationDetail } from "../src/types/telemetry";
 
-const NOW_MS = Date.parse("2026-11-28T05:00:00.000Z");
+const NOW_MS = Date.parse("2026-12-20T05:00:00.000Z");
 const HOUR = 3_600_000;
 const tempDirs: string[] = [];
 
 afterEach(() => {
   delete process.env.MITOK_THIRD_PARTY_CAP_USD;
+  delete process.env.MITOK_THIRD_PARTY_20X_THRESHOLD_USD;
+  delete process.env.MITOK_THIRD_PARTY_START;
+  delete process.env.MITOK_THIRD_PARTY_END;
   while (tempDirs.length > 0) fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
 });
 
@@ -119,15 +125,18 @@ describe("Third-party Google AI Ultra pool $200 cap & 429 rate-limit detection",
     expect(detectRateLimit429({ stopReason: "error", errorMessage: "503 Service Unavailable" })).toBeNull();
   });
 
-  it("computes $200 cap, 30-day rolling window, and 429 active/sticky/recovery states accurately", () => {
+  it("computes fixed cycle (12/10~01/09), $200 cap, and 429 active/sticky/recovery states accurately", () => {
     const partial = computeThirdPartyQuotaStatus({
       sourceConversations: [
         makeCostConv("c1", NOW_MS - 2 * HOUR, 80),
-        makeCostConv("c-old", NOW_MS - 35 * 24 * HOUR, 150),
+        makeCostConv("c-before", Date.parse("2026-12-09T23:00:00.000Z"), 150),
+        makeCostConv("c-after", Date.parse("2027-01-10T01:00:00.000Z"), 90),
       ],
       nowMs: NOW_MS,
     });
     expect(partial.capUsd).toBe(200);
+    expect(partial.windowStart).toBe(DEFAULT_THIRD_PARTY_WINDOW_START);
+    expect(partial.windowEnd).toBe(DEFAULT_THIRD_PARTY_WINDOW_END);
     expect([partial.usedUsd, partial.remainingUsd, partial.usedPct, partial.remainingPct, partial.limitReached]).toEqual([
       80,
       120,
@@ -169,6 +178,39 @@ describe("Third-party Google AI Ultra pool $200 cap & 429 rate-limit detection",
     });
     expect(recovered.limitReached).toBe(false);
     expect(recovered.rateLimit429Count).toBe(1);
+  });
+
+  it("determines 20x ($200) vs 5x ($60) directly from official weekly full-quota projection", () => {
+    expect(resolveThirdPartyCapFromWeeklyProjection(undefined)).toEqual({ capUsd: 200, tier: "20x" });
+    expect(resolveThirdPartyCapFromWeeklyProjection(320)).toEqual({ capUsd: 60, tier: "5x", weeklyFullCostUsd: 320 });
+    expect(resolveThirdPartyCapFromWeeklyProjection(950)).toEqual({ capUsd: 200, tier: "20x", weeklyFullCostUsd: 950 });
+
+    const status5x = computeThirdPartyQuotaStatus({
+      sourceConversations: [makeCostConv("c-5x", NOW_MS - HOUR, 45)],
+      weeklyFullCostUsd: 320,
+      nowMs: NOW_MS,
+    });
+    expect([status5x.tier, status5x.capUsd, status5x.remainingUsd, status5x.usedPct, status5x.limitReached]).toEqual([
+      "5x",
+      60,
+      15,
+      75,
+      false,
+    ]);
+    expect(status5x.weeklyFullCostUsd).toBe(320);
+
+    const status20x = computeThirdPartyQuotaStatus({
+      sourceConversations: [makeCostConv("c-20x", NOW_MS - HOUR, 70)],
+      weeklyFullCostUsd: 950,
+      nowMs: NOW_MS,
+    });
+    expect([status20x.tier, status20x.capUsd, status20x.remainingUsd, status20x.limitReached]).toEqual([
+      "20x",
+      200,
+      130,
+      false,
+    ]);
+    expect(status20x.weeklyFullCostUsd).toBe(950);
   });
 
   it("aggregates $200 cap and 429 events across Pi, omp, and OpenCode while keeping Antigravity liveQuota isolated", () => {

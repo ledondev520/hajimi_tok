@@ -306,18 +306,22 @@ export interface SourcePoolQuotaBadge {
 
 /** 第三方 Google AI Ultra 独立池（Pi / omp / OpenCode）额度上限与 429 触顶状态 */
 export interface ThirdPartyQuotaStatus {
-  capUsd: number; // 滚动窗口内额度上限（默认 200 USD）
-  usedUsd: number; // 30 天滚动窗口内该第三方池汇总已用等效成本（USD）
-  sourceUsedUsd: number; // 当前数据源自身在 30 天滚动窗口内的等效成本（USD）
+  capUsd: number; // 周期内额度上限（由官方周满额反算判定：20x 为 200 USD，5x 为 60 USD；无周满额基线时默认 200）
+  tier?: "20x" | "5x"; // 生效档位（由官方周满额反算判定或默认 20x）
+  weeklyFullCostUsd?: number; // 用于判定档位的官方 7d 周满额反算参考值（USD）
+  usedUsd: number; // 当前固定周期内该第三方池汇总已用等效成本（USD）
+  sourceUsedUsd: number; // 当前数据源自身在当前固定周期内的等效成本（USD）
   remainingUsd: number; // 剩余可用等效金额（USD，触顶或 429 时为 0）
   usedPct: number; // 已用百分比（0 ~ 100，触顶或 429 时为 100）
   remainingPct: number; // 剩余百分比（0 ~ 100，精确到 0.1；触顶或 429 时为 0）
   limitReached: boolean; // 是否已达到上限（usedUsd >= capUsd 或命中活跃 429 报错）
   limitReason?: "cap" | "429" | "both"; // 达到上限的触发原因
-  rateLimit429Count: number; // 30 天窗口内观测到的 429 报错次数
+  rateLimit429Count: number; // 周期内观测到的 429 报错次数
   lastRateLimit429At?: string; // 最近一次 429 报错时刻 ISO-8601
   lastRateLimit429Message?: string; // 最近一次 429 报错摘要（单行截断）
-  windowDays: number; // 滚动统计窗口天数（默认 30）
+  windowDays: number; // 统计周期天数（默认 30）
+  windowStart?: string; // 固定周期起点 ISO-8601（默认 2026-12-10T00:00:00.000Z）
+  windowEnd?: string; // 固定周期终点 ISO-8601（默认 2027-01-09T23:59:59.999Z）
 }
 
 /** 单个本地数据源（账号实例）汇总信息 */
