@@ -1,12 +1,12 @@
 /**
- * Input: Vite 构建 API、@vitejs/plugin-react、@tailwindcss/vite、src/lib/themeCss、public/ MiTok 像素 IP 资产与环境变量 PUBLIC_PATH。
- * Output: 默认导出独立线上「Token 竞技台 & 家庭车」单页应用 Vite 构建配置，内联虚拟样式与 Base64 像素 IP 图（兼容单文件 HTML 托管与子路径 PUBLIC_PATH），产物输出至 dist-arena/。
+ * Input: Vite 构建 API（defineConfig/loadEnv）、@vitejs/plugin-react、@tailwindcss/vite、src/lib/themeCss、public/ MiTok 像素 IP 资产与环境变量 PUBLIC_PATH/VITE_SUPABASE_*。
+ * Output: 默认导出独立线上「Token 竞技台 & 家庭车」单页应用 Vite 构建配置，内联虚拟样式与 Base64 像素 IP 图并在构建时输出 dist-arena/join.sh 极短一键直连脚本。
  * Pos: 独立线上静态托管前端构建配置（vite.arena.config.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import fs from "node:fs";
 import path from "node:path";
-import { defineConfig, type Plugin } from "vite";
+import { defineConfig, loadEnv, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { buildArenaThemeCss } from "./src/lib/themeCss";
@@ -21,7 +21,47 @@ function loadPublicPngDataUri(filename: string): string {
   return `data:image/png;base64,${buf.toString("base64")}`;
 }
 
-function virtualArenaPlugin(): Plugin {
+function shSafeDoubleQuote(val: string): string {
+  return `"${String(val || "").replace(/['`$"\\;\r\n]/g, "")}"`;
+}
+
+/** 按构建期公开 Supabase 配置生成 dist-arena/join.sh，让线上弹窗仅展示一行 curl | bash 即可一键直连上榜 */
+function buildArenaJoinScript(env: Record<string, string | undefined>): string {
+  const url = String(env.VITE_SUPABASE_URL || "").trim().replace(/\/+$/, "");
+  const anonKey = String(env.VITE_SUPABASE_ANON_KEY || "").trim();
+  if (!url || anonKey.length < 20) return "";
+  const authProvider = String(env.VITE_SUPABASE_AUTH_PROVIDER || "").trim();
+  const providerLabel = String(env.VITE_SUPABASE_PROVIDER_LABEL || "云端账号").trim() || "云端账号";
+  const fallbackRepoUrl = String(env.VITE_ARENA_FALLBACK_REPO_URL || "").trim();
+  const rawArenaUrl = String(env.VITE_ARENA_URL || "").trim();
+  const pubRepo = "https://github.com/ledondev520/hajimi_tok.git";
+  const cloneClause = fallbackRepoUrl
+    ? `git clone --depth 1 ${pubRepo} "$D" || git clone --depth 1 ${shSafeDoubleQuote(fallbackRepoUrl)} "$D"`
+    : `git clone --depth 1 ${pubRepo} "$D"`;
+  const args = [
+    "--bootstrap --join",
+    `--url ${shSafeDoubleQuote(url)}`,
+    `--anon-key ${shSafeDoubleQuote(anonKey)}`,
+    ...(authProvider ? [`--provider ${shSafeDoubleQuote(authProvider)}`] : []),
+    ...(providerLabel ? [`--label ${shSafeDoubleQuote(providerLabel)}`] : []),
+    ...(rawArenaUrl ? [`--arena-url ${shSafeDoubleQuote(rawArenaUrl)}`] : []),
+  ];
+  return [
+    "#!/usr/bin/env bash",
+    "set -e",
+    'D="$HOME/mitok"',
+    'if [ -d "$D/.git" ]; then',
+    '  git -C "$D" pull --ff-only || true',
+    "else",
+    `  ${cloneClause}`,
+    "fi",
+    'cd "$D"',
+    `node scripts/join-arena.mjs ${args.join(" ")} "$@"`,
+    "",
+  ].join("\n");
+}
+
+function virtualArenaPlugin(env: Record<string, string | undefined>): Plugin {
   return {
     name: "virtual-arena-entry",
     resolveId(id: string) {
@@ -46,7 +86,7 @@ function virtualArenaPlugin(): Plugin {
       const iconUri = loadPublicPngDataUri("mitok-arena-logo.png");
       let preconnectTag = "";
       try {
-        const rawUrl = (process.env.VITE_SUPABASE_URL || "").trim();
+        const rawUrl = (env.VITE_SUPABASE_URL || "").trim();
         if (rawUrl) {
           const origin = new URL(rawUrl).origin;
           preconnectTag = `    <link rel="preconnect" href="${origin}" crossorigin />\n`;
@@ -58,7 +98,7 @@ function virtualArenaPlugin(): Plugin {
       );
     },
     closeBundle() {
-      // 将 dist-arena/arena-web/index.html 提到产物根目录 dist-arena/index.html
+      // 将 dist-arena/arena-web/index.html 提到产物根目录 dist-arena/index.html，并生成同目录 join.sh
       const outDir = path.resolve(import.meta.dirname, "dist-arena");
       const nestedHtml = path.join(outDir, "arena-web", "index.html");
       if (fs.existsSync(nestedHtml)) {
@@ -66,24 +106,31 @@ function virtualArenaPlugin(): Plugin {
         fs.writeFileSync(path.join(outDir, "index.html"), html, "utf8");
         fs.rmSync(path.join(outDir, "arena-web"), { recursive: true, force: true });
       }
+      const joinScript = buildArenaJoinScript(env);
+      if (joinScript) {
+        fs.writeFileSync(path.join(outDir, "join.sh"), joinScript, { encoding: "utf8", mode: 0o755 });
+      }
     },
   };
 }
 
-export default defineConfig({
-  base: process.env.PUBLIC_PATH || "./",
-  publicDir: false,
-  plugins: [virtualArenaPlugin(), tailwindcss(), react()],
-  resolve: {
-    alias: {
-      "@": path.resolve(import.meta.dirname, "./src"),
+export default defineConfig(({ mode }) => {
+  const env = { ...loadEnv(mode, import.meta.dirname, "VITE_"), ...process.env };
+  return {
+    base: env.PUBLIC_PATH || "./",
+    publicDir: false,
+    plugins: [virtualArenaPlugin(env), tailwindcss(), react()],
+    resolve: {
+      alias: {
+        "@": path.resolve(import.meta.dirname, "./src"),
+      },
     },
-  },
-  build: {
-    outDir: path.resolve(import.meta.dirname, "dist-arena"),
-    emptyOutDir: true,
-    rollupOptions: {
-      input: path.resolve(import.meta.dirname, "arena-web/index.html"),
+    build: {
+      outDir: path.resolve(import.meta.dirname, "dist-arena"),
+      emptyOutDir: true,
+      rollupOptions: {
+        input: path.resolve(import.meta.dirname, "arena-web/index.html"),
+      },
     },
-  },
+  };
 });

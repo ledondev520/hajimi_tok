@@ -17,7 +17,7 @@ import { createLocalFamilyController } from "../server/familyLocal";
 import {
   ARENA_ENTRIES_QUERY,
   buildArenaTabUrl,
-  buildJoinCommandFromConfig,
+  buildJoinCommandFromConfig, buildShortJoinCommand,
   computeArenaBoard,
   decodeConnectArenaHash,
   encodeConnectArenaUrl,
@@ -664,6 +664,7 @@ describe("Generic Supabase/PostgREST family cloud sync bridge", () => {
     expect(joinCmd).toContain("https://github.com/ledondev520/hajimi_tok.git");
     expect(joinCmd).toContain("scripts/join-arena.mjs --bootstrap --join");
     expect(joinCmd).toContain("https://mirror.example.com/mitok.git");
+    expect(buildShortJoinCommand("https://arena.example.com/web/")).toBe(buildShortJoinCommand("https://arena.example.com/web"));
     expect(ARENA_ENTRIES_QUERY).toContain("opted_in");
     expect(ARENA_ENTRIES_QUERY).toContain("limit=200");
     // 校验 schema.sql 防恶意刷榜硬护栏（表级 CHECK、JSONB 校验、黑名单 RLS/RPC 与 devices 回收直写）

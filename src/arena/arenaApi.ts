@@ -1,6 +1,6 @@
 /**
  * Input: 浏览器原生 fetch、localStorage、标准 Supabase GoTrue/PostgREST HTTP 协议及 VITE_SUPABASE_* 环境变量。
- * Output: 导出线上竞技台与家庭车共用配置读取、URL 标签定位辅助、本机一键直连协议（encodeConnectArenaHash/decodeConnectArenaHash/buildJoinCommandFromConfig）、OAuth/SSO/邮箱会话管理、榜单聚合与私密家庭车读写接口。
+ * Output: 导出线上竞技台与家庭车共用配置读取、URL 标签定位辅助、本机一键直连协议（encodeConnectArenaHash/decodeConnectArenaHash/buildJoinCommandFromConfig/buildShortJoinCommand）、OAuth/SSO/邮箱会话管理、榜单聚合与私密家庭车读写接口。
  * Pos: 独立线上「Token 竞技台 & 家庭车」前端数据与鉴权核心层（src/arena/arenaApi.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -84,6 +84,18 @@ export function buildJoinCommandFromConfig(
     ...(arenaPageUrl ? [`--arena-url ${shSafeDoubleQuote(arenaPageUrl)}`] : []),
   ];
   return `bash -c 'set -e; D="$HOME/mitok"; if [ -d "$D/.git" ]; then git -C "$D" pull --ff-only || true; else ${cloneClause}; fi; cd "$D" && node scripts/join-arena.mjs ${parts.join(" ")}'`;
+}
+
+/** 生成极短的一键直连托管脚本命令（curl -fsSL <站点>/join.sh | bash），隐藏冗长 Anon Key 与多参数 */
+export function buildShortJoinCommand(arenaPageUrl: string): string {
+  const trimmed = String(arenaPageUrl || "").trim();
+  if (!trimmed) return "";
+  try {
+    const u = new URL(trimmed);
+    if (u.protocol !== "https:" && u.protocol !== "http:") return "";
+    const base = u.pathname.endsWith("/") || /\/[^/]+\.[a-z0-9]+$/i.test(u.pathname) ? `${u.origin}${u.pathname}` : `${u.origin}${u.pathname}/`;
+    return `curl -fsSL ${new URL("join.sh", base).toString().replace(/['`$"\\;\s]/g, "")} | bash`;
+  } catch { return ""; }
 }
 
 export function parseArenaTabFromLocation(search: string, hash = ""): ArenaTab {
@@ -288,7 +300,7 @@ export function loadArenaConfig(): ArenaClientConfig {
   const arenaPageUrl = typeof window !== "undefined" ? `${window.location.origin}${window.location.pathname}` : "";
   if (envUrl && envKey) {
     const base = { url: envUrl, anonKey: envKey, authProvider: envProvider, providerLabel: envLabel };
-    return { ...base, joinPrompt: envPrompt || buildJoinCommandFromConfig(base, arenaPageUrl, fallbackRepoUrl), fallbackRepoUrl };
+    return { ...base, joinPrompt: envPrompt || buildShortJoinCommand(arenaPageUrl) || buildJoinCommandFromConfig(base, arenaPageUrl, fallbackRepoUrl), fallbackRepoUrl };
   }
   try {
     const saved = JSON.parse(localStorage.getItem(CUSTOM_CFG_KEY) || "null") as Partial<ArenaClientConfig> | null;
