@@ -482,11 +482,12 @@ describe("independent Claude accounts isolation & A/B separation", () => {
 
     const claudeBarHtml = renderToStaticMarkup(
       React.createElement(TooltipProvider, null,
-        React.createElement(SourceSwitcherBar, { sources: [sources[0], piZero, sources[1], sources[2]], activeSource: "all", activeModel: "pool:claude", onSelectSource: () => {} })
+        React.createElement(SourceSwitcherBar, { sources: [sources[0], piZero, sources[1], claudeBZero], activeSource: "all", activeModel: "pool:claude", onSelectSource: () => {} })
       )
     );
     expect(claudeBarHtml).not.toContain("Pi Ultra");
     expect(claudeBarHtml).toContain("Claude A");
+    // Freshly-reset 7d Claude B ($0.00) must STAY visible under top Claude tab so user can see its 5h/7d quota
     expect(claudeBarHtml).toContain("Claude B");
 
     // Top-level pool switch has higher priority than incompatible single source

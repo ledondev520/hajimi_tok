@@ -286,11 +286,21 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
     };
   }, []);
 
-  const hasModelFilter = Boolean(activeModel && activeModel.trim());
+  const activeModelKey = (activeModel || "").trim();
   const hasTraffic = (s: DataSourceInfo) =>
     s.totalTokens > 0 || s.callCount > 0 || s.estimatedCostUsd > 0;
-  const visibleSources = hasModelFilter
-    ? (sources || []).filter((s) => s.id === activeSource || hasTraffic(s))
+  const visibleSources = activeModelKey
+    ? (sources || []).filter((s) => {
+        if (s.id === activeSource) return true;
+        if (activeModelKey === "pool:claude") {
+          return s.kind === "claude" || hasTraffic(s) || Boolean(s.weeklyQuota?.claude);
+        }
+        if (activeModelKey === "pool:gemini") {
+          if (s.kind === "claude") return false;
+          return hasTraffic(s) || Boolean(s.weeklyQuota?.gemini) || (s.kind === "pi" && Boolean(s.thirdPartyQuota));
+        }
+        return hasTraffic(s);
+      })
     : (sources || []);
   const hasMultiSources = Boolean(visibleSources.length > 1 || (activeSource && activeSource !== "all" && visibleSources.length > 0));
   const hasPeers = peerStatuses.length > 0;
