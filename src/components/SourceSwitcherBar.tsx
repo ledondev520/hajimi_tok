@@ -255,10 +255,17 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
   const [showEmail, setShowEmail] = useState<boolean>(() => readStoredShowEmail());
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftName, setDraftName] = useState("");
+  const railTrackRef = useRef<HTMLDivElement | null>(null);
   const pillNodesRef = useRef<Record<string, HTMLDivElement | null>>({});
 
   useEffect(() => {
-    if (!activeSource || activeSource === "all") return;
+    if (!activeSource || activeSource === "all") {
+      const track = railTrackRef.current;
+      if (track && typeof track.scrollTo === "function") {
+        track.scrollTo({ left: 0, behavior: "smooth" });
+      }
+      return;
+    }
     const el = pillNodesRef.current[activeSource];
     if (el && typeof el.scrollIntoView === "function") {
       el.scrollIntoView({ behavior: "smooth", inline: "nearest", block: "nearest" });
@@ -611,7 +618,10 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
         aria-label="多账号数据源切换"
         className="theme-account-rail flex items-center justify-between gap-1.5 rounded-xl border px-1.5 py-1"
       >
-        <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+        <div
+          ref={railTrackRef}
+          className="flex min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        >
           {/* 全部账号汇总切换项（仅汇总 Antigravity / Pi 池，严格不含独立 Claude 账号） */}
           <Tooltip>
             <TooltipTrigger asChild>
