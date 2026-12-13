@@ -18,7 +18,7 @@ import {
   readStoredJson,
   writeStoredJson,
 } from "@/lib/format";
-import { buildModelShortcuts, type ModelShortcutItem } from "@/lib/models";
+import { buildModelShortcuts, resolveSourceAfterModelChange, type ModelShortcutItem } from "@/lib/models";
 export { buildModelShortcuts, type ModelShortcutItem };
 import { bindPageResumeLifecycle, fetchWithRetry, isSilentFetchAbort } from "@/lib/resilientFetch";
 import { buildSummaryQueryString, clearPersistentSummaryCache, consumeBootSummaryFetch, createSummaryViewCache, CYCLE_STORAGE_KEY, isLoopbackOrigin, isSealedHistoricalCycle, pickPrefetchHistoryCycles, readBootSummarySnapshot, resolveCycleSelectLabels, resolveInitialCycle, writeBootSummarySnapshot, writePersistentSummary } from "@/lib/summaryCache";
@@ -399,11 +399,16 @@ export function App() {
   const selectedIsIsolatedSource = selectedSource !== "all" && (selectedSource.startsWith("pi:") || selectedSource.includes(":pi:") || selectedSource.startsWith("claude:") || ["pi", "claude"].includes(summary?.sources?.find((s) => s.id === selectedSource)?.kind ?? ""));
   const calendarUrl = selectedSource && selectedSource !== "all" && !selectedIsIsolatedSource ? `/calendar?source=${encodeURIComponent(selectedSource)}` : "/calendar";
 
-  // 1.3. 根据本机已扫描到的全部模型动态生成顶栏快捷切换按钮（独立 Claude 池仅展示 Claude 子模型族）
+  // 1.3. 顶栏配额池快捷切换栏始终保持高优先级（全部 / Claude / Gemini），不因切换独立源丢失顶层入口
   const modelShortcuts = useMemo(
-    () => buildModelShortcuts(summary?.availableModels ?? [], { claudeOnly: isClaudePoolSource }),
-    [summary?.availableModels, isClaudePoolSource]
+    () => buildModelShortcuts(summary?.availableModels ?? []),
+    [summary?.availableModels]
   );
+
+  const handleSelectModel = useCallback((nextModel: string) => {
+    setSelectedModel(nextModel);
+    setSelectedSource((prev) => resolveSourceAfterModelChange(nextModel, prev, summaryRef.current?.sources));
+  }, []);
 
   // 1.4. 监听键盘数字快捷键 1~9，一键切换全部或任意已出现的模型统计面板
   useEffect(() => {
@@ -422,12 +427,12 @@ export function App() {
         if (document.activeElement instanceof HTMLElement) {
           document.activeElement.blur();
         }
-        setSelectedModel(matched.modelQuery);
+        handleSelectModel(matched.modelQuery);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [isCalendarRoute, activeConvId, family.dialogOpen, modelShortcuts]);
+  }, [isCalendarRoute, activeConvId, family.dialogOpen, modelShortcuts, handleSelectModel]);
 
   // 1.5. 统计顶层主会话数量与当前快捷选中的模型名称供卡片展示
   const mainConvCount = useMemo(
@@ -436,35 +441,24 @@ export function App() {
   );
 
   const activeModelShortcut = useMemo(
-    () =>
-      modelShortcuts.find((item) => item.modelQuery === selectedModel) ??
-      modelShortcuts[0],
+    () => modelShortcuts.find((item) => item.modelQuery === selectedModel) ?? modelShortcuts[0],
     [modelShortcuts, selectedModel]
   );
-
   const appliedModelShortcut = useMemo(
-    () =>
-      modelShortcuts.find((item) => item.modelQuery === appliedModel) ??
-      modelShortcuts[0],
+    () => modelShortcuts.find((item) => item.modelQuery === appliedModel) ?? modelShortcuts[0],
     [modelShortcuts, appliedModel]
   );
-
-  const handleInspectConversation = useCallback((conv: ConversationUsageSummary) => {
-    setActiveConvId(conv.conversationId);
-  }, []);
+  const handleInspectConversation = useCallback((conv: ConversationUsageSummary) => { setActiveConvId(conv.conversationId); }, []);
 
   const handleSelectSource = useCallback((nextSource: string) => {
     const nextIsClaude = nextSource === "claude:pool" || nextSource.startsWith("claude:");
     setSelectedSource(nextSource);
     setSelectedPeer("");
     setSelectedWorkspace("");
-    setSelectedModel((prev) => (nextIsClaude ? (prev === "pool:gemini" || prev === "pool:claude" ? "" : prev) : (!prev || prev === "pool:claude" || prev === "pool:gemini" ? prev : "")));
+    if (nextIsClaude) setSelectedModel((prev) => (prev === "pool:gemini" ? "" : prev));
   }, []);
 
-  const handleSelectPeer = useCallback((nextPeer: string) => {
-    setSelectedPeer(nextPeer);
-    setSelectedWorkspace("");
-  }, []);
+  const handleSelectPeer = useCallback((nextPeer: string) => { setSelectedPeer(nextPeer); setSelectedWorkspace(""); }, []);
 
   if (isCalendarRoute) {
     return (
@@ -495,7 +489,7 @@ export function App() {
                 value={activeModelShortcut.tabValue}
                 onValueChange={(val) => {
                   const hit = modelShortcuts.find((m) => m.tabValue === val);
-                  setSelectedModel(hit ? hit.modelQuery : "");
+                  handleSelectModel(hit ? hit.modelQuery : "");
                 }}
                 aria-label="模型配额池快捷切换"
               >
@@ -695,6 +689,7 @@ export function App() {
                 <SourceSwitcherBar
                   sources={summary.sources ?? []}
                   activeSource={selectedSource}
+                  activeModel={selectedModel}
                   onSelectSource={handleSelectSource}
                   peerStatuses={summary.peerStatuses}
                   activePeer={selectedPeer}

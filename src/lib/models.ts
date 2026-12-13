@@ -1,6 +1,6 @@
 /**
  * Input: 原始模型名称、模型 ID 与 deploy/remote-board/modelPools.mjs 单一模型池真源。
- * Output: 透传导出统一模型池判定（resolveModelPool / matchesModelQuery），并导出紧凑短名与顶栏配额池快捷项生成器 buildModelShortcuts（支持独立 Claude 池按子模型族切分）。
+ * Output: 透传导出统一模型池判定（resolveModelPool / matchesModelQuery），并导出紧凑短名、顶栏配额池快捷项生成器 buildModelShortcuts 与顶栏优先切池时的源联动函数 resolveSourceAfterModelChange。
  * Pos: 前后端共用的模型家族与配额池适配层（src/lib/models.ts），复用 deploy/remote-board/modelPools.mjs 消除本地与云端漂移风险。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -139,4 +139,19 @@ export function buildModelShortcuts(
   }
 
   return items;
+}
+
+/** 顶栏配额池（全部/Claude/Gemini）拥有更高优先级：切到不兼容当前单源的池时自动回切至“全部” */
+export function resolveSourceAfterModelChange(
+  nextModel: string,
+  currentSource: string,
+  sources?: ReadonlyArray<{ id: string; kind?: string }>
+): string {
+  if (!currentSource || currentSource === "all" || !nextModel) return currentSource;
+  const meta = sources?.find((s) => s.id === currentSource);
+  const isPi = meta?.kind === "pi" || currentSource.startsWith("pi:") || currentSource.includes(":pi:");
+  const isClaude = meta?.kind === "claude" || currentSource.startsWith("claude:");
+  if (nextModel === "pool:claude" && isPi) return "all";
+  if (nextModel === "pool:gemini" && isClaude) return "all";
+  return currentSource;
 }

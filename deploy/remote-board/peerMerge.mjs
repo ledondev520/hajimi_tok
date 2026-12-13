@@ -159,7 +159,7 @@ export function mergePeerLedgersIntoSummary(baseView, peerState, opts = {}) {
   const keyIdx = buildAccountKeyIndex(baseSources);
   const qwMode = String(baseView.quotaWindow?.mode || "all").trim();
   const claudeQuota = aggregateClaudePoolQuota(peerState, nowMs);
-  const claudeCard = buildClaudePoolSummaryCard(peerState, { qwMode, nowMs, claudeQuota, getConvIndex: getPeerConvIndex });
+  const claudeCard = buildClaudePoolSummaryCard(peerState, { qwMode, nowMs, claudeQuota, getConvIndex: getPeerConvIndex, matchesModel: modelQuery ? (mn, mi) => matchesModelQuery(mn, mi, modelQuery) : null });
 
   // 预扫描匹配副机的配额快照，以便在过滤步明细前就确定唯一权威 7d 窗口边界
   let mergedLiveQuota = baseView.liveQuota ? { ...baseView.liveQuota } : undefined;

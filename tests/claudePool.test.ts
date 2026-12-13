@@ -18,7 +18,7 @@ import {
   readPeerSyncStatuses,
   writePeerLedgersToDir,
 } from "../server/peerLedger";
-import { buildModelShortcuts } from "../src/lib/models";
+import { buildModelShortcuts, resolveSourceAfterModelChange } from "../src/lib/models";
 import { SourceSwitcherBar } from "../src/components/SourceSwitcherBar";
 import { KpiCards } from "../src/components/KpiCards";
 import { TooltipProvider } from "../src/components/ui/tooltip";
@@ -152,14 +152,14 @@ describe("independent Claude pool isolation & A+B unification", () => {
     const base = makeBaseSummary(new Date(nowMs).toISOString());
 
     // 1) Antigravity "all" view must NOT include ANY Claude A/B tokens, cost, conversations, or lifetimeTokens
-    const allView = mergePeerLedgersIntoSummary(base, peerState, { sourceParam: "all", model: "pool:gemini", nowMs });
+    const allView = mergePeerLedgersIntoSummary(base, peerState, { sourceParam: "all", model: "", nowMs });
     expect(allView.totals.totalTokens).toBe(10500);
     expect(allView.totals.estimatedCostUsd).toBe(0.5);
     expect(allView.conversations).toHaveLength(1);
     expect(allView.lifetimeTotalTokens).toBe(10500);
     expect(allView.claudeQuota).toBeUndefined();
 
-    // Yet sources list exposes ONE unified claude:pool pill with combined spend + cache hit rate + 5h/7d quota
+    // Under model="" (全部), claude:pool pill shows combined spend + cache hit rate + 5h/7d quota
     const claudePill = allView.sources.find((s: { id: string }) => s.id === CLAUDE_POOL_SOURCE_ID);
     expect(claudePill).toBeTruthy();
     expect(claudePill.kind).toBe("claude");
@@ -169,6 +169,18 @@ describe("independent Claude pool isolation & A+B unification", () => {
     expect(claudePill.claudeQuota.sessionRemainingPct).toBe(90);
     expect(claudePill.claudeQuota.weekRemainingPct).toBe(67.5);
     expect(claudePill.claudeQuota.accounts).toHaveLength(2);
+
+    // Under model="pool:gemini" (顶栏选 Gemini), claude:pool has 0 Gemini traffic so frontend can hide it
+    const geminiView = mergePeerLedgersIntoSummary(base, peerState, { sourceParam: "all", model: "pool:gemini", nowMs });
+    const claudeUnderGemini = geminiView.sources.find((s: { id: string }) => s.id === CLAUDE_POOL_SOURCE_ID);
+    expect(claudeUnderGemini?.totalTokens).toBe(0);
+    expect(claudeUnderGemini?.callCount).toBe(0);
+    expect(claudeUnderGemini?.estimatedCostUsd).toBe(0);
+
+    // Under model="pool:claude" (顶栏选 Claude), claude:pool retains full Claude traffic
+    const claudeFilterView = mergePeerLedgersIntoSummary(base, peerState, { sourceParam: "all", model: "pool:claude", nowMs });
+    const claudeUnderClaude = claudeFilterView.sources.find((s: { id: string }) => s.id === CLAUDE_POOL_SOURCE_ID);
+    expect(claudeUnderClaude?.totalTokens).toBe(104_000);
 
     // 2) Focusing claude:pool merges A + B cleanly and excludes AGY (and strips inherited peerStatuses)
     const baseWithPeer = { ...base, peerStatuses: [{ peerId: "office-mac", label: "公司", syncedAt: new Date(nowMs).toISOString(), ageMs: 1000, status: "online", conversationCount: 1, hasLifetimeBaseline: true }] };
@@ -397,6 +409,32 @@ describe("independent Claude pool isolation & A+B unification", () => {
     expect(kpiHtml).toContain("Claude 池");
     expect(kpiHtml).toContain("余 90%");
     expect(kpiHtml).toContain("余 67.5%");
+
+    // Top-level Gemini filter hides zero-traffic Claude pill; top-level Claude filter hides zero-traffic Pi pill
+    const piZero: DataSourceInfo = { id: "pi:google-ai-ultra", label: "Pi Ultra", kind: "pi", dataDir: "", exists: true, conversationCount: 0, callCount: 0, totalTokens: 0, todayTotalTokens: 0, todayEstimatedCostUsd: 0, estimatedCostUsd: 0, cacheHitRate: 0, lastActiveAt: "2026-12-13T08:00:00.000Z" };
+    const claudeZero: DataSourceInfo = { ...sources[1], conversationCount: 0, callCount: 0, totalTokens: 0, todayTotalTokens: 0, todayEstimatedCostUsd: 0, estimatedCostUsd: 0 };
+    const piActive: DataSourceInfo = { ...piZero, conversationCount: 3, callCount: 10, totalTokens: 50000, estimatedCostUsd: 12 };
+
+    const geminiBarHtml = renderToStaticMarkup(
+      React.createElement(TooltipProvider, null,
+        React.createElement(SourceSwitcherBar, { sources: [sources[0], piActive, claudeZero], activeSource: "all", activeModel: "pool:gemini", onSelectSource: () => {} })
+      )
+    );
+    expect(geminiBarHtml).toContain("Pi Ultra");
+    expect(geminiBarHtml).not.toContain("5h 90%");
+
+    const claudeBarHtml = renderToStaticMarkup(
+      React.createElement(TooltipProvider, null,
+        React.createElement(SourceSwitcherBar, { sources: [sources[0], piZero, sources[1]], activeSource: "all", activeModel: "pool:claude", onSelectSource: () => {} })
+      )
+    );
+    expect(claudeBarHtml).not.toContain("Pi Ultra");
+    expect(claudeBarHtml).toContain("5h 90%");
+
+    // Top-level pool switch has higher priority than incompatible single source
+    expect(resolveSourceAfterModelChange("pool:claude", "pi:google-ai-ultra", [sources[0], piZero, sources[1]])).toBe("all");
+    expect(resolveSourceAfterModelChange("pool:gemini", CLAUDE_POOL_SOURCE_ID, [sources[0], piActive, sources[1]])).toBe("all");
+    expect(resolveSourceAfterModelChange("pool:claude", CLAUDE_POOL_SOURCE_ID, [sources[0], piZero, sources[1]])).toBe(CLAUDE_POOL_SOURCE_ID);
 
     const shortcuts = buildModelShortcuts(["Claude Opus 5.5", "Claude Sonnet 5.5", "Gemini 4 Neon"], { claudeOnly: true });
     expect(shortcuts.map((s) => s.label)).toEqual(["全部", "Opus 5.5", "Sonnet 5.5"]);

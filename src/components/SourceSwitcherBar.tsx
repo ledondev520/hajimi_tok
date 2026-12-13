@@ -17,6 +17,7 @@ export interface SourceSwitcherBarProps {
   sources: DataSourceInfo[]; // 本机发现的全部数据源及各自当前筛选下的消耗
   activeSource: string; // 当前选中源 ID（"all" 或具体 sourceId）
   onSelectSource: (sourceId: string) => void; // 切换数据源回调
+  activeModel?: string; // 可选：顶栏当前激活的模型/配额池筛选（非空时隐藏当前筛选下零流量的非选中账号）
   peerStatuses?: PeerSyncStatus[]; // 可选：远端副机实时同步健康状态清单
   activePeer?: string; // 可选：当前单独聚焦查看的远端副机 peerId（空串表示全部设备汇总）
   onSelectPeer?: (peerId: string) => void; // 可选：点击副机徽标切换单机视角或再次点击返回全部汇总
@@ -244,6 +245,7 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
   sources,
   activeSource,
   onSelectSource,
+  activeModel = "",
   peerStatuses = [],
   activePeer = "",
   onSelectPeer,
@@ -268,7 +270,13 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
     };
   }, []);
 
-  const hasMultiSources = Boolean(sources && sources.length > 1);
+  const hasModelFilter = Boolean(activeModel && activeModel.trim());
+  const hasTraffic = (s: DataSourceInfo) =>
+    s.totalTokens > 0 || s.callCount > 0 || s.estimatedCostUsd > 0;
+  const visibleSources = hasModelFilter
+    ? (sources || []).filter((s) => s.id === activeSource || hasTraffic(s))
+    : (sources || []);
+  const hasMultiSources = Boolean(visibleSources.length > 1 || (activeSource && activeSource !== "all" && visibleSources.length > 0));
   const hasPeers = peerStatuses.length > 0;
   if (!hasMultiSources && !hasPeers) return null;
 
@@ -354,8 +362,8 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
     return renderPeerRow();
   }
 
-  const mainSources = sources.filter((s) => s.kind !== "claude");
-  const claudeSources = sources.filter((s) => s.kind === "claude");
+  const mainSources = visibleSources.filter((s) => s.kind !== "claude");
+  const claudeSources = visibleSources.filter((s) => s.kind === "claude");
   const allCostUsd = mainSources.reduce((sum, s) => sum + s.estimatedCostUsd, 0);
   const allTokens = mainSources.reduce((sum, s) => sum + s.totalTokens, 0);
   const allTodayCostUsd = mainSources.reduce((sum, s) => sum + s.todayEstimatedCostUsd, 0);

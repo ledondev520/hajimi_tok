@@ -238,8 +238,8 @@ function fallbackConvIndex(conv) {
   return { steps };
 }
 
-/** 构造独立 Claude 合并池的顶部 SourceSwitcher 卡片（始终不受 Gemini/AGY 模型筛选归零影响） */
-export function buildClaudePoolSummaryCard(peerState, { qwMode = "7d", nowMs = Date.now(), claudeQuota = null, getConvIndex = fallbackConvIndex } = {}) {
+/** 构造独立 Claude 合并池的顶部 SourceSwitcher 卡片（尊重顶栏模型池筛选：选 Gemini 时流量归零供前端自动隐藏） */
+export function buildClaudePoolSummaryCard(peerState, { qwMode = "7d", nowMs = Date.now(), claudeQuota = null, getConvIndex = fallbackConvIndex, matchesModel = null } = {}) {
   const peers = peerState?.peers && typeof peerState.peers === "object" ? Object.values(peerState.peers) : [];
   const claudeAccs = [];
   for (const peer of peers) {
@@ -279,6 +279,7 @@ export function buildClaudePoolSummaryCard(peerState, { qwMode = "7d", nowMs = D
     const idx = getConvIndex(conv);
     let convHits = 0;
     for (const s of idx.steps) {
+      if (matchesModel && !matchesModel(s.modelName || conv.primaryModel || "", s.modelId || "")) continue;
       const inp = Number(s.inputTokens) || 0;
       const cr = Number(s.cacheReadTokens) || 0;
       const out = Number(s.outputTokens) || 0;
