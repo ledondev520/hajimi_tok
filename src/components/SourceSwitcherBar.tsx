@@ -1,7 +1,7 @@
 /**
- * Input: DataSourceInfo、SourcePoolQuotaBadge 与 PeerSyncStatus 类型、@/lib/format 与 @/lib/quotaForecast 格式化工具、@/components/KpiWeeklyQuotaBar 固定周期格式化函数、@/components/ui/tooltip 与 lucide-react 图标。
- * Output: 导出 SourceSwitcherBar 上下分层极简多账号切换条与多机设备切换条（账号条支持邮箱打码/开闭眼切换、就地自定义账号别名持久化、Pi Ultra 紧凑简称与三方固定周期上限徽标；多机条独立展示全部与活跃远端副机紧凑徽标，互不挤压）及可复用的别名/邮箱脱敏读写工具。
- * Pos: 看板顶部紧凑账号与多机双层状态条层（src/components/SourceSwitcherBar.tsx），将多账号与多机拆分为上下两条独立横滑轨道，并与家庭车账号选择器共享自定义短名与邮箱隐私开关。
+ * Input: DataSourceInfo、SourcePoolQuotaBadge、ClaudePoolQuotaStatus 与 PeerSyncStatus 类型、@/lib/format 与 @/lib/quotaForecast 格式化工具、@/components/KpiWeeklyQuotaBar 固定周期格式化函数、@/components/ui/tooltip 与 lucide-react 图标。
+ * Output: 导出 SourceSwitcherBar 上下分层极简多账号切换条与多机设备切换条（账号条支持邮箱打码/开闭眼切换、就地自定义账号别名持久化、Pi Ultra 紧凑简称与三方上限徽标，以及彻底隔离于“全部”总账的独立 Claude 订阅池胶囊与 5h/7d 双窗余量直览；多机条独立展示全部与活跃远端副机紧凑徽标）及可复用的别名/邮箱脱敏读写工具。
+ * Pos: 看板顶部紧凑账号与多机双层状态条层（src/components/SourceSwitcherBar.tsx），将多账号、独立 Claude 池与多机清晰分区，并与家庭车账号选择器共享自定义短名与邮箱隐私开关。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { memo, useEffect, useState } from "react";
@@ -354,266 +354,314 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
     return renderPeerRow();
   }
 
-  const allCostUsd = sources.reduce((sum, s) => sum + s.estimatedCostUsd, 0);
-  const allTokens = sources.reduce((sum, s) => sum + s.totalTokens, 0);
-  const allTodayCostUsd = sources.reduce((sum, s) => sum + s.todayEstimatedCostUsd, 0);
-  const allCalls = sources.reduce((sum, s) => sum + s.callCount, 0);
+  const mainSources = sources.filter((s) => s.kind !== "claude");
+  const claudeSources = sources.filter((s) => s.kind === "claude");
+  const allCostUsd = mainSources.reduce((sum, s) => sum + s.estimatedCostUsd, 0);
+  const allTokens = mainSources.reduce((sum, s) => sum + s.totalTokens, 0);
+  const allTodayCostUsd = mainSources.reduce((sum, s) => sum + s.todayEstimatedCostUsd, 0);
+  const allCalls = mainSources.reduce((sum, s) => sum + s.callCount, 0);
   const isAllActive = !activeSource || activeSource === "all";
-  const hasMergedAccount = sources.some((s) => s.mergedKinds && s.mergedKinds.length > 1);
-  const hasAnyEmail = sources.some((s) => Boolean(s.accountEmail));
+  const hasMergedAccount = mainSources.some((s) => s.mergedKinds && s.mergedKinds.length > 1);
+  const hasAnyEmail = mainSources.some((s) => Boolean(s.accountEmail));
+
+  const renderSourcePill = (src: DataSourceInfo) => {
+    const active = activeSource === src.id;
+    const isEditing = editingId === src.id;
+    const isClaudePool = src.kind === "claude";
+    const customAlias = aliases[src.id];
+    const compactDefaultLabel = src.kind === "pi" ? src.label.replace(/\s*·\s*Google AI Ultra\b/i, " Ultra") : src.label;
+    const rawDisplayLabel = customAlias || compactDefaultLabel;
+    const displayLabel = showEmail ? rawDisplayLabel : maskEmailInLabel(rawDisplayLabel, src.accountEmail);
+    const isMergedT3Native = Boolean(src.mergedKinds?.includes("t3") && src.mergedKinds?.includes("native"));
+    const kindLabel = isClaudePool
+      ? "独立 Claude 池"
+      : isMergedT3Native
+        ? "T3+原生"
+        : src.kind === "t3"
+          ? "T3"
+          : src.kind === "native"
+            ? "原生"
+            : src.kind === "pi"
+              ? src.id.includes("opencode")
+                ? "OpenCode"
+                : src.id.includes(":omp")
+                  ? "omp"
+                  : "Pi"
+              : "目录";
+    const gQuota = src.weeklyQuota?.gemini;
+    const cQuota = src.weeklyQuota?.claude;
+    const tpQuota = src.kind === "pi" ? src.thirdPartyQuota : undefined;
+    const claudeQ = isClaudePool ? src.claudeQuota : undefined;
+    const emailDistinct = Boolean(src.accountEmail && !displayLabel.toLowerCase().includes(src.accountEmail.toLowerCase()));
+    const tooltipEmail = src.accountEmail ? (showEmail ? src.accountEmail : maskAccountEmail(src.accountEmail)) : "";
+
+    if (isEditing) {
+      return (
+        <div
+          key={src.id}
+          className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-[var(--theme-accent-border)] bg-[var(--theme-surface)] px-1.5 text-xs"
+        >
+          <input
+            type="text"
+            autoFocus
+            maxLength={24}
+            value={draftName}
+            placeholder={src.label}
+            aria-label={`自定义 ${src.label} 名称`}
+            onFocus={(e) => e.currentTarget.select()}
+            onChange={(e) => setDraftName(e.target.value)}
+            onBlur={() => commitAlias(src.id)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") commitAlias(src.id);
+              else if (e.key === "Escape") setEditingId(null);
+            }}
+            className="h-5 w-24 bg-transparent text-xs text-[var(--theme-text)] outline-none placeholder:text-[var(--theme-text-muted)]"
+          />
+          <button
+            type="button"
+            aria-label="保存自定义名称"
+            onMouseDown={(e) => { e.preventDefault(); commitAlias(src.id); }}
+            className="inline-flex size-4 cursor-pointer items-center justify-center rounded text-[var(--theme-accent)] hover:bg-[var(--theme-accent-soft)]"
+          >
+            <Check className="size-3" />
+          </button>
+        </div>
+      );
+    }
+
+    return (
+      <Tooltip key={src.id}>
+        <TooltipTrigger asChild>
+          <div
+            className={`group inline-flex h-7 shrink-0 items-center rounded-lg border text-xs whitespace-nowrap transition-all tabular-nums ${
+              active
+                ? "border-[var(--theme-accent-border)] bg-[var(--theme-accent-soft)] font-semibold text-[var(--theme-text)] shadow-[0_1px_2px_rgba(0,0,0,0.04)]"
+                : "border-transparent text-[var(--theme-text-secondary)] hover:bg-[var(--theme-surface-elevated)] hover:text-[var(--theme-text)]"
+            }`}
+          >
+            <button
+              type="button"
+              aria-pressed={active}
+              onClick={() => onSelectSource(src.id)}
+              onDoubleClick={() => startEdit(src)}
+              className="inline-flex h-full cursor-pointer items-center gap-1.5 pl-2 pr-1.5"
+            >
+              <span className={`size-1.5 shrink-0 rounded-full ${active ? "bg-[var(--theme-accent)]" : isClaudePool ? "bg-[#D97757]/75" : "bg-[var(--theme-border-strong)]"}`} />
+              {isClaudePool ? (
+                <ClaudeMark />
+              ) : src.kind === "t3" ? (
+                <Layers className="size-3.5 shrink-0 text-[var(--theme-text-muted)]" strokeWidth={active ? 2.25 : 1.75} />
+              ) : src.kind === "pi" ? (
+                <Terminal className="size-3.5 shrink-0 text-[var(--theme-text-muted)]" strokeWidth={active ? 2.25 : 1.75} />
+              ) : (
+                <Monitor className="size-3.5 shrink-0 text-[var(--theme-text-muted)]" strokeWidth={active ? 2.25 : 1.75} />
+              )}
+              <span className="max-w-[136px] truncate">{displayLabel}</span>
+              {showEmail && emailDistinct && src.accountEmail && (
+                <span className="max-w-[160px] truncate font-mono text-[10.5px] font-normal text-[var(--theme-text-muted)]">
+                  {src.accountEmail}
+                </span>
+              )}
+              <span className="font-mono text-[11px] font-medium text-[var(--theme-text)]">
+                {formatUsd(src.estimatedCostUsd)}
+              </span>
+              {(gQuota || cQuota) && (
+                <span className="inline-flex shrink-0 items-center gap-1.5 border-l border-[var(--theme-border)] pl-1.5">
+                  {gQuota && <InlineQuotaBadge provider="google" badge={gQuota} />}
+                  {cQuota && <InlineQuotaBadge provider="claude" badge={cQuota} />}
+                </span>
+              )}
+              {tpQuota && (
+                <span className="inline-flex shrink-0 items-center border-l border-[var(--theme-border)] pl-1.5 font-mono text-[10.5px] tabular-nums">
+                  <span
+                    className={`font-medium ${
+                      tpQuota.limitReached
+                        ? "text-rose-600 dark:text-rose-400"
+                        : quotaToneText(tpQuota.remainingPct)
+                    }`}
+                  >
+                    {tpQuota.limitReached
+                      ? tpQuota.limitReason === "429"
+                        ? "429上限"
+                        : "已达上限"
+                      : formatQuotaPct(tpQuota.remainingPct)}
+                  </span>
+                </span>
+              )}
+              {claudeQ && (
+                <span className="inline-flex shrink-0 items-center gap-1 border-l border-[var(--theme-border)] pl-1.5 font-mono text-[10.5px] tabular-nums">
+                  {claudeQ.allLimitHit ? (
+                    <span className="font-medium text-rose-600 dark:text-rose-400">触顶</span>
+                  ) : (
+                    <>
+                      <span className={`font-medium ${claudeQ.sessionRemainingPct !== null ? quotaToneText(claudeQ.sessionRemainingPct) : "text-[var(--theme-text-muted)]"}`}>
+                        5h {claudeQ.sessionRemainingPct !== null ? formatQuotaPct(claudeQ.sessionRemainingPct) : "--"}
+                      </span>
+                      <span className="opacity-35">·</span>
+                      <span className={`font-medium ${claudeQ.weekRemainingPct !== null ? quotaToneText(claudeQ.weekRemainingPct) : "text-[var(--theme-text-muted)]"}`}>
+                        7d {claudeQ.weekRemainingPct !== null ? formatQuotaPct(claudeQ.weekRemainingPct) : "--"}
+                      </span>
+                    </>
+                  )}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              aria-label={`修改 ${displayLabel} 名称`}
+              title="自定义名称（清空恢复默认）"
+              onClick={() => startEdit(src)}
+              className={`mr-1 inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded text-[var(--theme-text-muted)] transition-opacity hover:bg-[var(--theme-surface)] hover:text-[var(--theme-text)] ${
+                active ? "opacity-65 hover:opacity-100" : "opacity-0 group-hover:opacity-75 hover:!opacity-100"
+              }`}
+            >
+              <Pencil className="size-2.5" />
+            </button>
+          </div>
+        </TooltipTrigger>
+        <TooltipContent className="space-y-1 p-2.5 text-[11px] tabular-nums">
+          <div className="flex items-center justify-between gap-4 font-semibold">
+            <span>{displayLabel}</span>
+            <span className="font-mono text-[10px] opacity-75">{kindLabel}</span>
+          </div>
+          {customAlias && customAlias !== src.label && (
+            <div className="text-[10px] opacity-70">默认名：{src.label}</div>
+          )}
+          {tooltipEmail && (
+            <div className="font-mono text-[10.5px] opacity-85">{tooltipEmail}</div>
+          )}
+          <div className="font-mono">
+            {formatUsd(src.estimatedCostUsd)} · {formatTokens(src.totalTokens)} · 今日{" "}
+            {formatUsd(src.todayEstimatedCostUsd)}
+          </div>
+          <div className="text-[10.5px] opacity-85">
+            缓存命中 {formatPercent(src.cacheHitRate)} · {src.callCount.toLocaleString("en-US")} 轮调用
+          </div>
+          {(gQuota || cQuota) && (
+            <div className="space-y-0.5 border-t border-white/15 pt-1 font-mono text-[10px] opacity-90">
+              {gQuota && <div>{formatQuotaTooltipLine("Gemini 7d", gQuota)}</div>}
+              {cQuota && <div>{formatQuotaTooltipLine("Claude 7d", cQuota)}</div>}
+            </div>
+          )}
+          {src.kind === "pi" && (
+            <div className="space-y-0.5 border-t border-white/15 pt-1 text-[10px] opacity-90">
+              {tpQuota ? (
+                <>
+                  <div className="font-mono">
+                    三方池 {formatThirdPartyWindowLabel(tpQuota.windowStart, tpQuota.windowEnd)}（{tpQuota.tier ?? (tpQuota.capUsd <= 100 ? "5x" : "20x")}）：{formatUsd(tpQuota.usedUsd)} / {formatUsd(tpQuota.capUsd)}
+                    {tpQuota.limitReached
+                      ? `（${tpQuota.limitReason === "429" ? "429 触发上限" : "已达上限"}）`
+                      : `（余 ${formatQuotaPct(tpQuota.remainingPct)}）`}
+                  </div>
+                  {tpQuota.rateLimit429Count > 0 && (
+                    <div className="font-mono text-rose-300">
+                      429 限流报错 {tpQuota.rateLimit429Count} 次
+                      {tpQuota.lastRateLimit429At ? ` · 最近 ${formatDateTime(tpQuota.lastRateLimit429At).slice(0, 11)}` : ""}
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div className="opacity-85">独立固定周期池（不计入 Antigravity 周配额）</div>
+              )}
+            </div>
+          )}
+          {isClaudePool && (
+            <div className="space-y-0.5 border-t border-white/15 pt-1 font-mono text-[10px] opacity-90">
+              {claudeQ?.accounts?.length ? (
+                claudeQ.accounts.map((acc) => (
+                  <div key={acc.host}>
+                    {acc.label}：5h 余 {acc.sessionRemainingPct !== null ? formatQuotaPct(acc.sessionRemainingPct) : "--"} · 7d 余 {acc.weekRemainingPct !== null ? formatQuotaPct(acc.weekRemainingPct) : "--"}
+                    {acc.weekResetsAt ? `（重置 ${formatDateTime(acc.weekResetsAt).slice(0, 11)}）` : ""}
+                  </div>
+                ))
+              ) : (
+                <div>独立 Claude 订阅池（等待限额同步）</div>
+              )}
+              <div className="font-sans opacity-75">不计入上方“全部”总账，与 Gemini 池彻底隔离</div>
+            </div>
+          )}
+          <div className="border-t border-white/15 pt-1 text-[10px] opacity-70">点铅笔或双击可自定义名称</div>
+        </TooltipContent>
+      </Tooltip>
+    );
+  };
 
   return (
     <div className="space-y-1.5">
       <section
         aria-label="多账号数据源切换"
-        className="theme-account-rail flex flex-nowrap items-center justify-between gap-1.5 rounded-xl border px-1.5 py-1"
+        className="theme-account-rail flex flex-col gap-1 rounded-xl border px-1.5 py-1 sm:flex-row sm:items-center sm:justify-between sm:gap-1.5"
       >
-      <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-        {/* 全部账号汇总切换项 */}
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <button
-              type="button"
-              aria-pressed={isAllActive}
-              onClick={() => onSelectSource("all")}
-              className={`inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border px-2 text-xs whitespace-nowrap transition-all tabular-nums ${
-                isAllActive
-                  ? "border-[var(--theme-accent-border)] bg-[var(--theme-accent-soft)] font-semibold text-[var(--theme-text)] shadow-[0_1px_2px_rgba(0,0,0,0.04)]"
-                  : "border-transparent text-[var(--theme-text-secondary)] hover:bg-[var(--theme-surface-elevated)] hover:text-[var(--theme-text)]"
-              }`}
-            >
-              <span className={`size-1.5 shrink-0 rounded-full ${isAllActive ? "bg-[var(--theme-accent)]" : "bg-[var(--theme-border-strong)]"}`} />
-              <Users className="size-3.5 shrink-0 text-[var(--theme-text-muted)]" />
-              <span>全部</span>
-              {!isAllActive && (
-                <span className="font-mono text-[11px] font-medium text-[var(--theme-text-secondary)]">
-                  {formatUsd(allCostUsd)}
-                </span>
-              )}
-            </button>
-          </TooltipTrigger>
-          <TooltipContent className="space-y-1 p-2.5 text-[11px] tabular-nums">
-            <div className="font-semibold">全部账号汇总（{sources.length} 个本地数据源）</div>
-            <div className="font-mono">
-              总计 {formatUsd(allCostUsd)} · {formatTokens(allTokens)} · {allCalls.toLocaleString("en-US")} 轮
-            </div>
-            <div className="text-[10.5px] opacity-80">
-              今日 {formatUsd(allTodayCostUsd)}
-              {hasMergedAccount ? " · 同账号 T3 与原生目录已自动归并" : ""}
-            </div>
-          </TooltipContent>
-        </Tooltip>
-
-        <span className="mx-0.5 h-3.5 w-px shrink-0 bg-[var(--theme-border)]" />
-
-        {/* 各独立账号切换项（全尺寸强制单行横排，支持自定义别名与开闭眼邮箱隐私切换） */}
-        {sources.map((src) => {
-          const active = activeSource === src.id;
-          const isEditing = editingId === src.id;
-          const customAlias = aliases[src.id];
-          const compactDefaultLabel = src.kind === "pi" ? src.label.replace(/\s*·\s*Google AI Ultra\b/i, " Ultra") : src.label;
-          const rawDisplayLabel = customAlias || compactDefaultLabel;
-          const displayLabel = showEmail ? rawDisplayLabel : maskEmailInLabel(rawDisplayLabel, src.accountEmail);
-          const isMergedT3Native = Boolean(
-            src.mergedKinds?.includes("t3") && src.mergedKinds?.includes("native")
-          );
-          const kindLabel = isMergedT3Native
-            ? "T3+原生"
-            : src.kind === "t3"
-              ? "T3"
-              : src.kind === "native"
-                ? "原生"
-                : src.kind === "pi"
-                  ? src.id.includes("opencode")
-                    ? "OpenCode"
-                    : src.id.includes(":omp")
-                      ? "omp"
-                      : "Pi"
-                  : "目录";
-          const gQuota = src.weeklyQuota?.gemini;
-          const cQuota = src.weeklyQuota?.claude;
-          const tpQuota = src.kind === "pi" ? src.thirdPartyQuota : undefined;
-          const emailDistinct = Boolean(src.accountEmail && !displayLabel.toLowerCase().includes(src.accountEmail.toLowerCase()));
-          const tooltipEmail = src.accountEmail ? (showEmail ? src.accountEmail : maskAccountEmail(src.accountEmail)) : "";
-
-          if (isEditing) {
-            return (
-              <div
-                key={src.id}
-                className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-[var(--theme-accent-border)] bg-[var(--theme-surface)] px-1.5 text-xs"
-              >
-                <input
-                  type="text"
-                  autoFocus
-                  maxLength={24}
-                  value={draftName}
-                  placeholder={src.label}
-                  aria-label={`自定义 ${src.label} 名称`}
-                  onFocus={(e) => e.currentTarget.select()}
-                  onChange={(e) => setDraftName(e.target.value)}
-                  onBlur={() => commitAlias(src.id)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") commitAlias(src.id);
-                    else if (e.key === "Escape") setEditingId(null);
-                  }}
-                  className="h-5 w-24 bg-transparent text-xs text-[var(--theme-text)] outline-none placeholder:text-[var(--theme-text-muted)]"
-                />
-                <button
-                  type="button"
-                  aria-label="保存自定义名称"
-                  onMouseDown={(e) => { e.preventDefault(); commitAlias(src.id); }}
-                  className="inline-flex size-4 cursor-pointer items-center justify-center rounded text-[var(--theme-accent)] hover:bg-[var(--theme-accent-soft)]"
-                >
-                  <Check className="size-3" />
-                </button>
-              </div>
-            );
-          }
-
-          return (
-            <Tooltip key={src.id}>
-              <TooltipTrigger asChild>
-                <div
-                  className={`group inline-flex h-7 shrink-0 items-center rounded-lg border text-xs whitespace-nowrap transition-all tabular-nums ${
-                    active
-                      ? "border-[var(--theme-accent-border)] bg-[var(--theme-accent-soft)] font-semibold text-[var(--theme-text)] shadow-[0_1px_2px_rgba(0,0,0,0.04)]"
-                      : "border-transparent text-[var(--theme-text-secondary)] hover:bg-[var(--theme-surface-elevated)] hover:text-[var(--theme-text)]"
-                  }`}
-                >
-                  <button
-                    type="button"
-                    aria-pressed={active}
-                    onClick={() => onSelectSource(src.id)}
-                    onDoubleClick={() => startEdit(src)}
-                    className="inline-flex h-full cursor-pointer items-center gap-1.5 pl-2 pr-1.5"
-                  >
-                    <span className={`size-1.5 shrink-0 rounded-full ${active ? "bg-[var(--theme-accent)]" : "bg-[var(--theme-border-strong)]"}`} />
-                    {src.kind === "t3" ? (
-                      <Layers className="size-3.5 shrink-0 text-[var(--theme-text-muted)]" />
-                    ) : src.kind === "pi" ? (
-                      <Terminal className="size-3.5 shrink-0 text-[var(--theme-text-muted)]" />
-                    ) : (
-                      <Monitor className="size-3.5 shrink-0 text-[var(--theme-text-muted)]" />
-                    )}
-                    <span className="max-w-[136px] truncate">{displayLabel}</span>
-                    {showEmail && emailDistinct && src.accountEmail && (
-                      <span className="max-w-[160px] truncate font-mono text-[10.5px] font-normal text-[var(--theme-text-muted)]">
-                        {src.accountEmail}
-                      </span>
-                    )}
-                    <span className="font-mono text-[11px] font-medium text-[var(--theme-text)]">
-                      {formatUsd(src.estimatedCostUsd)}
-                    </span>
-                    {(gQuota || cQuota) && (
-                      <span className="inline-flex shrink-0 items-center gap-1.5 border-l border-[var(--theme-border)] pl-1.5">
-                        {gQuota && <InlineQuotaBadge provider="google" badge={gQuota} />}
-                        {cQuota && <InlineQuotaBadge provider="claude" badge={cQuota} />}
-                      </span>
-                    )}
-                    {tpQuota && (
-                      <span className="inline-flex shrink-0 items-center border-l border-[var(--theme-border)] pl-1.5 font-mono text-[10.5px] tabular-nums">
-                        <span
-                          className={`font-medium ${
-                            tpQuota.limitReached
-                              ? "text-rose-600 dark:text-rose-400"
-                              : quotaToneText(tpQuota.remainingPct)
-                          }`}
-                        >
-                          {tpQuota.limitReached
-                            ? tpQuota.limitReason === "429"
-                              ? "429上限"
-                              : "已达上限"
-                            : formatQuotaPct(tpQuota.remainingPct)}
-                        </span>
-                      </span>
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={`修改 ${displayLabel} 名称`}
-                    title="自定义名称（清空恢复默认）"
-                    onClick={() => startEdit(src)}
-                    className={`mr-1 inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded text-[var(--theme-text-muted)] transition-opacity hover:bg-[var(--theme-surface)] hover:text-[var(--theme-text)] ${
-                      active ? "opacity-65 hover:opacity-100" : "opacity-0 group-hover:opacity-75 hover:!opacity-100"
-                    }`}
-                  >
-                    <Pencil className="size-2.5" />
-                  </button>
-                </div>
-              </TooltipTrigger>
-              <TooltipContent className="space-y-1 p-2.5 text-[11px] tabular-nums">
-                <div className="flex items-center justify-between gap-4 font-semibold">
-                  <span>{displayLabel}</span>
-                  <span className="font-mono text-[10px] opacity-75">{kindLabel}</span>
-                </div>
-                {customAlias && customAlias !== src.label && (
-                  <div className="text-[10px] opacity-70">默认名：{src.label}</div>
-                )}
-                {tooltipEmail && (
-                  <div className="font-mono text-[10.5px] opacity-85">{tooltipEmail}</div>
-                )}
-                <div className="font-mono">
-                  {formatUsd(src.estimatedCostUsd)} · {formatTokens(src.totalTokens)} · 今日{" "}
-                  {formatUsd(src.todayEstimatedCostUsd)}
-                </div>
-                <div className="text-[10.5px] opacity-85">
-                  缓存命中 {formatPercent(src.cacheHitRate)} · {src.callCount.toLocaleString("en-US")} 轮调用
-                </div>
-                {(gQuota || cQuota) && (
-                  <div className="space-y-0.5 border-t border-white/15 pt-1 font-mono text-[10px] opacity-90">
-                    {gQuota && <div>{formatQuotaTooltipLine("Gemini 7d", gQuota)}</div>}
-                    {cQuota && <div>{formatQuotaTooltipLine("Claude 7d", cQuota)}</div>}
-                  </div>
-                )}
-                {src.kind === "pi" && (
-                  <div className="space-y-0.5 border-t border-white/15 pt-1 text-[10px] opacity-90">
-                    {tpQuota ? (
-                      <>
-                        <div className="font-mono">
-                          三方池 {formatThirdPartyWindowLabel(tpQuota.windowStart, tpQuota.windowEnd)}（{tpQuota.tier ?? (tpQuota.capUsd <= 100 ? "5x" : "20x")}）：{formatUsd(tpQuota.usedUsd)} / {formatUsd(tpQuota.capUsd)}
-                          {tpQuota.limitReached
-                            ? `（${tpQuota.limitReason === "429" ? "429 触发上限" : "已达上限"}）`
-                            : `（余 ${formatQuotaPct(tpQuota.remainingPct)}）`}
-                        </div>
-                        {tpQuota.rateLimit429Count > 0 && (
-                          <div className="font-mono text-rose-300">
-                            429 限流报错 {tpQuota.rateLimit429Count} 次
-                            {tpQuota.lastRateLimit429At ? ` · 最近 ${formatDateTime(tpQuota.lastRateLimit429At).slice(0, 11)}` : ""}
-                          </div>
-                        )}
-                      </>
-                    ) : (
-                      <div className="opacity-85">独立固定周期池（不计入 Antigravity 周配额）</div>
-                    )}
-                  </div>
-                )}
-                <div className="border-t border-white/15 pt-1 text-[10px] opacity-70">点铅笔或双击可自定义名称</div>
-              </TooltipContent>
-            </Tooltip>
-          );
-        })}
-      </div>
-
-      {hasAnyEmail && (
-        <div className="flex shrink-0 items-center">
+        <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+          {/* 全部账号汇总切换项（仅汇总 Antigravity / Pi 池，严格不含独立 Claude 池） */}
           <Tooltip>
             <TooltipTrigger asChild>
               <button
                 type="button"
-                aria-pressed={showEmail}
-                aria-label={showEmail ? "隐藏并打码邮箱" : "显示完整邮箱"}
-                onClick={toggleShowEmail}
-                className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-transparent text-[var(--theme-text-muted)] transition-colors hover:border-[var(--theme-border)] hover:bg-[var(--theme-surface-elevated)] hover:text-[var(--theme-text)]"
+                aria-pressed={isAllActive}
+                onClick={() => onSelectSource("all")}
+                className={`inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border px-2 text-xs whitespace-nowrap transition-all tabular-nums ${
+                  isAllActive
+                    ? "border-[var(--theme-accent-border)] bg-[var(--theme-accent-soft)] font-semibold text-[var(--theme-text)] shadow-[0_1px_2px_rgba(0,0,0,0.04)]"
+                    : "border-transparent text-[var(--theme-text-secondary)] hover:bg-[var(--theme-surface-elevated)] hover:text-[var(--theme-text)]"
+                }`}
               >
-                {showEmail ? <Eye className="size-3.5" /> : <EyeOff className="size-3.5" />}
+                <span className={`size-1.5 shrink-0 rounded-full ${isAllActive ? "bg-[var(--theme-accent)]" : "bg-[var(--theme-border-strong)]"}`} />
+                <Users className="size-3.5 shrink-0 text-[var(--theme-text-muted)]" strokeWidth={isAllActive ? 2.25 : 1.75} />
+                <span>全部</span>
+                {!isAllActive && (
+                  <span className="font-mono text-[11px] font-medium text-[var(--theme-text-secondary)]">
+                    {formatUsd(allCostUsd)}
+                  </span>
+                )}
               </button>
             </TooltipTrigger>
-            <TooltipContent className="text-[11px]">
-              {showEmail ? "点击隐藏并打码邮箱" : "点击显示完整邮箱"}
+            <TooltipContent className="space-y-1 p-2.5 text-[11px] tabular-nums">
+              <div className="font-semibold">
+                全部账号汇总（{mainSources.length} 个数据源{claudeSources.length > 0 ? " · 不含独立 Claude 池" : ""}）
+              </div>
+              <div className="font-mono">
+                总计 {formatUsd(allCostUsd)} · {formatTokens(allTokens)} · {allCalls.toLocaleString("en-US")} 轮
+              </div>
+              <div className="text-[10.5px] opacity-80">
+                今日 {formatUsd(allTodayCostUsd)}
+                {hasMergedAccount ? " · 同账号 T3 与原生目录已自动归并" : ""}
+              </div>
             </TooltipContent>
           </Tooltip>
+
+          <span className="mx-0.5 h-3.5 w-px shrink-0 bg-[var(--theme-border)]" />
+
+          {mainSources.map(renderSourcePill)}
         </div>
-      )}
+
+        {(claudeSources.length > 0 || hasAnyEmail) && (
+          <div className="flex shrink-0 items-center justify-between gap-1 border-t border-[var(--theme-border)]/70 pt-1 sm:border-t-0 sm:border-l sm:border-[var(--theme-border-strong)]/60 sm:pt-0 sm:pl-1.5">
+            {claudeSources.length > 0 && (
+              <div className="flex min-w-0 items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                {claudeSources.map(renderSourcePill)}
+              </div>
+            )}
+            {hasAnyEmail && (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button
+                    type="button"
+                    aria-pressed={showEmail}
+                    aria-label={showEmail ? "隐藏并打码邮箱" : "显示完整邮箱"}
+                    onClick={toggleShowEmail}
+                    className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-transparent text-[var(--theme-text-muted)] transition-colors hover:border-[var(--theme-border)] hover:bg-[var(--theme-surface-elevated)] hover:text-[var(--theme-text)]"
+                  >
+                    {showEmail ? <Eye className="size-3.5" /> : <EyeOff className="size-3.5" />}
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent className="text-[11px]">
+                  {showEmail ? "点击隐藏并打码邮箱" : "点击显示完整邮箱"}
+                </TooltipContent>
+              </Tooltip>
+            )}
+          </div>
+        )}
       </section>
       {hasPeers && renderPeerRow()}
     </div>

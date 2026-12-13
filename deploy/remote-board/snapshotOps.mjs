@@ -1,11 +1,12 @@
 /**
- * Input: Node 22 内置 crypto/fs/path/zlib、./modelPools.mjs、主快照视图对象、增量补丁 payload、副机账本状态、筛选参数与目标会话 ID。
- * Output: 导出 formatBeijingTime、applyViewPatch、applyDeltaSnapshot、applySyncLabel、stampFullViewRevs、parseSealedWindowBounds、resolveSummaryViewKey、getPeerConvIndex、buildPeerScopedViewShell、finalizePeerScopedView、filterSummaryInMemory、slimSummaryForWire、optimizeAppHtml、extractEntryAssetUrls、sendCompressedHtml、overlayLiveCalibrations、buildRemotePeerSyncStatuses 与 buildSyntheticConversationDetail。
- * Pos: 远程只读镜像的纯函数快照增量合并、单视图指纹、副机步时间戳预索引、单副机视图壳构造、内存筛选、轻量 HTML 压缩直出、实时周校准叠加、副机健康状态汇总与合成详情模块（deploy/remote-board/snapshotOps.mjs）。
+ * Input: Node 22 内置 crypto/fs/path/zlib、./modelPools.mjs、./claudePool.mjs、主快照视图对象、增量补丁 payload、副机账本状态、筛选参数与目标会话 ID。
+ * Output: 导出 formatBeijingTime、applyViewPatch、applyDeltaSnapshot、applySyncLabel、stampFullViewRevs、parseSealedWindowBounds、resolveSummaryViewKey、getPeerConvIndex、buildEmptyPeerViewShell、buildPeerCyclesAndActive、buildPeerScopedViewShell、finalizePeerScopedView、filterSummaryInMemory、slimSummaryForWire、optimizeAppHtml、extractEntryAssetUrls、sendCompressedHtml、overlayLiveCalibrations、buildRemotePeerSyncStatuses 与 buildSyntheticConversationDetail。
+ * Pos: 远程只读镜像的纯函数快照增量合并、单视图指纹、副机步时间戳预索引、副机/独立 Claude 池视图壳构造、内存筛选、轻量 HTML 压缩直出、实时周校准叠加、副机健康状态汇总（隔离独立 Claude 池）与合成详情模块（deploy/remote-board/snapshotOps.mjs）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import crypto from "node:crypto";
 import zlib from "node:zlib";
+import { isClaudeOnlyPeer, isClaudePeerAcc, isClaudeSourceId } from "./claudePool.mjs";
 import { matchesModelQuery } from "./modelPools.mjs";
 
 const SEALED_WINDOW_RE = /^window:(\d+):(\d+)$/;
@@ -79,6 +80,54 @@ export function getPeerConvIndex(conv) {
   const idx = { minTs, maxTs, steps };
   peerConvIndexCache.set(conv, idx);
   return idx;
+}
+
+const SEVEN_DAYS_MS = 7 * 86_400_000;
+
+/** 为副机独有账号或独立 Claude 池构造空视图壳，剥离主机周期重置与 Antigravity 配额信息，支持显式 requestedCycle。 */
+export function buildEmptyPeerViewShell(templateView, allSources, syncLabel, requestedCycle = "", activeSource = "") {
+  const tplQw = templateView?.quotaWindow, mode = (requestedCycle || "").trim() || String(tplQw?.mode || "all").trim();
+  const winMatch = /^window:(\d+):(\d+)$/.exec(mode), reqStart = winMatch ? Number(winMatch[1]) : NaN, reqEnd = winMatch ? Number(winMatch[2]) : NaN;
+  const hasExplicitWin = Number.isFinite(reqStart) && Number.isFinite(reqEnd) && reqEnd > reqStart;
+  const keepCal = !hasExplicitWin && (mode === "today" || mode.startsWith("window:"));
+  const out = {
+    ...templateView, ...(activeSource ? { activeSource } : {}), health: { ...(templateView?.health || {}), dataDir: syncLabel },
+    ...(tplQw ? { quotaWindow: { ...tplQw, mode, windowStart: hasExplicitWin ? new Date(reqStart).toISOString() : (keepCal ? tplQw.windowStart || "" : ""), windowEnd: hasExplicitWin ? new Date(reqEnd).toISOString() : (keepCal ? tplQw.windowEnd || "" : ""), hasWindow: hasExplicitWin ? true : (keepCal ? Boolean(tplQw.hasWindow) : false), isIdleReset: hasExplicitWin ? false : (keepCal ? Boolean(tplQw.isIdleReset) : true), resetsInMs: 0, active5hTokens: 0, active5hResetsAt: "", active7dTokens: 0, active7dResetsAt: "", available7dCycles: [] } } : {}),
+    totals: { conversationCount: 0, subagentCount: 0, callCount: 0, inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, thinkingTokens: 0, responseTokens: 0, totalTokens: 0, localTotalTokens: 0, peerTotalTokens: 0, cacheHitRate: 0, avgLatencyMs: 0, avgTtftMs: 0, avgOutputTps: 0, avgStreamingTps: 0, estimatedCostUsd: 0, cacheSavedUsd: 0, todayTotalTokens: 0, todayEstimatedCostUsd: 0 },
+    callTimeline: [], dailyTrend: [], byModel: [], byWorkspace: [], conversations: [], availableWorkspaces: [], availableModels: [], sources: allSources || [],
+  };
+  delete out.liveQuota; delete out.prevCycleComparison; delete out.cacheTtl; delete out.thirdPartyQuota; delete out.claudeQuota; delete out.peerStatuses;
+  return out;
+}
+
+/** 计算副机独有账号的 7d 周期列表与当前活跃 7d Token 总量 */
+export function buildPeerCyclesAndActive(peerStepsForModel, liveResetMs, anchored7d, nowMs) {
+  const cur7dWin = Number.isFinite(liveResetMs) ? { start: liveResetMs - SEVEN_DAYS_MS, end: liveResetMs } : anchored7d.active;
+  let cur7dTok = 0;
+  if (cur7dWin) for (const s of peerStepsForModel) if (s.ts >= cur7dWin.start && s.ts < cur7dWin.end) cur7dTok += s.tok;
+  const rows = [];
+  if (Number.isFinite(liveResetMs)) {
+    const minTs = peerStepsForModel.length > 0 ? peerStepsForModel[0].ts : liveResetMs - SEVEN_DAYS_MS;
+    for (let i = 0; i < 8; i++) {
+      const end = liveResetMs - i * SEVEN_DAYS_MS, start = end - SEVEN_DAYS_MS;
+      let tok = 0;
+      for (const s of peerStepsForModel) if (s.ts >= start && s.ts < end) tok += s.tok;
+      if (i === 0 || tok > 0) rows.push({ key: i === 0 ? "7d" : `window:${start}:${end}`, startMs: start, endMs: end, totalTokens: tok, isCurrent: i === 0 });
+      if (start <= minTs) break;
+    }
+  } else {
+    for (let i = anchored7d.cycles.length - 1; i >= 0; i--) {
+      const w = anchored7d.cycles[i];
+      let tok = 0;
+      for (const s of peerStepsForModel) if (s.ts >= w.start && s.ts < w.end) tok += s.tok;
+      const isCurrent = Boolean(anchored7d.active && w.start === anchored7d.active.start && w.end === anchored7d.active.end);
+      if (tok > 0 || isCurrent) rows.push({ key: isCurrent ? "7d" : `window:${w.start}:${w.end}`, startMs: w.start, endMs: w.end, totalTokens: tok, isCurrent });
+    }
+    if (!anchored7d.active && rows.length > 0) {
+      rows.unshift({ key: "7d", startMs: nowMs, endMs: nowMs + SEVEN_DAYS_MS, totalTokens: 0, isCurrent: true });
+    }
+  }
+  return { rows, cur7dTok, cur7dEndIso: Number.isFinite(liveResetMs) ? new Date(liveResetMs).toISOString() : (anchored7d.active ? new Date(anchored7d.active.end).toISOString() : "") };
 }
 
 /** 构造单台副机独立视角空壳：保留宿主权威周期边界、可用模型池与全机成就累计，清零统计数组等待单副机账本直合 */
@@ -416,6 +465,7 @@ export function buildRemotePeerSyncStatuses(peerState, nowMs = Date.now(), scope
   const peers = peerState?.peers && typeof peerState.peers === "object" ? Object.values(peerState.peers) : [];
   if (peers.length === 0) return [];
   const sourceParam = scope ? String(scope.sourceParam || "all").trim() || "all" : "";
+  if (isClaudeSourceId(sourceParam)) return [];
   const modelQuery = scope ? String(scope.modelQuery || "").trim() : "";
   const keyToSource = new Map();
   const sourceById = new Map();
@@ -447,7 +497,7 @@ export function buildRemotePeerSyncStatuses(peerState, nowMs = Date.now(), scope
   }
   const out = [];
   for (const p of peers) {
-    if (!p || typeof p !== "object" || !Array.isArray(p.accounts)) continue;
+    if (!p || typeof p !== "object" || !Array.isArray(p.accounts) || isClaudeOnlyPeer(p)) continue;
     const peerId = String(p.peerId || "").trim() || "peer";
     const syncedAt = typeof p.syncedAt === "string" ? p.syncedAt : "";
     const syncedMs = Date.parse(syncedAt);
@@ -468,6 +518,7 @@ export function buildRemotePeerSyncStatuses(peerState, nowMs = Date.now(), scope
     } else {
       const matchedIds = new Set(mergedIdsByPeer.get(peerId) || []);
       for (const acc of p.accounts) {
+        if (isClaudePeerAcc(acc)) continue;
         if (Number.isFinite(Number(acc?.lifetimeTotalTokens)) && Number(acc?.lifetimeTotalTokens) > 0) hasLifetimeBaseline = true;
         if (!Array.isArray(acc?.conversations) || acc.conversations.length === 0) continue;
         const targetId = resolvePeerAccTargetId(acc, peerId, keyToSource, sourceById);
@@ -574,7 +625,7 @@ export function sendCompressedHtml(res, status, html, extraHeaders = {}, req = n
 /** 将当前 7d 实时官方 liveQuota 叠加到远程只读校准表（仅当采样时间更新且未越出窗口，防止远程 GET /api/calibrations 返回多日前旧周剩） */
 export function overlayLiveCalibrations(baseEntries, snap, peerState, sourceParam = "all") {
   const out = { ...(baseEntries && typeof baseEntries === "object" ? baseEntries : {}) };
-  if (!snap?.summaries) return out;
+  if (!snap?.summaries || isClaudeSourceId(sourceParam)) return out;
   const allowAllSource = sourceParam !== "all" || (Array.isArray(snap.sources) && snap.sources.length <= 1);
   if (!allowAllSource) return out;
   const peers = peerState?.peers && typeof peerState.peers === "object" ? Object.values(peerState.peers) : [];
@@ -589,6 +640,7 @@ export function overlayLiveCalibrations(baseEntries, snap, peerState, sourcePara
     let bestMs = bestLive ? Date.parse(bestLive.updatedAt || "") : NaN;
     for (const p of peers) {
       for (const acc of p?.accounts || []) {
+        if (isClaudePeerAcc(acc)) continue;
         const lq = acc?.liveQuota?.[poolKey];
         if (!lq) continue;
         const ms = Date.parse(lq.updatedAt || "");

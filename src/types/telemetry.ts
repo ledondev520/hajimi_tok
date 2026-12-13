@@ -1,6 +1,6 @@
 /**
  * Input: 无外部运行时依赖，纯 TypeScript 领域契约定义。
- * Output: 导出 AntiGravity Token 遥测采集、单步记录、多维聚合、价格配置、家庭拼车配额分摊与服务接口类型。
+ * Output: 导出 AntiGravity Token 遥测采集、单步记录、多维聚合、价格配置、独立 Claude 订阅双窗限额、家庭拼车配额分摊与服务接口类型。
  * Pos: 前后端与 CLI 共享的唯一核心数据契约层（Single Source of Truth）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -293,8 +293,8 @@ export interface QuotaCycleInfo {
   available7dCycles?: QuotaCycleOption[]; // 全部可选的 7 天周周期列表（按时间倒序）
 }
 
-/** 本地数据源类型（原生 Antigravity / T3 Code 隔离账号实例 / Pi 独立会话源（~/.pi/agent/sessions JSONL）/ 自定义目录） */
-export type DataSourceKind = "native" | "t3" | "pi" | "custom";
+/** 本地与云端数据源类型（原生 Antigravity / T3 Code 隔离账号实例 / Pi 独立会话源 / 独立 Claude 订阅池 / 自定义目录） */
+export type DataSourceKind = "native" | "t3" | "pi" | "claude" | "custom";
 
 /** 单账号下单个配额池的 7d 周剩余摘要（供顶部多账号卡片直接展示） */
 export interface SourcePoolQuotaBadge {
@@ -324,6 +324,36 @@ export interface ThirdPartyQuotaStatus {
   windowEnd?: string; // 固定周期终点 ISO-8601（默认 2027-01-09T23:59:59.999Z）
 }
 
+/** 单台/单账号独立 Claude 订阅 5h + 7d 官方限额快照 */
+export interface ClaudeAccountQuotaSnapshot {
+  host: string; // 账号/机器短标识（如 A / B）
+  label: string; // 展示短名（如 A / B）
+  sessionUsedPct: number | null; // 5h 官方已用百分比（0 ~ 100）
+  sessionRemainingPct: number | null; // 5h 剩余百分比（0 ~ 100）
+  sessionResetsAt?: string; // 5h 预计重置时刻 ISO-8601
+  weekUsedPct: number | null; // 7d 官方已用百分比（0 ~ 100）
+  weekRemainingPct: number | null; // 7d 剩余百分比（0 ~ 100）
+  weekResetsAt?: string; // 7d 预计重置时刻 ISO-8601
+  limitHit?: "session" | "week" | null; // 当前限流触顶类型
+  limitResetsAt?: string; // 限流解除时刻 ISO-8601
+  source?: "claude-usage" | "ccusage-fallback"; // 采样来源（官方 CLI / 本地兜底）
+  updatedAt: string; // 采样时刻 ISO-8601
+}
+
+/** 合并后的独立 Claude 订阅池双窗口限额状态（A + B 统一展示，与 Antigravity / Gemini 池彻底隔离） */
+export interface ClaudePoolQuotaStatus {
+  sessionRemainingPct: number | null; // 合并 5h 剩余百分比（各有效账号均值）
+  weekRemainingPct: number | null; // 合并 7d 剩余百分比（各有效账号均值）
+  sessionUsedPct: number | null; // 合并 5h 已用百分比
+  weekUsedPct: number | null; // 合并 7d 已用百分比
+  anyLimitHit: boolean; // 任一账号处于触顶暂停态
+  allLimitHit: boolean; // 全部账号均已触顶暂停
+  earliestSessionResetAt?: string; // 最早 5h 重置时刻 ISO-8601
+  earliestWeekResetAt?: string; // 最早 7d 重置时刻 ISO-8601
+  updatedAt: string; // 最新一次上报时刻 ISO-8601
+  accounts: ClaudeAccountQuotaSnapshot[]; // 各组成账号 5h/7d 明细
+}
+
 /** 单个本地数据源（账号实例）汇总信息 */
 export interface DataSourceInfo {
   id: string; // 唯一数据源 ID（如 native、t3:antigravity）
@@ -347,6 +377,7 @@ export interface DataSourceInfo {
     claude?: SourcePoolQuotaBadge; // Claude 池当前 7d 周剩余摘要
   };
   thirdPartyQuota?: ThirdPartyQuotaStatus; // 第三方 Google AI Ultra 独立池上限与 429 状态（仅 kind="pi" 源返回）
+  claudeQuota?: ClaudePoolQuotaStatus; // 独立 Claude 订阅池 5h + 7d 双窗口限额状态（仅 kind="claude" 源返回）
 }
 
 /** 查询过滤参数 */
@@ -425,6 +456,7 @@ export interface DashboardSummaryPayload {
   cacheTtl?: CacheTtlSummary; // 当前筛选范围全局实测缓存 TTL 摘要与 6 档衰减曲线
   liveQuota?: Record<string, LivePoolQuotaSnapshot>; // 若本机装有 agy CLI 并接入 statusLine，返回各池实时官方周剩余
   thirdPartyQuota?: ThirdPartyQuotaStatus; // 当前聚焦第三方 Google AI Ultra 独立池时的上限与 429 状态
+  claudeQuota?: ClaudePoolQuotaStatus; // 当前聚焦独立 Claude 订阅池时的 5h + 7d 双窗口限额状态
   activeSource?: string; // 当前选中的数据源 ID（多源模式下为 "all" 或单账号 ID）
   sources?: DataSourceInfo[]; // 本机发现的全部数据源及各自消耗拆解（仅多源或显式启用时返回）
 }

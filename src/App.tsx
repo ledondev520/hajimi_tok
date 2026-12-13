@@ -1,6 +1,6 @@
 /**
  * Input: React 状态/副作用/记忆化钩子、@/types/telemetry 类型、@/lib/resilientFetch 抗瞬断请求原语、@/lib/summaryCache 历史持久缓存与下拉预热工具、@/components 业务组件、@/components/ui 基础组件与 lucide-react 图标。
- * Output: 导出 App 紧凑高密度版统计主界面与 buildModelShortcuts 动态模型家族快捷项生成器（含首屏秒开快照 ETag/304 无损复用与 index.html 内联早启动 fetch 并行提速；选中 Pi 独立池源时隐藏 Antigravity 周倒计时与周校准）。
+ * Output: 导出 App 紧凑高密度版统计主界面与 buildModelShortcuts 动态模型家族快捷项生成器（含首屏秒开快照 ETag/304 无损复用、独立 Claude 订阅池隔离视图与双窗限额底栏；选中 Pi/Claude 独立池源时隐藏 Antigravity 周倒计时、家庭车与周校准）。
  * Pos: 前端单页根组件，自动识别本机已用模型生成顶栏快捷切换并展示单行四卡与主会话折叠表。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -392,10 +392,17 @@ export function App() {
     return () => window.clearTimeout(t);
   }, [isCalendarRoute, hasSummary]);
 
-  // 1.3. 根据本机已扫描到的全部模型动态生成顶栏快捷切换按钮（新用 Sonnet 5.5 等会自动长出新按钮）
+  // 非 Antigravity 周配额池源（Pi 独立试点池或独立 Claude 订阅池）：隐藏周倒计时胶囊、KPI 周校准与日历 source 参数
+  const activeSourceMeta = summary?.sources?.find((s) => s.id === appliedSource);
+  const isClaudePoolSource = Boolean(activeSourceMeta?.kind === "claude" || appliedSource === "claude:pool" || appliedSource.startsWith("claude:"));
+  const isNonQuotaPoolSource = Boolean(isClaudePoolSource || activeSourceMeta?.kind === "pi" || appliedSource.startsWith("pi:") || appliedSource.includes(":pi:"));
+  const selectedIsIsolatedSource = selectedSource !== "all" && (selectedSource.startsWith("pi:") || selectedSource.includes(":pi:") || selectedSource.startsWith("claude:") || ["pi", "claude"].includes(summary?.sources?.find((s) => s.id === selectedSource)?.kind ?? ""));
+  const calendarUrl = selectedSource && selectedSource !== "all" && !selectedIsIsolatedSource ? `/calendar?source=${encodeURIComponent(selectedSource)}` : "/calendar";
+
+  // 1.3. 根据本机已扫描到的全部模型动态生成顶栏快捷切换按钮（独立 Claude 池仅展示 Claude 子模型族）
   const modelShortcuts = useMemo(
-    () => buildModelShortcuts(summary?.availableModels ?? []),
-    [summary?.availableModels]
+    () => buildModelShortcuts(summary?.availableModels ?? [], { claudeOnly: isClaudePoolSource }),
+    [summary?.availableModels, isClaudePoolSource]
   );
 
   // 1.4. 监听键盘数字快捷键 1~9，一键切换全部或任意已出现的模型统计面板
@@ -447,21 +454,17 @@ export function App() {
   }, []);
 
   const handleSelectSource = useCallback((nextSource: string) => {
+    const nextIsClaude = nextSource === "claude:pool" || nextSource.startsWith("claude:");
     setSelectedSource(nextSource);
     setSelectedPeer("");
     setSelectedWorkspace("");
+    setSelectedModel((prev) => (nextIsClaude ? (prev === "pool:gemini" || prev === "pool:claude" ? "" : prev) : (!prev || prev === "pool:claude" || prev === "pool:gemini" ? prev : "")));
   }, []);
 
   const handleSelectPeer = useCallback((nextPeer: string) => {
     setSelectedPeer(nextPeer);
     setSelectedWorkspace("");
   }, []);
-
-  // 非 Antigravity 周配额池源（Pi 独立试点池或远程合成 Pi 副机源）：隐藏周倒计时胶囊、KPI 周校准与日历 source 参数
-  const activeSourceMeta = summary?.sources?.find((s) => s.id === appliedSource);
-  const isNonQuotaPoolSource = Boolean(activeSourceMeta?.kind === "pi" || appliedSource.startsWith("pi:") || appliedSource.includes(":pi:"));
-  const selectedIsPiSource = selectedSource !== "all" && (selectedSource.startsWith("pi:") || selectedSource.includes(":pi:") || summary?.sources?.find((s) => s.id === selectedSource)?.kind === "pi");
-  const calendarUrl = selectedSource && selectedSource !== "all" && !selectedIsPiSource ? `/calendar?source=${encodeURIComponent(selectedSource)}` : "/calendar";
 
   if (isCalendarRoute) {
     return (
@@ -699,7 +702,7 @@ export function App() {
                   localTotalTokens={summary.totals.localTotalTokens}
                 />
               )}
-              <FamilyPoolSection family={family} />
+              {!isClaudePoolSource && <FamilyPoolSection family={family} />}
               <KpiCards
                 key={appliedSource || "all"}
                 activeSource={appliedSource}
@@ -716,6 +719,7 @@ export function App() {
                 quotaWindow={isNonQuotaPoolSource ? undefined : summary.quotaWindow}
                 liveQuota={isNonQuotaPoolSource ? undefined : (appliedModelShortcut.modelQuery ? summary.liveQuota?.[appliedModelShortcut.modelQuery] : undefined)}
                 thirdPartyQuota={isNonQuotaPoolSource ? summary.thirdPartyQuota : undefined}
+                claudeQuota={isClaudePoolSource ? summary.claudeQuota : undefined}
                 isWorkspaceFiltered={
                   Boolean(selectedWorkspace || appliedWorkspace || selectedPeer || appliedPeer) ||
                   selectedModel !== appliedModel ||
@@ -744,13 +748,15 @@ export function App() {
                   />
                 </div>
               </div>
-              <div id="chart-output-tps" className="scroll-mt-24">
-                <ModelCallChart
-                  variant="tps" nodes={summary.callTimeline} byModel={summary.byModel}
-                  totalCallCount={summary.totals.callCount} windowKey={chartWindow} onWindowKeyChange={setChartWindow}
-                  hoveredSeq={hoveredNodeSeq} onHoverSeq={handleHoverSeq} onSelectConversationId={setActiveConvId}
-                />
-              </div>
+              {(!isClaudePoolSource || summary.callTimeline.some((n) => n.outputTps > 0)) && (
+                <div id="chart-output-tps" className="scroll-mt-24">
+                  <ModelCallChart
+                    variant="tps" nodes={summary.callTimeline} byModel={summary.byModel}
+                    totalCallCount={summary.totals.callCount} windowKey={chartWindow} onWindowKeyChange={setChartWindow}
+                    hoveredSeq={hoveredNodeSeq} onHoverSeq={handleHoverSeq} onSelectConversationId={setActiveConvId}
+                  />
+                </div>
+              )}
               <div id="main-conversations" className="scroll-mt-24">
                 <ConversationExplorer
                   conversations={summary.conversations} selectedWorkspace={selectedWorkspace} onWorkspaceChange={setSelectedWorkspace}

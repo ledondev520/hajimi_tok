@@ -1,10 +1,11 @@
 /**
- * Input: Node 22 内置 crypto 模块、./peerStore.mjs 的 sanitizePeerId、./modelPools.mjs 的 matchesModelQuery、主快照与副机/成员账本。
+ * Input: Node 22 内置 crypto 模块、./peerStore.mjs 的 sanitizePeerId、./modelPools.mjs 的 matchesModelQuery、./claudePool.mjs 隔离守卫、主快照与副机/成员账本。
  * Output: 导出 generateMemberToken、sanitizeMemberId、defaultFamilyConfig、normalizeFamilyConfig、redactFamilyConfig、sanitizeMemberPeerPayload、resolvePeerMemberId、computeFamilyDashboard、buildMemberBudgetStatus 与 safeEqual/clampNum/toBjDayKey 辅助原语。
- * Pos: 家庭拼车共享配额池纯百分比平分与配置校验核心层（deploy/remote-board/familyCore.mjs），由远程与本地看板共享为唯一事实源；成员 peer 归属在多个前缀命中时取最长 id。
+ * Pos: 家庭拼车共享配额池纯百分比平分与配置校验核心层（deploy/remote-board/familyCore.mjs），由远程与本地看板共享为唯一事实源；自动隔离独立 Claude 订阅池。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import crypto from "node:crypto";
+import { isClaudeOnlyPeer, isClaudePeerAcc } from "./claudePool.mjs";
 import { matchesModelQuery } from "./modelPools.mjs";
 import { sanitizePeerId } from "./peerStore.mjs";
 
@@ -224,7 +225,9 @@ function resolveOfficialLiveQuota(snap, peerState, modelQuery, nowMs) {
 
   for (const v of Object.values(snap?.summaries || {})) consider(v?.liveQuota);
   for (const peer of Object.values(peerState?.peers || {})) {
-    for (const acc of peer?.accounts || []) consider(acc?.liveQuota);
+    for (const acc of peer?.accounts || []) {
+      if (!isClaudePeerAcc(acc)) consider(acc?.liveQuota);
+    }
   }
 
   const picked = Object.values(bestByPool);
@@ -326,7 +329,7 @@ export function computeFamilyDashboard({
   const peers = Object.values(peerState?.peers || {});
 
   for (const peer of peers) {
-    if (!peer || !Array.isArray(peer.accounts)) continue;
+    if (!peer || !Array.isArray(peer.accounts) || isClaudeOnlyPeer(peer)) continue;
     let mid = resolvePeerMemberId(peer.peerId, members);
     if (!mid && ownerMember && members.length === 1) mid = ownerMember.id;
     if (!mid || !memberBuckets.has(mid)) continue;
@@ -335,6 +338,7 @@ export function computeFamilyDashboard({
     const seenMs = Math.max(Date.parse(peer.receivedAt || "") || 0, Date.parse(peer.syncedAt || "") || 0);
     if (seenMs > bucket.lastSeenMs) bucket.lastSeenMs = seenMs;
     for (const acc of peer.accounts) {
+      if (isClaudePeerAcc(acc)) continue;
       for (const conv of acc?.conversations || []) {
         if (!conv?.conversationId) continue;
         if (!ownerMember || mid !== ownerMember.id) nonOwnerPeerConvIds.add(conv.conversationId);

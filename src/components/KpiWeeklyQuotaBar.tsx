@@ -1,12 +1,12 @@
 /**
- * Input: 周配额校准控制态、第三方池上限状态（ThirdPartyQuotaStatus）、反算满额结果、@/lib/format、@/lib/quotaForecast 环比格式化函数及 UI 基础组件。
- * Output: 导出 WowDeltaPill、KpiWeeklyQuotaBar、KpiThirdPartyQuotaBar（展示固定周期 12/10~01/09、由官方周满额反算直判的 20x/5x 上限与 429 触顶状态）及 formatThirdPartyWindowLabel。
+ * Input: 周配额校准控制态、第三方池上限状态（ThirdPartyQuotaStatus）、独立 Claude 双窗口限额状态（ClaudePoolQuotaStatus）、反算满额结果、@/lib/format、@/lib/quotaForecast 环比格式化函数及 UI 基础组件。
+ * Output: 导出 WowDeltaPill、KpiWeeklyQuotaBar、KpiThirdPartyQuotaBar、KpiClaudeQuotaBar（展示合并 Claude 池 5h+7d 双窗口剩余进度与各账号重置倒计时/触顶状态）及 formatThirdPartyWindowLabel。
  * Pos: KpiCards 配套子视图层（src/components/KpiWeeklyQuotaBar.tsx），承载周期环比徽标与单行配额底栏，保持 KpiCards 布局紧凑齐平。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { AlertTriangle, RefreshCw } from "lucide-react";
-import type { ThirdPartyQuotaStatus, WeeklyQuotaCalibration } from "@/types/telemetry";
-import { formatDateTime, formatTokens, formatUsd } from "@/lib/format";
+import type { ClaudePoolQuotaStatus, ThirdPartyQuotaStatus, WeeklyQuotaCalibration } from "@/types/telemetry";
+import { formatCycleCountdown, formatDateTime, formatTokens, formatUsd } from "@/lib/format";
 import { formatDeltaText } from "@/lib/quotaForecast";
 import { Input } from "@/components/ui/input";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -252,6 +252,151 @@ export function KpiThirdPartyQuotaBar({ quota }: { quota: ThirdPartyQuotaStatus 
           )}
         </TooltipContent>
       </Tooltip>
+    </div>
+  );
+}
+
+function fmtClaudePct(pct: number | null | undefined): string {
+  if (pct === null || pct === undefined || !Number.isFinite(pct)) return "--";
+  return `${Math.max(0, Math.min(100, pct)).toFixed(1).replace(/\.0$/, "")}%`;
+}
+
+function claudeToneText(remPct: number | null | undefined, limitHit?: boolean): string {
+  if (limitHit) return "text-rose-600 dark:text-rose-400";
+  if (remPct === null || remPct === undefined || !Number.isFinite(remPct)) return "text-[var(--theme-text-muted)]";
+  if (remPct >= 50) return "text-emerald-600 dark:text-emerald-400";
+  if (remPct >= 20) return "text-amber-600 dark:text-amber-400";
+  return "text-rose-600 dark:text-rose-400";
+}
+
+function claudeBarColor(remPct: number | null | undefined, limitHit?: boolean): string {
+  if (limitHit) return "bg-rose-500";
+  if (remPct === null || remPct === undefined || !Number.isFinite(remPct)) return "bg-[var(--theme-border-strong)]";
+  if (remPct >= 50) return "bg-emerald-500";
+  if (remPct >= 20) return "bg-amber-500";
+  return "bg-rose-500";
+}
+
+function fmtResetHint(iso?: string): string {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  const diff = ms - Date.now();
+  return diff > 0 ? `${formatCycleCountdown(diff)}后` : formatDateTime(iso).slice(0, 11);
+}
+
+/** 独立 Claude 订阅池（A + B 合并）官方 5h + 7d 双窗口剩余与重置底栏 */
+export function KpiClaudeQuotaBar({ quota }: { quota: ClaudePoolQuotaStatus }) {
+  const sRem = quota.sessionRemainingPct;
+  const wRem = quota.weekRemainingPct;
+  const sUsedW = sRem !== null ? Math.max(0, Math.min(100, 100 - sRem)) : 0;
+  const wUsedW = wRem !== null ? Math.max(0, Math.min(100, 100 - wRem)) : 0;
+  const sResetHint = fmtResetHint(quota.earliestSessionResetAt);
+  const wResetHint = fmtResetHint(quota.earliestWeekResetAt);
+
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-t border-[var(--theme-border)] bg-[var(--theme-surface)] px-3 py-2 text-[11px] tabular-nums sm:px-5">
+      <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+        <span className="inline-flex shrink-0 items-center gap-1 font-medium text-[var(--theme-text-secondary)]">
+          {quota.anyLimitHit && <AlertTriangle className="size-3 shrink-0 text-rose-500" />}
+          <span>Claude 池</span>
+        </span>
+
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span className="inline-flex cursor-default items-center gap-1.5 font-mono text-[10.5px] sm:text-[11px]">
+              <span className="text-[var(--theme-text-muted)]">5h</span>
+              <span className="hidden h-[3px] w-14 overflow-hidden rounded-full bg-[var(--theme-surface-muted)] sm:inline-block">
+                <span style={{ width: `${sUsedW}%` }} className={`block h-full rounded-full transition-all duration-300 ${claudeBarColor(sRem, quota.allLimitHit)}`} />
+              </span>
+              <span className={`font-medium ${claudeToneText(sRem, quota.allLimitHit)}`}>余 {fmtClaudePct(sRem)}</span>
+              {sResetHint && <span className="hidden text-[10px] text-[var(--theme-text-muted)] md:inline">({sResetHint})</span>}
+            </span>
+          </TooltipTrigger>
+          <TooltipContent className="space-y-1 p-2.5 text-[11px] tabular-nums">
+            <div className="font-medium">合并 5h 窗口：余 {fmtClaudePct(sRem)}（已用 {fmtClaudePct(quota.sessionUsedPct)}）</div>
+            {quota.earliestSessionResetAt && (
+              <div className="font-mono text-[10.5px] opacity-85">最早重置：{formatDateTime(quota.earliestSessionResetAt)}</div>
+            )}
+          </TooltipContent>
+        </Tooltip>
+
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span className="inline-flex cursor-default items-center gap-1.5 font-mono text-[10.5px] sm:text-[11px]">
+              <span className="text-[var(--theme-text-muted)]">7d</span>
+              <span className="hidden h-[3px] w-16 overflow-hidden rounded-full bg-[var(--theme-surface-muted)] sm:inline-block">
+                <span style={{ width: `${wUsedW}%` }} className={`block h-full rounded-full transition-all duration-300 ${claudeBarColor(wRem, quota.allLimitHit)}`} />
+              </span>
+              <span className={`font-medium ${claudeToneText(wRem, quota.allLimitHit)}`}>余 {fmtClaudePct(wRem)}</span>
+              {wResetHint && <span className="hidden text-[10px] text-[var(--theme-text-muted)] md:inline">({wResetHint})</span>}
+            </span>
+          </TooltipTrigger>
+          <TooltipContent className="space-y-1 p-2.5 text-[11px] tabular-nums">
+            <div className="font-medium">合并 7d 窗口：余 {fmtClaudePct(wRem)}（已用 {fmtClaudePct(quota.weekUsedPct)}）</div>
+            {quota.earliestWeekResetAt && (
+              <div className="font-mono text-[10.5px] opacity-85">最早重置：{formatDateTime(quota.earliestWeekResetAt)}</div>
+            )}
+            <div className="text-[10px] opacity-75">独立 Claude 订阅池（与 Antigravity / Gemini 彻底隔离）</div>
+          </TooltipContent>
+        </Tooltip>
+      </div>
+
+      {quota.accounts.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          {quota.accounts.map((acc) => {
+            const hit = Boolean(acc.limitHit);
+            return (
+              <Tooltip key={acc.host}>
+                <TooltipTrigger asChild>
+                  <span
+                    className={`inline-flex cursor-default items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono text-[10px] tabular-nums ${
+                      hit
+                        ? "border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-400"
+                        : "border-[var(--theme-border)] bg-[var(--theme-surface-elevated)]/60 text-[var(--theme-text-secondary)]"
+                    }`}
+                  >
+                    <span className="font-semibold text-[var(--theme-text)]">{acc.label}</span>
+                    {hit ? (
+                      <span>{acc.limitHit === "week" ? "周触顶" : "5h触顶"}</span>
+                    ) : (
+                      <>
+                        <span className={claudeToneText(acc.sessionRemainingPct)}>5h {fmtClaudePct(acc.sessionRemainingPct)}</span>
+                        <span className="opacity-40">·</span>
+                        <span className={claudeToneText(acc.weekRemainingPct)}>7d {fmtClaudePct(acc.weekRemainingPct)}</span>
+                      </>
+                    )}
+                  </span>
+                </TooltipTrigger>
+                <TooltipContent className="space-y-1 p-2.5 text-[11px] tabular-nums">
+                  <div className="flex items-center justify-between gap-4 font-semibold">
+                    <span>Claude 账号 {acc.label}</span>
+                    <span className="font-mono text-[10px] opacity-75">
+                      {acc.source === "ccusage-fallback" ? "本地估算" : "官方 /usage"}
+                    </span>
+                  </div>
+                  <div className="font-mono text-[10.5px]">
+                    5h：余 {fmtClaudePct(acc.sessionRemainingPct)}（已用 {fmtClaudePct(acc.sessionUsedPct)}）
+                    {acc.sessionResetsAt ? ` · 重置 ${formatDateTime(acc.sessionResetsAt).slice(0, 11)}` : ""}
+                  </div>
+                  <div className="font-mono text-[10.5px]">
+                    7d：余 {fmtClaudePct(acc.weekRemainingPct)}（已用 {fmtClaudePct(acc.weekUsedPct)}）
+                    {acc.weekResetsAt ? ` · 重置 ${formatDateTime(acc.weekResetsAt).slice(0, 11)}` : ""}
+                  </div>
+                  {hit && acc.limitResetsAt && (
+                    <div className="font-mono text-[10.5px] text-rose-300">
+                      限流恢复：{formatDateTime(acc.limitResetsAt)}
+                    </div>
+                  )}
+                  <div className="border-t border-white/15 pt-1 font-mono text-[10px] opacity-75">
+                    采样时间：{formatDateTime(acc.updatedAt)}
+                  </div>
+                </TooltipContent>
+              </Tooltip>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }

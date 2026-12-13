@@ -1,6 +1,6 @@
 /**
- * Input: node:crypto、node:fs、node:os、node:path、node:zlib 与 ../src/types/telemetry 领域类型契约（含 DataSourceKind）。
- * Output: 导出 hashAccountEmail、sanitizePeerId、sanitizeConversationForPeer、resolvePeersDir、writePeerLedgersToDir、getPeerFilesSignature、readPeerLiveQuotaSnapshots、readPeerLifetimeExtraTokens、readPeerSyncStatuses、buildLifetimeSummaryPatch 与 createPeerLedgerScanner，支撑多机脱敏账本 gzip 读写、单次解析共享缓存、同步健康状态与本机/同步/停用历史拆解（Pi 副机账号仅按 sourceId 严格隔离匹配，绝不按 accountKey/targetSourceId 归并进 Antigravity 源）。
+ * Input: node:crypto、node:fs、node:os、node:path、node:zlib 与 ../src/types/telemetry 领域类型契约（含 DataSourceKind 与 ClaudeAccountQuotaSnapshot）。
+ * Output: 导出 hashAccountEmail、sanitizePeerId、isPiPeerAccount、isClaudePeerAccount、sanitizeConversationForPeer、resolvePeersDir、writePeerLedgersToDir、getPeerFilesSignature、readPeerLiveQuotaSnapshots、readPeerLifetimeExtraTokens、readPeerSyncStatuses、buildLifetimeSummaryPatch 与 createPeerLedgerScanner，支撑多机脱敏账本 gzip 读写、单次解析共享缓存、同步健康状态与本机/同步/停用历史拆解（Pi 与独立 Claude 订阅副机账号严格隔离，绝不混入 Antigravity 源与全部汇总）。
  * Pos: 服务端跨机同步脱敏账本层（server/peerLedger.ts），按匿名邮箱单向哈希归并副机（如公司 Mac）的纯统计会话明细，零正文、零本地路径、零明文邮箱泄露。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -10,6 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 import type {
+  ClaudeAccountQuotaSnapshot,
   ConversationDetail,
   DataSourceHealth,
   DataSourceInfo,
@@ -21,14 +22,15 @@ import type {
 
 /** 单台副机下单个逻辑账号的脱敏账本载荷 */
 export interface PeerLedgerAccount {
-  sourceId: string; // 副机侧源 ID（如 native / t3:antigravity / pi:google-ai-ultra）
+  sourceId: string; // 副机侧源 ID（如 native / t3:antigravity / pi:google-ai-ultra / claude:pool）
   label: string; // 副机侧账号名称
-  kind?: DataSourceKind; // 副机侧数据源分类（pi 等无邮箱源严格拆源隔离用，可选兼容旧账本）
+  kind?: DataSourceKind; // 副机侧数据源分类（pi / claude 等独立池严格拆源隔离用，可选兼容旧账本）
   accountKey?: string; // 小写邮箱单向 SHA-256 前 16 位（跨机自动匹配同 Google 账号）
   targetSourceId?: string; // 可选显式绑定的主机源 ID（未检测到邮箱时兜底）
   lifetimeTotalTokens?: number; // 副机侧该账号全历史累计 Token（不受 14 天明细窗截断，供全机成就解锁）
   weeklyQuota?: DataSourceInfo["weeklyQuota"]; // 副机侧可选官方周剩快照
   liveQuota?: Record<string, LivePoolQuotaSnapshot>; // 副机侧可选详细 liveQuota
+  claudeQuota?: ClaudeAccountQuotaSnapshot; // 独立 Claude 订阅池可选 5h + 7d 官方限额快照
   conversations: ConversationDetail[]; // 脱敏后的完整会话与步级统计明细
 }
 
@@ -241,10 +243,18 @@ export function isPiPeerAccount(acc: { kind?: DataSourceKind; sourceId?: string 
   return acc.kind === "pi" || (typeof acc.sourceId === "string" && acc.sourceId.startsWith("pi:"));
 }
 
+/** 判定副机账号是否属于独立 Claude 订阅池（严格隔离于 Antigravity / Gemini 池及全部汇总） */
+export function isClaudePeerAccount(acc: { kind?: DataSourceKind; sourceId?: string }): boolean {
+  return acc.kind === "claude" || (typeof acc.sourceId === "string" && acc.sourceId.startsWith("claude:"));
+}
+
 function matchesPeerAccount(
   acc: Pick<PeerLedgerAccount, "kind" | "accountKey" | "sourceId" | "targetSourceId">,
   match: PeerAccountMatch
 ): boolean {
+  if (isClaudePeerAccount(acc)) {
+    return !match.matchAll && Boolean(match.sourceId && isClaudePeerAccount({ sourceId: match.sourceId }));
+  }
   if (match.excludePi && isPiPeerAccount(acc)) return false;
   if (match.matchAll) return true;
   // Pi 副机账号只允许按 sourceId 精确匹配，绝不按 accountKey 或 targetSourceId 合并到 Antigravity 源
@@ -282,6 +292,7 @@ function loadCachedPeerAccounts(peersDir: string): CachedPeerAccMeta[] {
   for (const file of files) {
     const parsed = readPeerFileCached(file.path, file.sig);
     if (!parsed) continue;
+    if (parsed.accounts.length > 0 && parsed.accounts.every((acc) => isClaudePeerAccount(acc))) continue;
     for (const acc of parsed.accounts) {
       if (!acc || typeof acc !== "object") continue;
       const winSum = Array.isArray(acc.conversations)
@@ -318,8 +329,8 @@ export function readPeerLiveQuotaSnapshots(
   const out: Record<string, LivePoolQuotaSnapshot> = {};
   const cutoffMs = nowMs - 7 * 86_400_000;
   for (const acc of accounts) {
-    // 防御性跳过 Pi 副机记录：避免任何 Pi 账本污染 Antigravity 实时配额
-    if (!acc.liveQuota || isPiPeerAccount(acc)) continue;
+    // 防御性跳过 Pi 与独立 Claude 订阅池记录：绝不污染 Antigravity 实时配额
+    if (!acc.liveQuota || isPiPeerAccount(acc) || isClaudePeerAccount(acc)) continue;
     if (!matchesPeerAccount(acc, match)) continue;
     for (const [poolKey, item] of Object.entries(acc.liveQuota)) {
       if (!item || typeof item !== "object") continue;
@@ -367,6 +378,7 @@ export function readPeerSyncStatuses(
   for (const file of files) {
     const parsed = readPeerFileCached(file.path, file.sig);
     if (!parsed) continue;
+    if (parsed.accounts.length > 0 && parsed.accounts.every((acc) => isClaudePeerAccount(acc))) continue;
     const peerId = sanitizePeerId(parsed.peerId || peerFileStem(path.basename(file.path)));
     if (activePeerCounts && (activePeerCounts.get(peerId) ?? 0) <= 0) continue;
     const syncedAt = typeof parsed.syncedAt === "string" ? parsed.syncedAt : "";

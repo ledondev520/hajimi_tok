@@ -1,13 +1,14 @@
 /**
- * Input: Node 22 内置 crypto/fs/path/zlib 模块、./peerLabelOverrides.mjs 与副机上报的脱敏 PeerLedgerPayload / Delta 载荷。
+ * Input: Node 22 内置 crypto/fs/path/zlib 模块、./peerLabelOverrides.mjs、./claudePool.mjs 与副机上报的脱敏 PeerLedgerPayload / Delta 载荷。
  * Output: 导出 sanitizePeerId、createPeerLedgerStore、handlePeerLedgerRoute、findPeerConversationDetail、getClientIp、encodeStorageJson 与共享 GCS/磁盘原子存储及安全解压/解码工具。
- * Pos: 远程看板副机账本存储与双向增量同步协议层（deploy/remote-board/peerStore.mjs，支持服务端 PEER_LABEL_OVERRIDES 别名覆写与 Pi 源 kind 透传）。
+ * Pos: 远程看板副机账本存储与双向增量同步协议层（deploy/remote-board/peerStore.mjs，支持服务端 PEER_LABEL_OVERRIDES 别名覆写、Pi/Claude 独立源 kind 与 claudeQuota 透传及拉取隔离）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
+import { isClaudePeerAcc } from "./claudePool.mjs";
 import { applyOverridesToPeerState, computeEffectivePeerRevision, parsePeerLabelOverrides, resolveEffectivePeerLabel, rewriteAccountsForPeerLabel } from "./peerLabelOverrides.mjs";
 
 const PEER_TTL_MS = 120_000;
@@ -320,6 +321,7 @@ export function findPeerConversationDetail(peerState, convId) {
 /** 构造 GET /api/peer-ledger 的全量或按会话增量响应（Delta Pull） */
 function buildPeerGetResponse(state, reqUrl) {
   const url = new URL(reqUrl || "/api/peer-ledger", "http://localhost");
+  const includeClaude = url.searchParams.get("includeClaude") === "1" || url.searchParams.get("includeClaude") === "true";
   const sinceEpoch = String(url.searchParams.get("sinceEpoch") || "").trim();
   const sinceSeqRaw = Number(url.searchParams.get("sinceSeq"));
   const sinceSeq = Number.isInteger(sinceSeqRaw) && sinceSeqRaw > 0 ? sinceSeqRaw : 0;
@@ -328,10 +330,13 @@ function buildPeerGetResponse(state, reqUrl) {
   if (canDelta && sinceSeq === state.seq) {
     return { notModified: true };
   }
+  const visibleAccounts = (peer) => (includeClaude ? peer.accounts : peer.accounts.filter((acc) => !isClaudePeerAcc(acc)));
   if (canDelta) {
     const deltaPeers = {};
     for (const [pid, peer] of Object.entries(state.peers || {})) {
       if (!peer || !Array.isArray(peer.accounts)) continue;
+      const accs = visibleAccounts(peer);
+      if (accs.length === 0) continue;
       deltaPeers[pid] = {
         schemaVersion: peer.schemaVersion || 1,
         peerId: peer.peerId || pid,
@@ -339,7 +344,7 @@ function buildPeerGetResponse(state, reqUrl) {
         revision: peer.revision || "",
         syncedAt: peer.syncedAt || "",
         receivedAt: peer.receivedAt || "",
-        accounts: peer.accounts.map((acc) => {
+        accounts: accs.map((acc) => {
           const convs = Array.isArray(acc.conversations) ? acc.conversations : [];
           const { conversations: _c, ...accMeta } = acc;
           return {
@@ -359,10 +364,12 @@ function buildPeerGetResponse(state, reqUrl) {
   const cleanPeers = {};
   for (const [pid, peer] of Object.entries(state.peers || {})) {
     if (!peer || !Array.isArray(peer.accounts)) continue;
+    const accs = visibleAccounts(peer);
+    if (accs.length === 0) continue;
     const { rawRevision: _rr, ...wirePeer } = peer;
     cleanPeers[pid] = {
       ...wirePeer,
-      accounts: peer.accounts.map((acc) => ({
+      accounts: accs.map((acc) => ({
         ...acc,
         conversations: (Array.isArray(acc.conversations) ? acc.conversations : []).map(stripInternalConvMeta),
       })),
@@ -622,10 +629,12 @@ export function createPeerLedgerStore({
             ...(Number.isFinite(patch.lifetimeTotalTokens) ? { lifetimeTotalTokens: patch.lifetimeTotalTokens } : {}),
             ...(patch.weeklyQuota !== undefined && patch.weeklyQuota !== null ? { weeklyQuota: patch.weeklyQuota } : {}),
             ...(patch.liveQuota !== undefined && patch.liveQuota !== null ? { liveQuota: patch.liveQuota } : {}),
+            ...(patch.claudeQuota !== undefined && patch.claudeQuota !== null ? { claudeQuota: patch.claudeQuota } : {}),
             conversations: [...convMap.values()],
           };
           if (patch.liveQuota === null) delete mergedAcc.liveQuota;
           if (patch.weeklyQuota === null) delete mergedAcc.weeklyQuota;
+          if (patch.claudeQuota === null) delete mergedAcc.claudeQuota;
           prevAccBySource.set(patch.sourceId, mergedAcc);
         }
         for (const sid of removedAccSet) prevAccBySource.delete(sid);

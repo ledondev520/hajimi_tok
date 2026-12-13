@@ -68,12 +68,12 @@ const NATURAL_DETAIL_DOT_CLS: Record<Exclude<ResetCalendarItemState, "actual">, 
   superseded: "bg-[var(--theme-border)]",
 };
 
-/** 判断数据源是否为 Pi 独立试点池源（id 以 pi: 开头或含 :pi:） */
-const isPiSourceId = (id: string) => id.startsWith("pi:") || id.includes(":pi:");
+/** 判断数据源是否为独立非 Antigravity 池源（Pi 或独立 Claude 订阅池） */
+const isNonQuotaSourceId = (id: string) => id.startsWith("pi:") || id.includes(":pi:") || id.startsWith("claude:");
 
-/** 选取首个参与 Antigravity 周配额重置的源（全部为 Pi 时回退原首个源） */
+/** 选取首个参与 Antigravity 周配额重置的源（全部被过滤时回退原首个源） */
 const firstQuotaSourceId = (list: DataSourceInfo[]) =>
-  (list.find((s) => s.kind !== "pi" && !isPiSourceId(s.id)) ?? list[0])?.id ?? "";
+  (list.find((s) => s.kind !== "pi" && s.kind !== "claude" && !isNonQuotaSourceId(s.id)) ?? list[0])?.id ?? "";
 
 /** 将 Date 对象格式化为 datetime-local 输入框所需的 YYYY-MM-DDTHH:mm 本地文本 */
 function toDatetimeLocalValue(d: Date): string {
@@ -100,14 +100,14 @@ export function ResetCalendarPage({
   const [sources, setSources] = useState<DataSourceInfo[]>(() => initialSources ?? []);
   // 账号下拉仅展示参与 Antigravity 周配额重置的源：过滤 Pi 独立试点池源，全被过滤时保留原列表
   const quotaSources = useMemo(() => {
-    const filtered = sources.filter((s) => s.kind !== "pi" && !isPiSourceId(s.id));
+    const filtered = sources.filter((s) => s.kind !== "pi" && s.kind !== "claude" && !isNonQuotaSourceId(s.id));
     return filtered.length > 0 ? filtered : sources;
   }, [sources]);
   const [selectedDayKey, setSelectedDayKey] = useState<string | null>(null);
   const [activeSource, setActiveSource] = useState<string>(() => {
     try {
       const raw = new URLSearchParams(window.location.search).get("source")?.trim() || "";
-      return raw && raw !== "all" && !isPiSourceId(raw) ? raw : "";
+      return raw && raw !== "all" && !isNonQuotaSourceId(raw) ? raw : "";
     } catch {
       return "";
     }

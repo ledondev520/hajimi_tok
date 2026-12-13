@@ -21,7 +21,7 @@
 - `aggregator.ts`｜KPI（含本机/远端同步 Token 拆解与 7d 周期环比 `prevCycleComparison`）、模型、项目、TTL、自动同步本机与同账号副机 `live-quota` 重置日历与已初始化周校准落盘及严格 `nodeLimit` 调用时间线聚合
 - `multiSourceHelpers.ts`｜多源编排辅助层：跨目录/跨源扫描器去重合并、按源类型分派 Antigravity / Pi 扫描器（`createSourceScanner`）、状态文件非破坏兼容继承与单账号 7d 周剩余配额徽章计算（Pi 源不计入 Antigravity 周配额）
 - `multiSource.ts`｜多账号共享扫描与 T3 索引、跨源 `conversationId` 去重、Pi/omp/OpenCode `google-ai-ultra` 独立拆源隔离（不绑定 `live-quota.json`/重置/校准，跨三方源共享核算 $200 上限与 429 触顶状态 `thirdPartyQuota`）、同账号多目录与副机脱敏账本及副机实时配额/健康状态（`peerStatuses`）合并、单源 `accountKey` 身份透出防云端副机误拆、融合已停用历史源与副机全历史总额的成就累计拆解、多源组合响应缓存、单账号周剩余配额直出与分账号状态隔离编排
-- `peerLedger.ts`｜跨机脱敏账本模型（`.json.gz` gzip 原子落盘兼容旧 `.json`、共享单次解析缓存、6 位小数费用舍入精简、副机全历史 `lifetimeTotalTokens` 透传、Pi 副机账号严格按 `sourceId` 隔离防误并入 Antigravity）、匿名邮箱哈希账号匹配、副机实时配额与同步健康状态（`readPeerSyncStatuses`）、窗外历史差额提取、本机/同步/停用历史成就汇总与本机只读扫描适配层
+- `peerLedger.ts`｜跨机脱敏账本模型（`.json.gz` gzip 原子落盘兼容旧 `.json`、共享单次解析缓存、6 位小数费用舍入精简、副机全历史 `lifetimeTotalTokens` 透传、Pi 与独立 Claude 订阅池副机账号严格隔离防误并入 Antigravity）、匿名邮箱哈希账号匹配、副机实时配额与同步健康状态（`readPeerSyncStatuses`）、窗外历史差额提取、本机/同步/停用历史成就汇总与本机只读扫描适配层
 - `familyLocal.ts`｜本地模式家庭拼车控制器（持久化 `~/.hamiji-sta/family-config.json`、复用云端分摊算法、委托 `/api/family/cloud/*` 通用 Supabase 云同步桥并同步本机预算快照至 `~/.config/mitok/family-budget.json`）
 - `supabaseFamily.ts`｜零依赖通用 Supabase/PostgREST 家庭拼车与自愿上榜竞技台云同步桥（OAuth/SSO/邮箱登录、Token 自动续期、RLS 隔离建组与 8 位邀请码入组、本机脱敏 7d 家庭车上报与 `mitok_arena_entries` 周期榜单同步）
 - `compactHook.ts`｜本地上下文压缩提醒 Hook 控制器（10s 缓存体检、一键修复、静默关闭与阈值保存）与 `/api/hook/compact/{status,repair,disable,config}` HTTP 子路由层

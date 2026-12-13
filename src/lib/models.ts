@@ -1,6 +1,6 @@
 /**
  * Input: 原始模型名称、模型 ID 与 deploy/remote-board/modelPools.mjs 单一模型池真源。
- * Output: 透传导出统一模型池判定（resolveModelPool / matchesModelQuery），并导出紧凑短名与顶栏配额池快捷项生成器 buildModelShortcuts。
+ * Output: 透传导出统一模型池判定（resolveModelPool / matchesModelQuery），并导出紧凑短名与顶栏配额池快捷项生成器 buildModelShortcuts（支持独立 Claude 池按子模型族切分）。
  * Pos: 前后端共用的模型家族与配额池适配层（src/lib/models.ts），复用 deploy/remote-board/modelPools.mjs 消除本地与云端漂移风险。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -61,7 +61,37 @@ export function formatCompactModelName(modelName: string): string {
  * 参数：availableModels — 服务端扫描出的本机全部已出现模型名称数组。
  * 返回值：配额池快捷切换项数组。
  */
-export function buildModelShortcuts(availableModels: string[]): ModelShortcutItem[] {
+export function buildModelShortcuts(
+  availableModels: string[],
+  opts?: { claudeOnly?: boolean }
+): ModelShortcutItem[] {
+  if (opts?.claudeOnly) {
+    const items: ModelShortcutItem[] = [
+      { tabValue: "all", modelQuery: "", label: "全部", tooltip: "汇总独立 Claude 池全部模型消耗", hotkey: "1" },
+    ];
+    const seen = new Map<string, string>();
+    for (const raw of availableModels) {
+      const base = stripModelReasoningSuffix(raw);
+      const lower = base.toLowerCase();
+      if (!base || lower === "unknown model" || resolveModelPool(lower) !== "claude") continue;
+      const compact = formatCompactModelName(base);
+      const key = compact.toLowerCase();
+      if (!seen.has(key)) seen.set(key, compact);
+    }
+    let nextKey = 2;
+    for (const [query, label] of seen.entries()) {
+      items.push({
+        tabValue: query,
+        modelQuery: query,
+        label,
+        tooltip: `独立 Claude 池 · 仅看 ${label}`,
+        hotkey: nextKey <= 9 ? String(nextKey) : "",
+      });
+      nextKey += 1;
+    }
+    return items;
+  }
+
   const claudeModels = new Set<string>();
   const geminiModels = new Set<string>();
   const otherFamilies = new Map<string, string>();

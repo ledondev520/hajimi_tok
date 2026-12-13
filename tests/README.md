@@ -27,3 +27,4 @@
 - `thirdPartyQuota.test.ts`｜第三方 Google AI Ultra 独立池（Pi / omp / OpenCode）固定周期（2026-12-10 ~ 2027-01-09）、官方周满额反算 20x/5x 上限、429 报错捕获与触顶/恢复逻辑，以及官方 Antigravity 配额耗尽报错精确归零（0.1% → 0%）与自动恢复单测
 - `familyMemberMatch.test.ts`｜家庭拼车 `resolvePeerMemberId` 最长成员 id 前缀归属，避免短 id 抢走 `${id}__` 子成员用量
 - `peerLabelOverrides.test.ts`｜远程看板服务端 `PEER_LABEL_OVERRIDES` 别名映射解析、`upsert`/`applyDelta` 覆写与 `rawRevision` 兼容、映射变更触发 `epoch`/`revision`/`ETag` 更新防 304 漏拉，以及云端直合引擎 Pi 源隔离单测
+- `claudePool.test.ts`｜独立 Claude 订阅池（A+B 合并为单源 `claude:pool`）与 Antigravity / Gemini 池及“全部”总账严格隔离、5h+7d 双窗口限额汇总、`GET /api/peer-ledger` 默认屏蔽防旧推手污染、增量 JSONL 扫描去重与前端 SSR 渲染单测

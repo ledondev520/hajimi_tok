@@ -1,6 +1,6 @@
 /**
- * Input: GlobalKpiTotals、CycleComparisonSummary、ModelUsageBreakdown、ThirdPartyQuotaStatus、UsageTimeBucket 与 CallNodePoint 类型、@/lib/format 格式化工具、@/lib/chartPath 曲线生成器、@/lib/modelStyle 配色解析器、@/lib/useWeeklyCalibration 周校准钩子与 KpiWeeklyQuotaBar。
- * Output: 导出 KpiCards 顶部一体化四列建筑级核心指标条组件（含周期环比徽标、真实内联迷你趋势 Sparkline、3px 发丝占比条、前三格点击平滑跳转、按模型拆解等效成本、7d 周剩余底栏与第三方池 $200/429 上限底栏）。
+ * Input: GlobalKpiTotals、CycleComparisonSummary、ModelUsageBreakdown、ThirdPartyQuotaStatus、ClaudePoolQuotaStatus、UsageTimeBucket 与 CallNodePoint 类型、@/lib/format 格式化工具、@/lib/chartPath 曲线生成器、@/lib/modelStyle 配色解析器、@/lib/useWeeklyCalibration 周校准钩子与 KpiWeeklyQuotaBar。
+ * Output: 导出 KpiCards 顶部一体化四列建筑级核心指标条组件（含周期环比徽标、真实内联迷你趋势 Sparkline、3px 发丝占比条、前三格点击平滑跳转、按模型拆解等效成本、7d 周剩余底栏、第三方池 $200/429 上限底栏与独立 Claude 池 5h+7d 双窗口底栏）。
  * Pos: 看板首屏统一 KPI 指标条层，对标 Vercel / OpenRouter / Stripe 单容器发丝分隔四列概览（src/components/KpiCards.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -8,6 +8,7 @@ import { memo, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent }
 import { CloudDownload, Info, Laptop } from "lucide-react";
 import type {
   CallNodePoint,
+  ClaudePoolQuotaStatus,
   CycleComparisonSummary,
   GlobalKpiTotals,
   LivePoolQuotaSnapshot,
@@ -27,7 +28,7 @@ import {
 import { buildSmoothAreaPath, buildSmoothLinePath } from "@/lib/chartPath";
 import { ensureDistinctColors, resolveModelStyle } from "@/lib/modelStyle";
 import { useWeeklyCalibration } from "@/lib/useWeeklyCalibration";
-import { KpiThirdPartyQuotaBar, KpiWeeklyQuotaBar, WowDeltaPill } from "@/components/KpiWeeklyQuotaBar";
+import { KpiClaudeQuotaBar, KpiThirdPartyQuotaBar, KpiWeeklyQuotaBar, WowDeltaPill } from "@/components/KpiWeeklyQuotaBar";
 import {
   Tooltip,
   TooltipContent,
@@ -47,6 +48,7 @@ export interface KpiCardsProps {
   quotaWindow?: QuotaCycleInfo; // 当前配额池的 5h/7d 周期窗口摘要
   liveQuota?: LivePoolQuotaSnapshot; // 可选：由 agy 官方 statusLine 桥接同步的实时官方周剩余
   thirdPartyQuota?: ThirdPartyQuotaStatus; // 可选：第三方 Google AI Ultra 池（Pi/omp/OpenCode）$200 与 429 上限状态
+  claudeQuota?: ClaudePoolQuotaStatus; // 可选：独立 Claude 订阅池（A + B 合并）官方 5h + 7d 双窗口状态
   isWorkspaceFiltered?: boolean; // 是否处于单一工作区筛选视图（禁止写回整池周校准）
   activeSource?: string; // 当前激活的数据源 ID（多账号场景下用于隔离周校准存储）
   onRefreshLiveQuota?: () => Promise<void> | void; // 手动刷新官方周剩成功后触发的汇总重载回调
@@ -162,6 +164,7 @@ export const KpiCards = memo(function KpiCards({
   quotaWindow,
   liveQuota,
   thirdPartyQuota,
+  claudeQuota,
   isWorkspaceFiltered = false,
   activeSource = "",
   onRefreshLiveQuota,
@@ -442,7 +445,7 @@ export const KpiCards = memo(function KpiCards({
                 <i className="size-1.5 rounded-full" style={{ backgroundColor: "var(--theme-chart-4)" }} />出 {formatTokens(totals.outputTokens)}
               </span>
             </div>
-            {totals.peerTotalTokens !== undefined && (
+            {!claudeQuota && totals.peerTotalTokens !== undefined && (
               <div className="flex items-center gap-2 border-t border-[var(--theme-border)]/50 pt-1 font-mono text-[10px] text-[var(--theme-text-muted)] tabular-nums sm:text-[10.5px]">
                 <Tooltip>
                   <TooltipTrigger asChild>
@@ -709,6 +712,7 @@ export const KpiCards = memo(function KpiCards({
         />
       )}
       {!isWeeklyPoolView && thirdPartyQuota && <KpiThirdPartyQuotaBar quota={thirdPartyQuota} />}
+      {!isWeeklyPoolView && !thirdPartyQuota && claudeQuota && <KpiClaudeQuotaBar quota={claudeQuota} />}
     </section>
   );
 });

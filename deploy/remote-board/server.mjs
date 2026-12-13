@@ -1,6 +1,6 @@
 /**
- * Input: Node 22 内置 http/fs/path/crypto/zlib 模块、./peerMerge.mjs、./peerStore.mjs、./snapshotOps.mjs、./familyStore.mjs、环境变量（VIEW_PASSWORD/PUSH_TOKEN/COOKIE_SECRET 及可选 ADMIN_PASSWORD/COOKIE_NAME/PEER_LABEL_OVERRIDES/GCS_BUCKET/SNAPSHOT_FILE）、sw.js 与 dist/ 构建产物。
- * Output: 启动带口令门禁、SW 秒开 App Shell、增量快照接收（异步让出事件循环预热热视图入缓存）、实时官方 liveQuota 叠加只读周校准、服务端副机别名覆写、1~N 人家庭拼车分摊与成员令牌管控及非阻塞双模式持久化（GCP GCS 或 VPS 本地磁盘）的 MiTok 远程看板 HTTP 服务。
+ * Input: Node 22 内置 http/fs/path/crypto/zlib 模块、./claudePool.mjs、./peerMerge.mjs、./peerStore.mjs、./snapshotOps.mjs、./familyStore.mjs、环境变量（VIEW_PASSWORD/PUSH_TOKEN/COOKIE_SECRET 及可选 ADMIN_PASSWORD/COOKIE_NAME/PEER_LABEL_OVERRIDES/GCS_BUCKET/SNAPSHOT_FILE）、sw.js 与 dist/ 构建产物。
+ * Output: 启动带口令门禁、SW 秒开 App Shell、增量快照接收（异步让出事件循环预热热视图入缓存）、实时官方 liveQuota 叠加只读周校准、独立 Claude 订阅池视图隔离直出、服务端副机别名覆写、1~N 人家庭拼车分摊与成员令牌管控及非阻塞双模式持久化（GCP GCS 或 VPS 本地磁盘）的 MiTok 远程看板 HTTP 服务。
  * Pos: 可直接部署至 GCP Cloud Run 或任意自有 VPS/Docker 的通用脱敏远程看板服务端模板（deploy/remote-board/server.mjs）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -10,6 +10,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
+import { isClaudeSourceId } from "./claudePool.mjs";
 import { buildEmptyPeerViewShell, createPeerLedgerStore, findPeerConversationDetail, handlePeerLedgerRoute, mergePeerLedgersIntoSources, mergePeerLedgersIntoSummary } from "./peerMerge.mjs";
 import { createAuthLimiter, createWriteQueue, decodeJsonBody, encodeStorageJson, fetchGcsGeneration, gunzipSafe, parseCookies, readBody, readGcsObject, safeDecodeSegment, writeDiskAtomic, writeGcsObject } from "./peerStore.mjs";
 import { applyDeltaSnapshot, applySyncLabel, buildPeerScopedViewShell, buildRemotePeerSyncStatuses, buildSyntheticConversationDetail, extractEntryAssetUrls, filterSummaryInMemory, finalizePeerScopedView, formatBeijingTime, optimizeAppHtml, overlayLiveCalibrations, parseSealedWindowBounds, resolveSummaryViewKey, sendCompressedHtml, slimSummaryForWire, stampFullViewRevs } from "./snapshotOps.mjs";
@@ -235,9 +236,9 @@ function sendCachedSummary(res, key, bypass, computeFn, req, extraHeaders) {
   return true;
 }
 
-/** 归一化单源/多源请求对应的权威来源键（单源下 all 与唯一 sourceId 共享同一份缓存，避免重复回算） */
+/** 归一化单源/多源请求对应的权威来源键（单源下 all 与唯一 sourceId 共享同一份缓存，避免重复回算；独立 Claude 池与 peer 视图保持原 sourceId） */
 function resolveEffectiveSource(snap, sourceParam, cycle, model) {
-  return sourceParam === "all" || sourceParam.startsWith("peer:") || snap.summaries[`${sourceParam}|${cycle}|${model}`] || snap.summaries[`${sourceParam}|7d|`]
+  return sourceParam === "all" || sourceParam.startsWith("peer:") || isClaudeSourceId(sourceParam) || snap.summaries[`${sourceParam}|${cycle}|${model}`] || snap.summaries[`${sourceParam}|7d|`]
     ? sourceParam
     : "all";
 }
@@ -278,10 +279,11 @@ function computeSummaryPayload(snap, peerState, params) {
     const shell = buildPeerScopedViewShell(templateBase, filterSources, syncLabel);
     merged = finalizePeerScopedView(mergePeerLedgersIntoSummary(shell, scopedPeerState, { sourceParam: effSource, model, sourceWindows }));
   } else {
-    const hydrated = effSource.startsWith("peer:")
-      ? buildEmptyPeerViewShell(templateBase, filterSources, syncLabel, cycle)
+    const isIsolatedPeerShell = effSource.startsWith("peer:") || isClaudeSourceId(effSource);
+    const hydrated = isIsolatedPeerShell
+      ? buildEmptyPeerViewShell(templateBase, filterSources, syncLabel, cycle, effSource)
       : { ...templateBase, sources: filterSources, health: { ...(snap.health?.[effSource] || templateBase.health || {}), dataDir: syncLabel } };
-    merged = mergePeerLedgersIntoSummary(hydrated, peerState, { sourceParam: effSource, model, sourceWindows });
+    merged = mergePeerLedgersIntoSummary(hydrated, peerState, { sourceParam: effSource, model: isClaudeSourceId(effSource) && model === "pool:gemini" ? "" : model, sourceWindows });
   }
   const peerStatuses = buildRemotePeerSyncStatuses(peerState, Date.now(), {
     sourceParam: effSource,
@@ -653,7 +655,7 @@ const server = http.createServer(async (req, res) => {
           sendJson(res, 429, { ok: false, throttled: true, retryAfterSec, error: `刷新过于频繁，请 ${retryAfterSec} 秒后再试` }, req, { "Retry-After": String(retryAfterSec) });
           return;
         }
-        const cleanSrc = sourceParam === "all" || sourceParam.startsWith("peer:") || sourceParam.startsWith("pi:") || sourceParam.includes(":pi:") ? "" : sourceParam.slice(0, 64);
+        const cleanSrc = sourceParam === "all" || sourceParam.startsWith("peer:") || sourceParam.startsWith("pi:") || sourceParam.includes(":pi:") || isClaudeSourceId(sourceParam) ? "" : sourceParam.slice(0, 64);
         quotaCmd = { id: crypto.randomBytes(6).toString("hex"), source: cleanSrc, requestedAt: now, status: "pending" };
         sendJson(res, 200, { ok: true, queued: true, requestId: quotaCmd.id }, req);
         return;
