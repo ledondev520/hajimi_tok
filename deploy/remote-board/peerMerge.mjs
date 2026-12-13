@@ -7,7 +7,7 @@
 import { findUniquePreSubset, computePeerAnchoredWindow, computePeerPerPool5h, resolveLiveQuotaResetMs } from "./peerStore.mjs";
 import { buildPeerCyclesAndActive, getPeerConvIndex } from "./snapshotOps.mjs";
 import { isClaudeModel, isGeminiModel, matchesModelQuery } from "./modelPools.mjs";
-import { CLAUDE_POOL_LABEL, CLAUDE_POOL_SOURCE_ID, aggregateClaudePoolQuota, buildClaudePoolSummaryCard, buildClaudeViewExtras, isClaudePeerAcc, isClaudeSourceId, resolveClaudeCycleWindow } from "./claudePool.mjs";
+import { aggregateClaudePoolQuota, buildClaudeAccountSummaryCards, buildClaudeViewExtras, isClaudePeerAcc, isClaudeSourceId, resolveClaudeAccountLabel, resolveClaudeAccountSourceId, resolveClaudeCycleWindow, resolveEffectiveClaudeSource } from "./claudePool.mjs";
 export { sanitizePeerId, createPeerLedgerStore, handlePeerLedgerRoute, findPeerConversationDetail } from "./peerStore.mjs";
 export { buildEmptyPeerViewShell } from "./snapshotOps.mjs";
 
@@ -56,7 +56,7 @@ function makePeerSourceCard(target, wq, init = {}) {
 const isPiPeerAcc = (acc) => acc?.kind === "pi" || String(acc?.sourceId || "").startsWith("pi:");
 
 function resolveTargetSource(acc, peer, { keyToSource, sourceById }) {
-  if (isClaudePeerAcc(acc)) return { id: CLAUDE_POOL_SOURCE_ID, label: CLAUDE_POOL_LABEL, kind: "claude", isSyntheticPeer: true };
+  if (isClaudePeerAcc(acc)) return { id: resolveClaudeAccountSourceId(acc, peer), label: resolveClaudeAccountLabel(acc, peer), kind: "claude", isSyntheticPeer: true };
   if (isPiPeerAcc(acc)) {
     if (acc.sourceId && sourceById.has(acc.sourceId)) return sourceById.get(acc.sourceId);
     return { id: `peer:${peer.peerId}:${acc.sourceId || "pi:google-ai-ultra"}`, label: acc.label ? `${acc.label} (${peer.label || peer.peerId})` : peer.label || peer.peerId, kind: "pi", isSyntheticPeer: true };
@@ -150,7 +150,8 @@ export function mergePeerLedgersIntoSummary(baseView, peerState, opts = {}) {
   const peers = peerState?.peers ? Object.values(peerState.peers) : [];
   if (!baseView || peers.length === 0) return baseView;
 
-  const sourceParam = (opts.sourceParam || "all").trim() || "all";
+  const rawSourceParam = (opts.sourceParam || "all").trim() || "all";
+  const sourceParam = resolveEffectiveClaudeSource(rawSourceParam, peerState);
   const isClaudeView = isClaudeSourceId(sourceParam);
   const modelQuery = (opts.model || "").trim();
   const nowMs = Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
@@ -158,8 +159,8 @@ export function mergePeerLedgersIntoSummary(baseView, peerState, opts = {}) {
   const baseSources = Array.isArray(baseView.sources) ? baseView.sources : [];
   const keyIdx = buildAccountKeyIndex(baseSources);
   const qwMode = String(baseView.quotaWindow?.mode || "all").trim();
-  const claudeQuota = aggregateClaudePoolQuota(peerState, nowMs);
-  const claudeCard = buildClaudePoolSummaryCard(peerState, { qwMode, nowMs, claudeQuota, getConvIndex: getPeerConvIndex, matchesModel: modelQuery ? (mn, mi) => matchesModelQuery(mn, mi, modelQuery) : null });
+  const claudeQuota = isClaudeView ? aggregateClaudePoolQuota(peerState, nowMs, sourceParam) : null;
+  const claudeCards = buildClaudeAccountSummaryCards(peerState, { qwMode, nowMs, getConvIndex: getPeerConvIndex, matchesModel: modelQuery ? (mn, mi) => matchesModelQuery(mn, mi, modelQuery) : null });
 
   // 预扫描匹配副机的配额快照，以便在过滤步明细前就确定唯一权威 7d 窗口边界
   let mergedLiveQuota = baseView.liveQuota ? { ...baseView.liveQuota } : undefined;
@@ -188,7 +189,7 @@ export function mergePeerLedgersIntoSummary(baseView, peerState, opts = {}) {
         });
       }
       if (sourceParam !== "all" && target.id !== sourceParam) {
-        if (target.isSyntheticPeer) otherSyntheticPeers.push({ acc, target });
+        if (target.isSyntheticPeer && !claudeAcc) otherSyntheticPeers.push({ acc, target });
         continue;
       }
       matchedAccounts.push({ acc, target, peer });
@@ -228,7 +229,7 @@ export function mergePeerLedgersIntoSummary(baseView, peerState, opts = {}) {
 
   let skipPeerSteps = false, usedIdleFallbackWindow = false, usedOfficialResetMs = NaN;
   if (isClaudeView && baseView.quotaWindow && qwMode !== "all" && !Number.isFinite(winStartMs) && !Number.isFinite(winEndMs)) {
-    const cw = resolveClaudeCycleWindow(qwMode, nowMs);
+    const cw = resolveClaudeCycleWindow(qwMode, nowMs, claudeQuota);
     if (cw.hasWindow) { winStartMs = cw.startMs; winEndMs = cw.endMs; usedIdleFallbackWindow = true; }
   } else if (baseView.quotaWindow && qwMode !== "all" && !Number.isFinite(winStartMs) && !Number.isFinite(winEndMs)) {
     if (qwMode === "7d") {
@@ -410,7 +411,9 @@ export function mergePeerLedgersIntoSummary(baseView, peerState, opts = {}) {
 
   let reportedPeerLifetime = 0;
   for (const peer of peers) for (const acc of peer?.accounts || []) {
-    if (isClaudePeerAcc(acc) !== isClaudeView) continue;
+    const isC = isClaudePeerAcc(acc);
+    if (isC !== isClaudeView) continue;
+    if (isC && resolveClaudeAccountSourceId(acc, peer) !== sourceParam) continue;
     const winSum = (acc?.conversations || []).reduce((s, c) => s + (Number(c?.totalTokens) || 0), 0);
     reportedPeerLifetime += Math.max(Number(acc?.lifetimeTotalTokens) || 0, winSum);
   }
@@ -428,9 +431,9 @@ export function mergePeerLedgersIntoSummary(baseView, peerState, opts = {}) {
   const hasQuotaUpdates = peerQuotaBySource.size > 0 || hasLiveQuotaUpdates || otherSyntheticPeers.length > 0;
   if (additions.length === 0 && !hasQuotaUpdates) {
     const bumpedConvs = versionBumps.size > 0 ? (baseView.conversations || []).map((c) => (versionBumps.has(c.conversationId) ? { ...c, sourceUpdatedAt: versionBumps.get(c.conversationId) } : c)) : null;
-    const nextSrcs = claudeCard ? [...baseSources.filter((s) => s.id !== CLAUDE_POOL_SOURCE_ID), claudeCard] : null;
+    const nextSrcs = claudeCards.length > 0 ? [...baseSources.filter((s) => s.kind !== "claude" && !isClaudeSourceId(s.id)), ...claudeCards] : null;
     if (isClaudeView) {
-      const extras = buildClaudeViewExtras({ baseQuotaWindow: baseView.quotaWindow, qwMode, winStartMs, winEndMs, peerSteps: peerStepsForModel, stepLists: [], claudeQuota, nowMs });
+      const extras = buildClaudeViewExtras({ activeSource: sourceParam, baseQuotaWindow: baseView.quotaWindow, qwMode, winStartMs, winEndMs, peerSteps: peerStepsForModel, stepLists: [], claudeQuota, nowMs });
       return { ...baseView, ...(nextSrcs ? { sources: nextSrcs } : {}), ...(ltPatch0 || {}), ...extras };
     }
     if (!isPeerOnlyShell || !baseView.quotaWindow) return bumpedConvs || ltPatch0 || nextSrcs ? { ...baseView, ...(bumpedConvs ? { conversations: bumpedConvs } : {}), ...(nextSrcs ? { sources: nextSrcs } : {}), ...(ltPatch0 || {}) } : baseView;
@@ -684,10 +687,12 @@ export function mergePeerLedgersIntoSummary(baseView, peerState, opts = {}) {
     });
   }
 
-  if (claudeCard) sourcesMap.set(CLAUDE_POOL_SOURCE_ID, claudeCard);
-  const sources = [...sourcesMap.values()].sort((a, b) => (a.kind === "claude" ? 1 : 0) - (b.kind === "claude" ? 1 : 0) || (b.estimatedCostUsd || 0) - (a.estimatedCostUsd || 0) || (b.totalTokens || 0) - (a.totalTokens || 0));
+  for (const k of [...sourcesMap.keys()]) if (isClaudeSourceId(k)) sourcesMap.delete(k);
+  for (const card of claudeCards) sourcesMap.set(card.id, card);
+  const sources = [...sourcesMap.values()].sort((a, b) => (a.kind === "claude" ? 1 : 0) - (b.kind === "claude" ? 1 : 0) || (a.kind === "claude" ? a.id.localeCompare(b.id) : (b.estimatedCostUsd || 0) - (a.estimatedCostUsd || 0) || (b.totalTokens || 0) - (a.totalTokens || 0)));
   const peerCountForLabel = matchedPeerIds.size || peers.length;
-  const peerSuffix = isClaudeView ? `独立 Claude 池 (${formatBjClock(latestPeerSync)})` : `${baseView.health?.dataDir || "云端直合镜像"}${latestPeerSync ? ` · +${peerCountForLabel}台副机 (${formatBjClock(latestPeerSync)})` : ` · +${peerCountForLabel}台副机`}`;
+  const activeClaudeLabel = isClaudeView ? (claudeCards.find((c) => c.id === sourceParam)?.label || "独立 Claude") : "";
+  const peerSuffix = isClaudeView ? `${activeClaudeLabel} (${formatBjClock(latestPeerSync)})` : `${baseView.health?.dataDir || "云端直合镜像"}${latestPeerSync ? ` · +${peerCountForLabel}台副机 (${formatBjClock(latestPeerSync)})` : ` · +${peerCountForLabel}台副机`}`;
   const nextHealth = baseView.health ? { ...baseView.health, dataDir: peerSuffix } : baseView.health;
 
   let nextQuotaWindow = baseView.quotaWindow;
@@ -734,7 +739,7 @@ export function mergePeerLedgersIntoSummary(baseView, peerState, opts = {}) {
   } : undefined;
 
   const claudeExtras = isClaudeView
-    ? buildClaudeViewExtras({ baseQuotaWindow: baseView.quotaWindow, qwMode, winStartMs, winEndMs, peerSteps: peerStepsForModel, stepLists: [...existingStepsByConv.values()].map((e) => e.nodes), claudeQuota, nowMs })
+    ? buildClaudeViewExtras({ activeSource: sourceParam, baseQuotaWindow: baseView.quotaWindow, qwMode, winStartMs, winEndMs, peerSteps: peerStepsForModel, stepLists: [...existingStepsByConv.values()].map((e) => e.nodes), claudeQuota, nowMs })
     : null;
 
   return {
@@ -775,7 +780,6 @@ export function mergePeerLedgersIntoSources(baseSources, peerState) {
       }
     }
   }
-  const claudeCard = buildClaudePoolSummaryCard(peerState, { qwMode: "7d", nowMs: Date.now(), getConvIndex: getPeerConvIndex });
-  if (claudeCard) byId.set(CLAUDE_POOL_SOURCE_ID, claudeCard);
-  return [...byId.values()].sort((a, b) => (a.kind === "claude" ? 1 : 0) - (b.kind === "claude" ? 1 : 0) || (b.estimatedCostUsd || 0) - (a.estimatedCostUsd || 0) || (b.totalTokens || 0) - (a.totalTokens || 0));
+  for (const card of buildClaudeAccountSummaryCards(peerState, { qwMode: "7d", nowMs: Date.now(), getConvIndex: getPeerConvIndex })) byId.set(card.id, card);
+  return [...byId.values()].sort((a, b) => (a.kind === "claude" ? 1 : 0) - (b.kind === "claude" ? 1 : 0) || (a.kind === "claude" ? a.id.localeCompare(b.id) : (b.estimatedCostUsd || 0) - (a.estimatedCostUsd || 0) || (b.totalTokens || 0) - (a.totalTokens || 0)));
 }

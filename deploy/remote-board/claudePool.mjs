@@ -1,7 +1,7 @@
 /**
  * Input: 副机账本状态 peerState、可选步预索引函数 getConvIndex 与周期参数。
- * Output: 导出 CLAUDE_POOL_SOURCE_ID、CLAUDE_POOL_LABEL、isClaudeSourceId、isClaudePeerAcc、isClaudeOnlyPeer、normalizeClaudeAccountQuota、aggregateClaudePoolQuota、resolveClaudeCycleWindow、buildClaudeAvailable7dCycles、buildClaudePoolSummaryCard、computeClaudePoolCacheTtl 与 buildClaudeViewExtras。
- * Pos: 零外部依赖的独立 Claude 订阅池隔离、A+B 合并聚合、5h+7d 双窗口限额汇总与实测缓存 TTL 反推叶模块（deploy/remote-board/claudePool.mjs），彻底隔离于 Antigravity / Gemini 池。
+ * Output: 导出 CLAUDE_POOL_SOURCE_ID、CLAUDE_POOL_LABEL、isClaudeSourceId、isClaudePeerAcc、isClaudeOnlyPeer、resolveClaudeAccountSourceId、resolveClaudeAccountLabel、resolveEffectiveClaudeSource、normalizeClaudeAccountQuota、aggregateClaudePoolQuota、resolveClaudeCycleWindow、buildClaudeAvailable7dCycles、buildClaudeAccountSummaryCards、buildClaudePoolSummaryCard、computeClaudePoolCacheTtl 与 buildClaudeViewExtras。
+ * Pos: 零外部依赖的独立 Claude 账号隔离、逐账号独立聚合、5h+7d 双窗口限额与实测缓存 TTL 反推叶模块（deploy/remote-board/claudePool.mjs），彻底隔离于 Antigravity / Gemini 池及“全部”总账。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 
@@ -45,6 +45,61 @@ export function isClaudeOnlyPeer(peer) {
       peer.accounts.length > 0 &&
       peer.accounts.every((a) => isClaudePeerAcc(a))
   );
+}
+
+/** 为单台/单账号独立 Claude 副机派生稳定唯一数据源 ID（如 claude-a -> claude:a、claude-b -> claude:b，兼容旧版 sourceId="claude:pool"） */
+export function resolveClaudeAccountSourceId(acc, peer) {
+  const rawId = String(acc?.sourceId || "").trim().toLowerCase();
+  if (rawId.startsWith("claude:") && rawId !== CLAUDE_POOL_SOURCE_ID) return rawId;
+  const rawSlug = String(acc?.claudeQuota?.host || peer?.peerId || "a")
+    .trim()
+    .toLowerCase()
+    .replace(/^claude[-:]+/, "")
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 24);
+  return `claude:${rawSlug || "a"}`;
+}
+
+/** 为单台独立 Claude 账号解析展示名称（优先服务端 peer.label / PEER_LABEL_OVERRIDES，如 Claude A / Claude B） */
+export function resolveClaudeAccountLabel(acc, peer) {
+  const peerLabel = String(peer?.label || "").trim();
+  if (peerLabel && peerLabel.toLowerCase() !== "claude") return peerLabel.slice(0, 24);
+  const accLabel = String(acc?.label || "").trim();
+  if (accLabel && accLabel.toLowerCase() !== "claude") return accLabel.slice(0, 24);
+  const hostLabel = String(acc?.claudeQuota?.label || acc?.claudeQuota?.host || "").trim();
+  if (hostLabel) return `Claude ${hostLabel}`.slice(0, 24);
+  return CLAUDE_POOL_LABEL;
+}
+
+function groupClaudeAccounts(peerState) {
+  const peers = peerState?.peers && typeof peerState.peers === "object" ? Object.values(peerState.peers) : [];
+  const groups = new Map();
+  for (const peer of peers) {
+    if (!peer || !Array.isArray(peer.accounts)) continue;
+    for (const acc of peer.accounts) {
+      if (!isClaudePeerAcc(acc)) continue;
+      const sourceId = resolveClaudeAccountSourceId(acc, peer);
+      const label = resolveClaudeAccountLabel(acc, peer);
+      let g = groups.get(sourceId);
+      if (!g) {
+        g = { sourceId, label, entries: [] };
+        groups.set(sourceId, g);
+      }
+      g.entries.push({ acc, peer });
+    }
+  }
+  return [...groups.values()].sort((a, b) => a.sourceId.localeCompare(b.sourceId));
+}
+
+/** 解析请求的目标 Claude 源 ID（兼容旧版缓存的 claude:pool，自动落到首个独立 Claude 账号） */
+export function resolveEffectiveClaudeSource(sourceParam, peerState) {
+  const s = String(sourceParam || "").trim();
+  if (!isClaudeSourceId(s)) return s;
+  const groups = groupClaudeAccounts(peerState);
+  if (groups.some((g) => g.sourceId === s)) return s;
+  if (s === CLAUDE_POOL_SOURCE_ID && groups.length > 0) return groups[0].sourceId;
+  return s;
 }
 
 function clampPct(v) {
@@ -125,14 +180,17 @@ export function normalizeClaudeAccountQuota(raw, peer, nowMs = Date.now()) {
   };
 }
 
-/** 汇总所有独立 Claude 副机的 5h + 7d 双窗口限额状态（A + B 合并均值为总池余量，同时保留逐账号明细供底栏与悬浮查看） */
-export function aggregateClaudePoolQuota(peerState, nowMs = Date.now()) {
+/** 汇总目标独立 Claude 账号（或指定 targetSourceId）的 5h + 7d 双窗口限额状态 */
+export function aggregateClaudePoolQuota(peerState, nowMs = Date.now(), targetSourceId = "") {
   const peers = peerState?.peers && typeof peerState.peers === "object" ? Object.values(peerState.peers) : [];
+  const filterId = String(targetSourceId || "").trim();
+  const useFilter = Boolean(filterId && filterId !== CLAUDE_POOL_SOURCE_ID);
   const byHost = new Map();
   for (const peer of peers) {
     if (!peer || !Array.isArray(peer.accounts)) continue;
     for (const acc of peer.accounts) {
       if (!isClaudePeerAcc(acc) || !acc.claudeQuota) continue;
+      if (useFilter && resolveClaudeAccountSourceId(acc, peer) !== filterId) continue;
       const norm = normalizeClaudeAccountQuota(acc.claudeQuota, peer, nowMs);
       if (!norm) continue;
       const prev = byHost.get(norm.host);
@@ -182,8 +240,15 @@ export function aggregateClaudePoolQuota(peerState, nowMs = Date.now()) {
   };
 }
 
-/** 计算独立 Claude 合并池的周期窗口边界（采用滑动 7d / 5h / 今日 / 显式 window，避免 A/B 独立重置时间错位截断数据） */
-export function resolveClaudeCycleWindow(qwMode, nowMs = Date.now()) {
+function resolveSingleAccountResetMs(claudeQuota, field, maxSpanMs, nowMs) {
+  if (!claudeQuota || !Array.isArray(claudeQuota.accounts) || claudeQuota.accounts.length !== 1) return NaN;
+  const iso = claudeQuota[field];
+  const ms = iso ? Date.parse(iso) : NaN;
+  return Number.isFinite(ms) && ms > nowMs && ms <= nowMs + maxSpanMs ? ms : NaN;
+}
+
+/** 计算独立 Claude 账号的周期窗口边界（单账号优先对齐官方 weekResetsAt / sessionResetsAt，缺失时回退滑动 7d / 5h） */
+export function resolveClaudeCycleWindow(qwMode, nowMs = Date.now(), claudeQuota = null) {
   const mode = String(qwMode || "7d").trim() || "7d";
   if (mode === "all") return { startMs: NaN, endMs: NaN, hasWindow: false, label: "全部时间" };
   const winMatch = /^window:(\d+):(\d+)$/.exec(mode);
@@ -198,18 +263,36 @@ export function resolveClaudeCycleWindow(qwMode, nowMs = Date.now()) {
     const startMs = toBjDayStartMs(nowMs);
     return { startMs, endMs: startMs + DAY_MS, hasWindow: true, label: "今日" };
   }
-  if (mode === "5h") return { startMs: nowMs - FIVE_HOURS_MS, endMs: nowMs + 60_000, hasWindow: true, label: "近 5 小时" };
-  if (mode === "prev-5h") return { startMs: nowMs - 2 * FIVE_HOURS_MS, endMs: nowMs - FIVE_HOURS_MS, hasWindow: true, label: "上 5 小时" };
-  if (mode === "prev-7d") return { startMs: nowMs - 2 * SEVEN_DAYS_MS, endMs: nowMs - SEVEN_DAYS_MS, hasWindow: true, label: "上 7 天" };
-  return { startMs: nowMs - SEVEN_DAYS_MS, endMs: nowMs + 60_000, hasWindow: true, label: "近 7 天" };
+  const sessionResetMs = resolveSingleAccountResetMs(claudeQuota, "earliestSessionResetAt", FIVE_HOURS_MS + 3600_000, nowMs);
+  const weekResetMs = resolveSingleAccountResetMs(claudeQuota, "earliestWeekResetAt", SEVEN_DAYS_MS + 6 * 3600_000, nowMs);
+  if (mode === "5h") {
+    return Number.isFinite(sessionResetMs)
+      ? { startMs: sessionResetMs - FIVE_HOURS_MS, endMs: sessionResetMs, hasWindow: true, label: "当前 5h" }
+      : { startMs: nowMs - FIVE_HOURS_MS, endMs: nowMs + 60_000, hasWindow: true, label: "近 5 小时" };
+  }
+  if (mode === "prev-5h") {
+    return Number.isFinite(sessionResetMs)
+      ? { startMs: sessionResetMs - 2 * FIVE_HOURS_MS, endMs: sessionResetMs - FIVE_HOURS_MS, hasWindow: true, label: "上一 5h" }
+      : { startMs: nowMs - 2 * FIVE_HOURS_MS, endMs: nowMs - FIVE_HOURS_MS, hasWindow: true, label: "上 5 小时" };
+  }
+  if (mode === "prev-7d") {
+    return Number.isFinite(weekResetMs)
+      ? { startMs: weekResetMs - 2 * SEVEN_DAYS_MS, endMs: weekResetMs - SEVEN_DAYS_MS, hasWindow: true, label: "上一 7d" }
+      : { startMs: nowMs - 2 * SEVEN_DAYS_MS, endMs: nowMs - SEVEN_DAYS_MS, hasWindow: true, label: "上 7 天" };
+  }
+  return Number.isFinite(weekResetMs)
+    ? { startMs: weekResetMs - SEVEN_DAYS_MS, endMs: weekResetMs, hasWindow: true, label: "当前 7d" }
+    : { startMs: nowMs - SEVEN_DAYS_MS, endMs: nowMs + 60_000, hasWindow: true, label: "近 7 天" };
 }
 
-/** 为独立 Claude 合并池构造可选历史 7d 窗口下拉列表（近 7 天 + 有数据的历史 7 天桶） */
-export function buildClaudeAvailable7dCycles(peerSteps, nowMs = Date.now()) {
+/** 为独立 Claude 账号构造可选历史 7d 窗口下拉列表（优先锚定官方 weekResetsAt，缺失时回退滑动 7d） */
+export function buildClaudeAvailable7dCycles(peerSteps, nowMs = Date.now(), claudeQuota = null) {
   const rows = [];
-  const minTs = peerSteps.length > 0 ? peerSteps[0].ts : nowMs - SEVEN_DAYS_MS;
+  const weekResetMs = resolveSingleAccountResetMs(claudeQuota, "earliestWeekResetAt", SEVEN_DAYS_MS + 6 * 3600_000, nowMs);
+  const anchorEnd = Number.isFinite(weekResetMs) ? weekResetMs : nowMs;
+  const minTs = peerSteps.length > 0 ? peerSteps[0].ts : anchorEnd - SEVEN_DAYS_MS;
   for (let i = 0; i < 6; i += 1) {
-    const end = nowMs - i * SEVEN_DAYS_MS;
+    const end = anchorEnd - i * SEVEN_DAYS_MS;
     const start = end - SEVEN_DAYS_MS;
     let tok = 0;
     for (const s of peerSteps) if (s.ts >= start && s.ts < end) tok += s.tok;
@@ -238,23 +321,12 @@ function fallbackConvIndex(conv) {
   return { steps };
 }
 
-/** 构造独立 Claude 合并池的顶部 SourceSwitcher 卡片（尊重顶栏模型池筛选：选 Gemini 时流量归零供前端自动隐藏） */
-export function buildClaudePoolSummaryCard(peerState, { qwMode = "7d", nowMs = Date.now(), claudeQuota = null, getConvIndex = fallbackConvIndex, matchesModel = null } = {}) {
-  const peers = peerState?.peers && typeof peerState.peers === "object" ? Object.values(peerState.peers) : [];
-  const claudeAccs = [];
-  for (const peer of peers) {
-    if (!peer || !Array.isArray(peer.accounts)) continue;
-    for (const acc of peer.accounts) {
-      if (isClaudePeerAcc(acc)) claudeAccs.push({ acc, peer });
-    }
-  }
-  if (claudeAccs.length === 0) return null;
-
-  const win = resolveClaudeCycleWindow(qwMode, nowMs);
+function summarizeClaudeEntries(entries, { sourceId, label, qwMode = "7d", nowMs = Date.now(), claudeQuota = null, getConvIndex = fallbackConvIndex, matchesModel = null }) {
+  const win = resolveClaudeCycleWindow(qwMode, nowMs, claudeQuota);
   const todayKey = toBjDayKey(nowMs);
   const bestConvById = new Map();
   let latestSynced = "";
-  for (const { acc, peer } of claudeAccs) {
+  for (const { acc, peer } of entries) {
     if (peer.syncedAt && peer.syncedAt > latestSynced) latestSynced = peer.syncedAt;
     for (const conv of acc.conversations || []) {
       if (!conv?.conversationId) continue;
@@ -303,10 +375,9 @@ export function buildClaudePoolSummaryCard(peerState, { qwMode = "7d", nowMs = D
   }
 
   const promptSum = inputTokens + cacheReadTokens;
-  const resolvedQuota = claudeQuota ?? aggregateClaudePoolQuota(peerState, nowMs);
   return {
-    id: CLAUDE_POOL_SOURCE_ID,
-    label: CLAUDE_POOL_LABEL,
+    id: sourceId,
+    label,
     kind: "claude",
     dataDir: "",
     exists: true,
@@ -318,8 +389,31 @@ export function buildClaudePoolSummaryCard(peerState, { qwMode = "7d", nowMs = D
     estimatedCostUsd,
     cacheHitRate: promptSum > 0 ? cacheReadTokens / promptSum : 0,
     lastActiveAt,
-    ...(resolvedQuota ? { claudeQuota: resolvedQuota } : {}),
+    ...(claudeQuota ? { claudeQuota } : {}),
   };
+}
+
+/** 为每台独立 Claude 账号分别构造顶部 SourceSwitcher 卡片（A/B 分开独立展示，尊重顶栏模型池筛选） */
+export function buildClaudeAccountSummaryCards(peerState, { qwMode = "7d", nowMs = Date.now(), getConvIndex = fallbackConvIndex, matchesModel = null } = {}) {
+  const groups = groupClaudeAccounts(peerState);
+  return groups.map((g) => {
+    const accQuota = aggregateClaudePoolQuota(peerState, nowMs, g.sourceId);
+    return summarizeClaudeEntries(g.entries, {
+      sourceId: g.sourceId,
+      label: g.label,
+      qwMode,
+      nowMs,
+      claudeQuota: accQuota,
+      getConvIndex,
+      matchesModel,
+    });
+  });
+}
+
+/** 兼容入口：构造单个汇总或首个独立 Claude 账号卡片 */
+export function buildClaudePoolSummaryCard(peerState, opts = {}) {
+  const cards = buildClaudeAccountSummaryCards(peerState, opts);
+  return cards[0] ?? null;
 }
 
 /** 对合并后的 Claude 会话单步序列执行实测 Prompt 缓存 TTL 衰减反推（与 src/lib/cacheTtl.ts 口径完全对齐） */
@@ -427,20 +521,20 @@ export function computeClaudePoolCacheTtl(stepLists) {
   };
 }
 
-/** 构造独立 Claude 池视图的周期窗口、缓存 TTL 与双窗限额扩展字段 */
-export function buildClaudeViewExtras({ baseQuotaWindow, qwMode, winStartMs, winEndMs, peerSteps, stepLists, claudeQuota, nowMs = Date.now() }) {
-  const cw = resolveClaudeCycleWindow(qwMode, nowMs);
+/** 构造独立 Claude 账号视图的周期窗口、缓存 TTL 与双窗限额扩展字段 */
+export function buildClaudeViewExtras({ activeSource = CLAUDE_POOL_SOURCE_ID, baseQuotaWindow, qwMode, winStartMs, winEndMs, peerSteps, stepLists, claudeQuota, nowMs = Date.now() }) {
+  const cw = resolveClaudeCycleWindow(qwMode, nowMs, claudeQuota);
   const sMs = Number.isFinite(winStartMs) ? winStartMs : cw.startMs;
   const eMs = Number.isFinite(winEndMs) ? winEndMs : cw.endMs;
   let active7dTokens = 0;
   let active5hTokens = 0;
-  const cut7d = nowMs - SEVEN_DAYS_MS;
-  const cut5h = nowMs - FIVE_HOURS_MS;
+  const w7 = resolveClaudeCycleWindow("7d", nowMs, claudeQuota);
+  const w5 = resolveClaudeCycleWindow("5h", nowMs, claudeQuota);
   for (const s of peerSteps || []) {
-    if (s.ts >= cut7d && s.ts <= nowMs) active7dTokens += s.tok;
-    if (s.ts >= cut5h && s.ts <= nowMs) active5hTokens += s.tok;
+    if (s.ts >= w7.startMs && s.ts < w7.endMs) active7dTokens += s.tok;
+    if (s.ts >= w5.startMs && s.ts < w5.endMs) active5hTokens += s.tok;
   }
-  const available7dCycles = buildClaudeAvailable7dCycles(peerSteps || [], nowMs);
+  const available7dCycles = buildClaudeAvailable7dCycles(peerSteps || [], nowMs, claudeQuota);
   const resetMs = claudeQuota?.earliestWeekResetAt ? Date.parse(claudeQuota.earliestWeekResetAt) : NaN;
   const quotaWindow = baseQuotaWindow
     ? {
@@ -461,7 +555,7 @@ export function buildClaudeViewExtras({ baseQuotaWindow, qwMode, winStartMs, win
     : undefined;
   const cacheTtl = computeClaudePoolCacheTtl(stepLists);
   return {
-    activeSource: CLAUDE_POOL_SOURCE_ID,
+    activeSource,
     ...(quotaWindow ? { quotaWindow } : {}),
     ...(claudeQuota ? { claudeQuota } : {}),
     ...(cacheTtl ? { cacheTtl } : {}),

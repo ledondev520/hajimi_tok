@@ -1,10 +1,10 @@
 /**
  * Input: DataSourceInfo、SourcePoolQuotaBadge、ClaudePoolQuotaStatus 与 PeerSyncStatus 类型、@/lib/format 与 @/lib/quotaForecast 格式化工具、@/components/KpiWeeklyQuotaBar 固定周期格式化函数、@/components/ui/tooltip 与 lucide-react 图标。
- * Output: 导出 SourceSwitcherBar 上下分层极简多账号切换条与多机设备切换条（账号条支持邮箱打码/开闭眼切换、就地自定义账号别名持久化、Pi Ultra 紧凑简称与三方上限徽标，以及彻底隔离于“全部”总账的独立 Claude 订阅池胶囊与 5h/7d 双窗余量直览；多机条独立展示全部与活跃远端副机紧凑徽标）及可复用的别名/邮箱脱敏读写工具。
- * Pos: 看板顶部紧凑账号与多机双层状态条层（src/components/SourceSwitcherBar.tsx），将多账号、独立 Claude 池与多机清晰分区，并与家庭车账号选择器共享自定义短名与邮箱隐私开关。
+ * Output: 导出 SourceSwitcherBar 单行横滑极简多账号切换条与多机设备切换条（账号条采用统一横滑交互承载全部、Antigravity、Pi Ultra 与独立分开的各 Claude 账号胶囊，支持邮箱打码/开闭眼切换、就地自定义账号别名持久化、5h/7d 双窗余量直览，且独立 Claude 账号与“全部”总账严格隔离）及可复用的别名/邮箱脱敏读写工具。
+ * Pos: 看板顶部紧凑账号与多机双层状态条层（src/components/SourceSwitcherBar.tsx），与家庭车账号选择器共享自定义短名与邮箱隐私开关。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
-import { memo, useEffect, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { Check, CloudDownload, Eye, EyeOff, Laptop, Layers, Monitor, Pencil, Terminal, Users, X } from "lucide-react";
 import type { DataSourceInfo, PeerSyncStatus, SourcePoolQuotaBadge } from "@/types/telemetry";
 import { formatDateTime, formatPercent, formatTokens, formatUsd } from "@/lib/format";
@@ -255,6 +255,15 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
   const [showEmail, setShowEmail] = useState<boolean>(() => readStoredShowEmail());
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftName, setDraftName] = useState("");
+  const pillNodesRef = useRef<Record<string, HTMLDivElement | null>>({});
+
+  useEffect(() => {
+    if (!activeSource || activeSource === "all") return;
+    const el = pillNodesRef.current[activeSource];
+    if (el && typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ behavior: "smooth", inline: "nearest", block: "nearest" });
+    }
+  }, [activeSource]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -382,7 +391,7 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
     const displayLabel = showEmail ? rawDisplayLabel : maskEmailInLabel(rawDisplayLabel, src.accountEmail);
     const isMergedT3Native = Boolean(src.mergedKinds?.includes("t3") && src.mergedKinds?.includes("native"));
     const kindLabel = isClaudePool
-      ? "独立 Claude 池"
+      ? "独立 Claude 账号"
       : isMergedT3Native
         ? "T3+原生"
         : src.kind === "t3"
@@ -441,6 +450,7 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
       <Tooltip key={src.id}>
         <TooltipTrigger asChild>
           <div
+            ref={(el) => { pillNodesRef.current[src.id] = el; }}
             className={`group inline-flex h-7 shrink-0 items-center rounded-lg border text-xs whitespace-nowrap transition-all tabular-nums ${
               active
                 ? "border-[var(--theme-accent-border)] bg-[var(--theme-accent-soft)] font-semibold text-[var(--theme-text)] shadow-[0_1px_2px_rgba(0,0,0,0.04)]"
@@ -454,7 +464,7 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
               onDoubleClick={() => startEdit(src)}
               className="inline-flex h-full cursor-pointer items-center gap-1.5 pl-2 pr-1.5"
             >
-              <span className={`size-1.5 shrink-0 rounded-full ${active ? "bg-[var(--theme-accent)]" : isClaudePool ? "bg-[#D97757]/75" : "bg-[var(--theme-border-strong)]"}`} />
+              <span className={`size-1.5 shrink-0 rounded-full ${active ? "bg-[var(--theme-accent)]" : "bg-[var(--theme-border-strong)]"}`} />
               {isClaudePool ? (
                 <ClaudeMark />
               ) : src.kind === "t3" ? (
@@ -578,14 +588,15 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
               {claudeQ?.accounts?.length ? (
                 claudeQ.accounts.map((acc) => (
                   <div key={acc.host}>
-                    {acc.label}：5h 余 {acc.sessionRemainingPct !== null ? formatQuotaPct(acc.sessionRemainingPct) : "--"} · 7d 余 {acc.weekRemainingPct !== null ? formatQuotaPct(acc.weekRemainingPct) : "--"}
-                    {acc.weekResetsAt ? `（重置 ${formatDateTime(acc.weekResetsAt).slice(0, 11)}）` : ""}
+                    {claudeQ.accounts.length > 1 ? `${acc.label}：` : ""}5h 余 {acc.sessionRemainingPct !== null ? formatQuotaPct(acc.sessionRemainingPct) : "--"}
+                    {acc.sessionResetsAt ? ` (${formatDateTime(acc.sessionResetsAt).slice(6, 11)})` : ""} · 7d 余 {acc.weekRemainingPct !== null ? formatQuotaPct(acc.weekRemainingPct) : "--"}
+                    {acc.weekResetsAt ? ` (重置 ${formatDateTime(acc.weekResetsAt).slice(0, 11)})` : ""}
                   </div>
                 ))
               ) : (
-                <div>独立 Claude 订阅池（等待限额同步）</div>
+                <div>独立 Claude 订阅账号（等待限额同步）</div>
               )}
-              <div className="font-sans opacity-75">不计入上方“全部”总账，与 Gemini 池彻底隔离</div>
+              <div className="font-sans opacity-75">不计入“全部”总账，与 Gemini 池彻底隔离</div>
             </div>
           )}
           <div className="border-t border-white/15 pt-1 text-[10px] opacity-70">点铅笔或双击可自定义名称</div>
@@ -598,10 +609,10 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
     <div className="space-y-1.5">
       <section
         aria-label="多账号数据源切换"
-        className="theme-account-rail flex flex-col gap-1 rounded-xl border px-1.5 py-1 sm:flex-row sm:items-center sm:justify-between sm:gap-1.5"
+        className="theme-account-rail flex items-center justify-between gap-1.5 rounded-xl border px-1.5 py-1"
       >
         <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-          {/* 全部账号汇总切换项（仅汇总 Antigravity / Pi 池，严格不含独立 Claude 池） */}
+          {/* 全部账号汇总切换项（仅汇总 Antigravity / Pi 池，严格不含独立 Claude 账号） */}
           <Tooltip>
             <TooltipTrigger asChild>
               <button
@@ -626,7 +637,7 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
             </TooltipTrigger>
             <TooltipContent className="space-y-1 p-2.5 text-[11px] tabular-nums">
               <div className="font-semibold">
-                全部账号汇总（{mainSources.length} 个数据源{claudeSources.length > 0 ? " · 不含独立 Claude 池" : ""}）
+                全部账号汇总（{mainSources.length} 个数据源{claudeSources.length > 0 ? " · 不含独立 Claude 账号" : ""}）
               </div>
               <div className="font-mono">
                 总计 {formatUsd(allCostUsd)} · {formatTokens(allTokens)} · {allCalls.toLocaleString("en-US")} 轮
@@ -641,34 +652,31 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
           <span className="mx-0.5 h-3.5 w-px shrink-0 bg-[var(--theme-border)]" />
 
           {mainSources.map(renderSourcePill)}
+
+          {claudeSources.length > 0 && mainSources.length > 0 && (
+            <span className="mx-0.5 h-3.5 w-px shrink-0 bg-[var(--theme-border)]" />
+          )}
+
+          {claudeSources.map(renderSourcePill)}
         </div>
 
-        {(claudeSources.length > 0 || hasAnyEmail) && (
-          <div className="flex shrink-0 items-center justify-between gap-1 border-t border-[var(--theme-border)]/70 pt-1 sm:border-t-0 sm:border-l sm:border-[var(--theme-border-strong)]/60 sm:pt-0 sm:pl-1.5">
-            {claudeSources.length > 0 && (
-              <div className="flex min-w-0 items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-                {claudeSources.map(renderSourcePill)}
-              </div>
-            )}
-            {hasAnyEmail && (
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <button
-                    type="button"
-                    aria-pressed={showEmail}
-                    aria-label={showEmail ? "隐藏并打码邮箱" : "显示完整邮箱"}
-                    onClick={toggleShowEmail}
-                    className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-transparent text-[var(--theme-text-muted)] transition-colors hover:border-[var(--theme-border)] hover:bg-[var(--theme-surface-elevated)] hover:text-[var(--theme-text)]"
-                  >
-                    {showEmail ? <Eye className="size-3.5" /> : <EyeOff className="size-3.5" />}
-                  </button>
-                </TooltipTrigger>
-                <TooltipContent className="text-[11px]">
-                  {showEmail ? "点击隐藏并打码邮箱" : "点击显示完整邮箱"}
-                </TooltipContent>
-              </Tooltip>
-            )}
-          </div>
+        {hasAnyEmail && (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                aria-pressed={showEmail}
+                aria-label={showEmail ? "隐藏并打码邮箱" : "显示完整邮箱"}
+                onClick={toggleShowEmail}
+                className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-transparent text-[var(--theme-text-muted)] transition-colors hover:border-[var(--theme-border)] hover:bg-[var(--theme-surface-elevated)] hover:text-[var(--theme-text)]"
+              >
+                {showEmail ? <Eye className="size-3.5" /> : <EyeOff className="size-3.5" />}
+              </button>
+            </TooltipTrigger>
+            <TooltipContent className="text-[11px]">
+              {showEmail ? "点击隐藏并打码邮箱" : "点击显示完整邮箱"}
+            </TooltipContent>
+          </Tooltip>
         )}
       </section>
       {hasPeers && renderPeerRow()}

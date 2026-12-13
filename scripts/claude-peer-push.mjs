@@ -1,6 +1,6 @@
 /**
  * Input: Node 20+ 内置模块、环境变量（MITOK_CLOUD_URL/MITOK_PUSH_TOKEN/HOST_LABEL/CLAUDE_PROJECTS_DIRS/CLAUDE_USAGE_LATEST/CLAUDE_LIMIT_STATE/CLAUDE_SCAN_CACHE/CLAUDE_PUSH_STATE/CLAUDE_MAX_DAYS）与本地 Claude Code JSONL 会话日志。
- * Output: 导出 parseResetTimeIso、normalizeClaudeModelName、calculateClaudeStepCost、scanClaudeProjectsIncremental、buildClaudePeerPayload 与 runClaudePeerPush；零第三方依赖增量扫描 ~/.claude/projects JSONL 与官方 5h/7d 限额快照，脱敏 gzip 增量推送至 MiTok Cloud Run /api/peer-ledger（统一归入独立 claude:pool，不混入 Antigravity/Gemini 池）。
+ * Output: 导出 parseResetTimeIso、normalizeClaudeModelName、calculateClaudeStepCost、scanClaudeProjectsIncremental、buildClaudePeerPayload 与 runClaudePeerPush；零第三方依赖增量扫描 ~/.claude/projects JSONL 与官方 5h/7d 限额快照，脱敏 gzip 增量推送至 MiTok Cloud Run /api/peer-ledger（按主机拆分为独立 claude:<host> 账号，不混入 Antigravity/Gemini 池）。
  * Pos: 独立 Claude 订阅机器（A / B VPS）轻量化增量采集与 Cloud Run 上报脚本（scripts/claude-peer-push.mjs，兼容 Node 20+ 与 Node 22）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -12,8 +12,6 @@ import zlib from "node:zlib";
 import { pathToFileURL } from "node:url";
 
 const TOKENS_PER_MILLION = 1_000_000;
-const CLAUDE_POOL_SOURCE_ID = "claude:pool";
-const CLAUDE_POOL_LABEL = "Claude";
 const CLAUDE_MODEL_PRICING = [
   { pattern: "fable 5.2", input: 8.0, cacheWrite: 10.0, cacheRead: 0.2, output: 40.0 },
   { pattern: "fable", input: 10.0, cacheWrite: 12.5, cacheRead: 1.0, output: 50.0 },
@@ -278,10 +276,12 @@ function buildClaudeQuotaSnapshot(host, latestFile, limitStateFile, nowMs) {
   };
 }
 
-/** 构造单台 Claude VPS 上报给 MiTok Cloud Run 的脱敏 PeerLedgerPayload（统一归入 claude:pool） */
+/** 构造单台 Claude VPS 上报给 MiTok Cloud Run 的脱敏 PeerLedgerPayload（按账号独立上报为 claude:<host>） */
 export function buildClaudePeerPayload(opts = {}) {
   const host = String(opts.host || process.env.HOST_LABEL || "A").trim().toUpperCase().slice(0, 16) || "A";
-  const peerId = `claude-${host.toLowerCase().replace(/[^a-z0-9_-]+/g, "-")}`;
+  const hostSlug = host.toLowerCase().replace(/[^a-z0-9_-]+/g, "-") || "a";
+  const peerId = `claude-${hostSlug}`;
+  const sourceId = `claude:${hostSlug}`;
   const label = `Claude ${host}`;
   const maxDays = Math.max(7, Number(opts.maxDays || process.env.CLAUDE_MAX_DAYS || 30) || 30);
   const nowMs = Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
@@ -403,8 +403,8 @@ export function buildClaudePeerPayload(opts = {}) {
   const claudeQuota = buildClaudeQuotaSnapshot(host, opts.latestFile, opts.limitStateFile, nowMs);
   const accounts = [
     {
-      sourceId: CLAUDE_POOL_SOURCE_ID,
-      label: CLAUDE_POOL_LABEL,
+      sourceId,
+      label,
       kind: "claude",
       ...(lifetimeTotalTokens > 0 ? { lifetimeTotalTokens } : {}),
       ...(claudeQuota ? { claudeQuota } : {}),
