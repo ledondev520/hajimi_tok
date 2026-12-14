@@ -9,7 +9,7 @@
 - `update.test.ts`｜轻量手动更新（`update.mjs` 含空格/中文/符号链接入口识别、外部 `git pull` 陈旧构建补编与 `npm ci` 回滚）与常驻服务管理（`service.mjs` PATH/HOME 与守护退订开关持久化、`AGY_SKIP_STATUSLINE_INSTALL=1`、旧 plist 迁移、回滚与防误删）隔离沙箱测试
 - `scriptsHardening.test.ts`｜远程部署密钥 YAML 转义、SSH 主机与目录安全引号、`post-update.sh` 锁与模板指纹、`COOKIE_NAME` 环境变量校验、plist XML 转义、`POLL_MS`/副机参数有限数校验、增量补丁删除置 `null`、副机 env 键保留、Hook 包装命令防覆盖与 `decide-ops.mjs` 失败降级/脱敏回归测试
 - `workspaceNormalize.test.ts`｜git/T3/Swarm 工作树项目归并、未绑定与临时目录合为「临时对话」、空壳会话过滤、T3 归档状态同步与子代理继承、跨源去重与落盘缓存单测
-- `theme.test.ts`｜外观明暗模式规范化、localStorage 持久化回显、跟随系统解析、8 套视觉主题预设（含 Tremor）与旧预设迁移、`index.html` 冷启动 `bgMap` 同步、虚拟 CSS 变量覆盖及平滑贝塞尔曲线路径单测
+- `theme.test.ts`｜外观明暗模式规范化、localStorage 持久化回显、跟随系统解析、8 套视觉主题预设（含 Tremor）与旧预设迁移、`index.html` 冷启动 `bgMap` 同步、虚拟 CSS 变量覆盖、平滑贝塞尔曲线路径、按日柱图反筛、重置日历来源标注与家庭车摘要/心跳 SSR 回归单测
 - `blessings.test.ts`｜MiTok Logo 三连击隐藏彩蛋 30 句吉祥话唯一性、无 emoji 校验与洗牌抽签不重复单测
 - `remoteBoard.test.ts`｜通用远程看板服务端（`deploy/remote-board/server.mjs` + `peerMerge.mjs` + `peerStore.mjs`）静态图标公开访问、口令门禁、SW 离线壳、全量/增量 gzip 推送、副机双向增量同步（Delta Upsert / Delta Pull）、多机云端直合零双算与 VPS 磁盘持久化集成测试
 - `remoteBoardCr.test.ts`｜远程看板 CR 专项回归单测（300 节点裁切防旧步双算、同 `accountKey` 首源优先、空闲 7d 与副机壳 `quotaWindow` 回填、GCS 412→503 不提前推进 generation、128MiB 持久化上限 413 护栏、畸形 `{}` 拒绝就绪、反代可信 IP 右侧跳提取及 Argon/Carbon 归入 `pool:gemini`）
@@ -22,7 +22,7 @@
 - `familyPool.test.ts`｜家庭拼车纯 7d 总池百分比平分、校准黑洞反推、重置前余量宽限期、远程看板成员令牌越权拦截与强制匿名、Token 轮换及本地 PreInvocation 百分比提醒去重集成测试
 - `fastBoot.test.ts`｜远程看板轻量高速首屏（剥离同源 `crossorigin` 消除 Safari 双 TLS 握手、保持外链 CSS 不膨胀 HTML、轻量 Brotli `GET /`、单源 ETag 规范去重、远程 `GET /api/calibrations` 实时 `liveQuota` 叠加、本地 aggregator 自动刷盘更新周校准与早启动 fetch 不匹配自动中止）回归测试
 - `incrementalScan.test.ts`｜`transcript.jsonl` 增量尾部/半行/截断解析、SQLite `gen_metadata` 主键尾部增量扫描、`GET /api/sources?lite=1` 与根静态 PNG `ETag`/304 缓存回归测试
-- `resetCrowdSync.test.ts`｜本机官方 `live-quota` 锚点优先覆盖 18h 公共偏移、远端/共建重置表 12h 择早归并，以及 Supabase 全网共建重置日历匿名拉取与已登录脱敏上报单测
+- `resetCrowdSync.test.ts`｜本机官方 `live-quota` 锚点优先覆盖 18h 公共偏移、远端/共建重置表 12h 择早归并、Supabase 全网共建重置日历匿名拉取与已登录脱敏上报，以及重置类型二分类（自然重置 / 提前重置）与四态元数据单测
 - `piSource.test.ts`｜Pi / omp（`google-ai-ultra`）只读 JSONL 采集与 `inheritedThroughEntryId` 防复算（标记缺失 fail-open、旧版 `tan-fork-boundary`）、OpenCode（`opencode.db` `providerID=google-ai-plan`）只读 SQLite 采集与 fork 去重/推理输出拆分、Gemini 4 官方牌价估算、零凭证读取、严格拆源不并入 Antigravity 周池及脱敏 `peer-push` 载荷单测
 - `thirdPartyQuota.test.ts`｜第三方 Google AI Ultra 独立池（Pi / omp / OpenCode）固定周期（2026-12-10 ~ 2027-01-09）、官方周满额反算 20x/5x 上限、429 报错捕获与触顶/恢复逻辑，以及官方 Antigravity 配额耗尽报错精确归零（0.1% → 0%）与自动恢复单测
 - `familyMemberMatch.test.ts`｜家庭拼车 `resolvePeerMemberId` 最长成员 id 前缀归属，避免短 id 抢走 `${id}__` 子成员用量

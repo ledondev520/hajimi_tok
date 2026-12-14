@@ -1,7 +1,7 @@
 /**
- * Input: React 状态与副作用钩子、QuotaResetEvent 类型、@/lib/format 日历事件构造与时间格式化工具、@/lib/theme 主题控制器、@/components/ui 基础组件与 lucide-react 图标。
- * Output: 导出 ResetCalendarPage 独立重置日历与登记管理页面（挂载于 /calendar 路由，账号下拉仅列参与 Antigravity 周配额重置的非 Pi 源）。
- * Pos: 可视化展示每一次实际登记重置与 +7 天自然重置日期对照，过滤 Pi 独立试点池源并支持在线登记/删除重置时间（src/components/ResetCalendarPage.tsx）。
+ * Input: React 状态与副作用钩子、QuotaResetEvent 类型、@/lib/format 日历事件构造与网格合并工具、@/lib/theme 主题控制器、SourceSwitcherBar 隐私/别名工具、ResetCalendarList 清单组件、@/components/ui 基础组件与 lucide-react 图标。
+ * Output: 导出 ResetCalendarPage 独立重置日历页面（挂载于 /calendar 路由，直接用 Google / Claude 品牌 Logo 展示全池重置、以绿/黄区分自然与提前重置、提供下轮倒计时速览、隐私脱敏账号切换与清单跳转定位）。
+ * Pos: 纯浏览型配额重置月历（自动读取本机实时配额与公共重置波次，免手工填写，点击月历或清单速览历史重置节点）（src/components/ResetCalendarPage.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -10,28 +10,40 @@ import {
   CalendarDays,
   ChevronLeft,
   ChevronRight,
-  Plus,
-  Trash2,
 } from "lucide-react";
 import type { DataSourceInfo, QuotaResetEvent } from "@/types/telemetry";
 import {
   buildResetCalendarItems,
+  filterCalendarGridItems,
   formatCycleCountdown,
   formatDateTime,
   resolveResetCalendarItemMeta,
   toLocalDayKey,
   type ResetCalendarItem,
-  type ResetCalendarItemState,
 } from "@/lib/format";
 import { useAvatarMilestoneState } from "@/lib/avatarMilestones";
 import type { ThemeController } from "@/lib/theme";
 import { BrandLogo } from "@/components/BrandLogo";
 import { GithubRepoButton } from "@/components/GithubRepoButton";
+import {
+  cleanDisplayResetNote,
+  POOL_LABEL,
+  PoolBrandMark,
+  ResetCalendarLegend,
+  ResetCalendarList,
+  ResetDayDetailPanel,
+  type ResetPairedRow,
+} from "@/components/ResetCalendarList";
+import {
+  maskAccountEmail,
+  maskEmailInLabel,
+  readStoredShowEmail,
+  readStoredSourceAliases,
+  SOURCE_PREFS_EVENT,
+} from "@/components/SourceSwitcherBar";
 import { ThemeSwitcher } from "@/components/ThemeSwitcher";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
 import {
   Select,
   SelectContent,
@@ -42,31 +54,12 @@ import {
 import { TooltipProvider } from "@/components/ui/tooltip";
 
 const WEEKDAYS = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]; // 月历表头（周一为首列）
-const POOL_LABEL: Record<QuotaResetEvent["pool"], string> = {
-  all: "双池",
-  gemini: "Gemini",
-  claude: "Claude",
-};
-const ACTUAL_POOL_BG: Record<QuotaResetEvent["pool"], string> = {
-  all: "bg-emerald-600",
-  gemini: "bg-sky-600",
-  claude: "bg-violet-600",
-};
-const NATURAL_DOT_CLS: Record<Exclude<ResetCalendarItemState, "actual">, string> = {
-  upcoming: "border border-dashed border-amber-500 bg-amber-500/25",
-  completed: "border border-dashed border-[var(--theme-border-strong)] bg-[var(--theme-surface-muted)]",
-  superseded: "border border-dashed border-[var(--theme-border)] bg-[var(--theme-surface-muted)] opacity-55",
-};
-const NATURAL_PILL_CLS: Record<Exclude<ResetCalendarItemState, "actual">, string> = {
-  upcoming: "border border-dashed border-amber-500/75 bg-amber-500/12 font-medium text-amber-800 dark:text-amber-300",
-  completed: "border border-dashed border-[var(--theme-border-strong)]/60 bg-[var(--theme-surface-muted)]/60 text-[var(--theme-text-muted)]",
-  superseded: "border border-dashed border-[var(--theme-border)] bg-[var(--theme-surface-muted)]/50 text-[var(--theme-text-muted)] opacity-60 line-through",
-};
-const NATURAL_DETAIL_DOT_CLS: Record<Exclude<ResetCalendarItemState, "actual">, string> = {
-  upcoming: "bg-amber-500",
-  completed: "bg-[var(--theme-border-strong)]",
-  superseded: "bg-[var(--theme-border)]",
-};
+const NATURAL_CHIP_CLS =
+  "border border-emerald-500/50 bg-emerald-500/12 text-[var(--theme-text)]";
+const UPCOMING_NATURAL_CHIP_CLS =
+  "border border-dashed border-emerald-500/60 bg-emerald-500/8 text-emerald-800 dark:text-emerald-300";
+const EARLY_CHIP_CLS =
+  "border border-amber-500/55 bg-amber-500/15 text-amber-900 dark:text-amber-200";
 
 /** 判断数据源是否为独立非 Antigravity 池源（Pi 或独立 Claude 订阅池） */
 const isNonQuotaSourceId = (id: string) => id.startsWith("pi:") || id.includes(":pi:") || id.startsWith("claude:");
@@ -75,16 +68,28 @@ const isNonQuotaSourceId = (id: string) => id.startsWith("pi:") || id.includes("
 const firstQuotaSourceId = (list: DataSourceInfo[]) =>
   (list.find((s) => s.kind !== "pi" && s.kind !== "claude" && !isNonQuotaSourceId(s.id)) ?? list[0])?.id ?? "";
 
-/** 将 Date 对象格式化为 datetime-local 输入框所需的 YYYY-MM-DDTHH:mm 本地文本 */
-function toDatetimeLocalValue(d: Date): string {
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${toLocalDayKey(d)}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+/** 复用主面板隐私与自定义别名策略格式化账号下拉展示文本 */
+function formatSourceOptionLabel(
+  src: DataSourceInfo,
+  aliases: Record<string, string>,
+  showEmail: boolean
+): string {
+  const custom = aliases[src.id]?.trim();
+  const base = custom || (showEmail ? src.label : maskEmailInLabel(src.label, src.accountEmail));
+  if (!src.accountEmail) return base;
+  const displayEmail = showEmail ? src.accountEmail : maskAccountEmail(src.accountEmail);
+  if (
+    base.toLowerCase().includes(src.accountEmail.toLowerCase()) ||
+    base.toLowerCase().includes(displayEmail.toLowerCase())
+  ) {
+    return base;
+  }
+  return `${base} · ${displayEmail}`;
 }
 
 /**
- * 职责：渲染独立重置日历页面，支持登记/删除每次重置时刻，并在月历与明细表中对照「实际重置」与「+7 天自然重置」。
- * 思路：1) 读写 /api/resets 持久化至 ~/.hamiji-sta/resets.json；2) 复用 buildResetCalendarItems 生成双轨日历项；3) 以标准周一到周日网格展示全月重置节点。
- * 返回值：完整独立页面节点。
+ * 职责：渲染独立重置日历页面，支持登记/删除每次重置时刻，并在月历与明细表中明确区分「自然重置 / 提前重置 / 公共公布」与「+7 天自然重置」。
+ * 思路：1) 读写 /api/resets 持久化至 ~/.hamiji-sta/resets.json；2) 复用 buildResetCalendarItems 生成带来源标注的双轨日历项；3) 顶栏展示各池下轮自然重置倒计时与池子筛选，支持点击空日期快速补登与清单定位。
  */
 export function ResetCalendarPage({
   theme,
@@ -95,10 +100,10 @@ export function ResetCalendarPage({
   onNavigateHome?: () => void;
   initialSources?: DataSourceInfo[];
 }) {
-  // 0. 主题、重置记录列表、当前查看月份、选中日期与登记表单状态
   const avatar = useAvatarMilestoneState(0, theme.resolvedMode, true);
   const [sources, setSources] = useState<DataSourceInfo[]>(() => initialSources ?? []);
-  // 账号下拉仅展示参与 Antigravity 周配额重置的源：过滤 Pi 独立试点池源，全被过滤时保留原列表
+  const [sourceAliases, setSourceAliases] = useState<Record<string, string>>(() => readStoredSourceAliases());
+  const [showEmail, setShowEmail] = useState<boolean>(() => readStoredShowEmail());
   const quotaSources = useMemo(() => {
     const filtered = sources.filter((s) => s.kind !== "pi" && s.kind !== "claude" && !isNonQuotaSourceId(s.id));
     return filtered.length > 0 ? filtered : sources;
@@ -116,9 +121,9 @@ export function ResetCalendarPage({
   activeSourceRef.current = activeSource;
   const loadAbortRef = useRef<AbortController | null>(null);
   const loadSeqRef = useRef(0);
+  const calendarCardRef = useRef<HTMLDivElement | null>(null);
   const [resets, setResets] = useState<QuotaResetEvent[]>([]);
   const [loading, setLoading] = useState(true);
-  const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -133,20 +138,26 @@ export function ResetCalendarPage({
       document.removeEventListener("visibilitychange", tick);
     };
   }, []);
-  const [viewYear, setViewYear] = useState(() => new Date(nowMs).getFullYear());
-  const [viewMonth, setViewMonth] = useState(() => new Date(nowMs).getMonth()); // 0-based
 
-  const [inputDatetime, setInputDatetime] = useState(() => {
-    const d = new Date();
-    d.setMinutes(0, 0, 0);
-    return toDatetimeLocalValue(d);
-  });
-  const [inputPool, setInputPool] = useState<QuotaResetEvent["pool"]>("all");
-  const [inputNote, setInputNote] = useState("");
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const syncPrefs = () => {
+      setSourceAliases(readStoredSourceAliases());
+      setShowEmail(readStoredShowEmail());
+    };
+    window.addEventListener(SOURCE_PREFS_EVENT, syncPrefs);
+    window.addEventListener("storage", syncPrefs);
+    return () => {
+      window.removeEventListener(SOURCE_PREFS_EVENT, syncPrefs);
+      window.removeEventListener("storage", syncPrefs);
+    };
+  }, []);
+
+  const [viewYear, setViewYear] = useState(() => new Date(nowMs).getFullYear());
+  const [viewMonth, setViewMonth] = useState(() => new Date(nowMs).getMonth());
   const sourceQuery = activeSource ? `?source=${encodeURIComponent(activeSource)}` : "";
 
   useEffect(() => {
-    // 路由内跳转已有主面板传入的 sources 时零请求直用；直开 /calendar 则走 lite=1 极速元数据路径免触发全历史聚合
     if (initialSources && initialSources.length > 0) {
       setSources(initialSources);
       if (!activeSource && initialSources.length > 1) setActiveSource(firstQuotaSourceId(initialSources));
@@ -202,42 +213,6 @@ export function ResetCalendarPage({
     };
   }, [loadResets]);
 
-  const handleAddReset = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const parsed = new Date(inputDatetime);
-    if (Number.isNaN(parsed.getTime())) {
-      setErrorMsg("请选择有效的日期时间");
-      return;
-    }
-    const reqSource = activeSource;
-    setSubmitting(true);
-    setErrorMsg(null);
-    try {
-      const res = await fetch(`/api/resets${sourceQuery}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          timestamp: parsed.toISOString(),
-          pool: inputPool,
-          note: inputNote.trim(),
-        }),
-      });
-      const data = (await res.json().catch(() => ({}))) as { resets?: QuotaResetEvent[]; error?: string };
-      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-      if (activeSourceRef.current !== reqSource) return;
-      setResets(Array.isArray(data.resets) ? data.resets : []);
-      setInputNote("");
-      setViewYear(parsed.getFullYear());
-      setViewMonth(parsed.getMonth());
-    } catch (err) {
-      if (activeSourceRef.current === reqSource) {
-        setErrorMsg(err instanceof Error ? err.message : "登记失败");
-      }
-    } finally {
-      setSubmitting(false);
-    }
-  };
-
   const handleDeleteReset = async (id: string) => {
     const reqSource = activeSource;
     try {
@@ -255,23 +230,24 @@ export function ResetCalendarPage({
     }
   };
 
-  // 1.1. 构造双轨日历事件并按本地日期分组
+  // 1.1. 构造双轨日历事件并过滤网格展示项（去掉已作废的幽灵 +7d，并合并同日/24h 内已落盘的自然重置）
   const calendarItems = useMemo(() => buildResetCalendarItems(resets, nowMs), [resets, nowMs]);
+  const gridItems = useMemo(() => filterCalendarGridItems(calendarItems), [calendarItems]);
   const itemsByDay = useMemo(() => {
     const map = new Map<string, ResetCalendarItem[]>();
-    for (const item of calendarItems) {
+    for (const item of gridItems) {
       const list = map.get(item.dayKey) ?? [];
       list.push(item);
       map.set(item.dayKey, list);
     }
     return map;
-  }, [calendarItems]);
+  }, [gridItems]);
 
   // 1.2. 构造当前月的 6×7 或 5×7 日期格子（周一作为第一列）
   const todayKey = useMemo(() => toLocalDayKey(new Date(nowMs)), [nowMs]);
   const monthCells = useMemo(() => {
     const firstDay = new Date(viewYear, viewMonth, 1);
-    const startOffset = (firstDay.getDay() + 6) % 7; // 周一=0 .. 周日=6
+    const startOffset = (firstDay.getDay() + 6) % 7;
     const daysInMonth = new Date(viewYear, viewMonth + 1, 0).getDate();
     const totalCells = Math.ceil((startOffset + daysInMonth) / 7) * 7;
     const cells: Array<{ date: Date; dayKey: string; inMonth: boolean }> = [];
@@ -292,8 +268,8 @@ export function ResetCalendarPage({
     setViewMonth(d.getMonth());
   };
 
-  // 1.3. 整理倒序重置记录对照表（关联对应 +7d 自然重置与实际时长）
-  const pairedRows = useMemo(() => {
+  // 1.3. 整理倒序重置记录对照表（关联对应 +7d 自然重置与来源标注）
+  const pairedRows = useMemo<ResetPairedRow[]>(() => {
     const natById = new Map<string, ResetCalendarItem>();
     const actById = new Map<string, ResetCalendarItem>();
     for (const it of calendarItems) {
@@ -308,6 +284,40 @@ export function ResetCalendarPage({
         natural: natById.get(r.id),
       }));
   }, [resets, calendarItems]);
+
+  // 1.4. 提取各池即将到来的下一轮 +7d 自然重置倒计时（供顶部摘要条一眼速览）
+  const upcomingSummary = useMemo(() => {
+    return (["gemini", "claude"] as const)
+      .map((pool) => {
+        const hit = pairedRows.find(
+          (row) =>
+            (row.reset.pool === pool || row.reset.pool === "all") &&
+            row.natural &&
+            row.natural.supersededByMs == null &&
+            row.natural.timestampMs > nowMs
+        );
+        if (!hit?.natural) return null;
+        return {
+          pool,
+          label: POOL_LABEL[pool],
+          dayKey: hit.natural.dayKey,
+          tsMs: hit.natural.timestampMs,
+          dateText: formatDateTime(new Date(hit.natural.timestampMs).toISOString()).slice(0, 11),
+          remText: formatCycleCountdown(hit.natural.timestampMs - nowMs),
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+  }, [pairedRows, nowMs]);
+
+  const handleJumpToDay = useCallback((tsMs: number, dayKey: string) => {
+    const d = new Date(tsMs);
+    if (!Number.isNaN(d.getTime())) {
+      setViewYear(d.getFullYear());
+      setViewMonth(d.getMonth());
+    }
+    setSelectedDayKey(dayKey);
+    calendarCardRef.current?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+  }, []);
 
   return (
     <TooltipProvider delayDuration={120}>
@@ -324,6 +334,7 @@ export function ResetCalendarPage({
                   value={activeSource || quotaSources[0].id}
                   onValueChange={(next) => {
                     setActiveSource(next);
+                    setSelectedDayKey(null);
                     setLoading(true);
                     const url = new URL(window.location.href);
                     url.searchParams.set("source", next);
@@ -333,16 +344,14 @@ export function ResetCalendarPage({
                   <SelectTrigger
                     aria-label="切换重置日历账号"
                     size="sm"
-                    className="h-7 max-w-[110px] rounded-lg px-2 text-xs sm:h-8 sm:min-w-[116px] sm:max-w-none sm:px-2.5"
+                    className="h-7 max-w-[130px] rounded-lg px-2 text-xs sm:h-8 sm:min-w-[128px] sm:max-w-[260px] sm:px-2.5"
                   >
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
                     {quotaSources.map((src) => (
                       <SelectItem key={src.id} value={src.id}>
-                        {src.accountEmail && !src.label.toLowerCase().includes(src.accountEmail.toLowerCase())
-                          ? `${src.label} · ${src.accountEmail}`
-                          : src.label}
+                        {formatSourceOptionLabel(src, sourceAliases, showEmail)}
                       </SelectItem>
                     ))}
                   </SelectContent>
@@ -372,7 +381,7 @@ export function ResetCalendarPage({
           </div>
         </header>
 
-        <main className="mx-auto max-w-[1320px] space-y-5 px-4 py-5 sm:px-6">
+        <main className="mx-auto max-w-[1320px] space-y-4 px-4 py-5 sm:px-6">
           {errorMsg && (
             <div
               role="alert"
@@ -382,86 +391,21 @@ export function ResetCalendarPage({
             </div>
           )}
 
-          {/* 极简登记条（移动端两行整齐网格，桌面端单行对齐） */}
-          <Card className="py-3.5 sm:py-4">
-            <CardContent className="px-3.5 sm:px-5">
-              <form
-                onSubmit={handleAddReset}
-                className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:gap-2.5"
-              >
-                <div className="flex items-center gap-2">
-                  <Input
-                    type="datetime-local"
-                    value={inputDatetime}
-                    onChange={(e) => setInputDatetime(e.target.value)}
-                    aria-label="重置日期与时间"
-                    required
-                    className="h-8 min-w-0 flex-1 rounded-lg font-mono text-xs tabular-nums sm:w-48 sm:flex-none"
-                  />
-                  <Select
-                    value={inputPool}
-                    onValueChange={(v) => setInputPool(v as QuotaResetEvent["pool"])}
-                  >
-                    <SelectTrigger
-                      aria-label="配额池"
-                      size="sm"
-                      className="h-8 w-24 shrink-0 rounded-lg text-xs"
-                    >
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="all">双池</SelectItem>
-                      <SelectItem value="gemini">Gemini</SelectItem>
-                      <SelectItem value="claude">Claude</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
-                <div className="flex min-w-0 flex-1 items-center gap-2">
-                  <Input
-                    type="text"
-                    value={inputNote}
-                    onChange={(e) => setInputNote(e.target.value)}
-                    placeholder="备注（可选）"
-                    className="h-8 min-w-0 flex-1 rounded-lg text-xs"
-                  />
-                  <Button
-                    type="submit"
-                    size="sm"
-                    disabled={submitting}
-                    className="h-8 shrink-0 rounded-lg px-3.5 text-xs"
-                  >
-                    <Plus className="size-3.5" />
-                    {submitting ? "保存中" : "登记"}
-                  </Button>
-                </div>
-              </form>
-            </CardContent>
-          </Card>
-
-          {/* 月历视图：同时标注实际重置与 +7 天自然重置 */}
-          <Card className="gap-3 py-4">
-            <CardHeader className="px-5 pb-0">
+          {/* 月历视图：全池直出，以 Google / Claude 品牌 Logo 取代色块，绿/黄两态区分自然与提前重置 */}
+          <Card ref={calendarCardRef} className="gap-3 py-4">
+            <CardHeader className="space-y-2.5 px-5 pb-0">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2.5">
+                <div className="flex flex-wrap items-center gap-2">
                   <CalendarDays className="theme-accent-icon size-4" />
                   <CardTitle className="text-[13px] font-semibold tracking-tight text-[var(--theme-text)] tabular-nums">
                     {viewYear} 年 {viewMonth + 1} 月
                   </CardTitle>
                   <div className="flex items-center gap-1">
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="xs"
-                      aria-label="上一月"
-                      onClick={() => shiftMonth(-1)}
-                      className="h-7 w-7 rounded-md p-0"
-                    >
+                    <Button type="button" variant="outline" size="xs" aria-label="上一月" onClick={() => shiftMonth(-1)} className="h-7 w-7 rounded-md p-0">
                       <ChevronLeft className="size-3.5" />
                     </Button>
                     <Button
-                      type="button"
-                      variant="outline"
-                      size="xs"
+                      type="button" variant="outline" size="xs"
                       onClick={() => {
                         const t = new Date();
                         setViewYear(t.getFullYear());
@@ -471,47 +415,32 @@ export function ResetCalendarPage({
                     >
                       今天
                     </Button>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="xs"
-                      aria-label="下一月"
-                      onClick={() => shiftMonth(1)}
-                      className="h-7 w-7 rounded-md p-0"
-                    >
+                    <Button type="button" variant="outline" size="xs" aria-label="下一月" onClick={() => shiftMonth(1)} className="h-7 w-7 rounded-md p-0">
                       <ChevronRight className="size-3.5" />
                     </Button>
                   </div>
                 </div>
-
-                {/* 直观图例：分池实底（实际重置）+ 三态虚线（预计 / 已满 / 已提前重置覆盖） */}
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[11px] text-[var(--theme-text-muted)]">
-                  <span className="inline-flex items-center gap-1.5">
-                    <span className="inline-block size-2 rounded-full bg-sky-600" />
-                    Gem
-                  </span>
-                  <span className="inline-flex items-center gap-1.5">
-                    <span className="inline-block size-2 rounded-full bg-violet-600" />
-                    Cla
-                  </span>
-                  <span className="inline-flex items-center gap-1.5">
-                    <span className="inline-block size-2 rounded-full bg-emerald-600" />
-                    双池
-                  </span>
-                  <span aria-hidden="true" className="text-[var(--theme-border-strong)]">|</span>
-                  <span className="inline-flex items-center gap-1.5">
-                    <span className="inline-block size-2 rounded-xs border border-dashed border-amber-500 bg-amber-500/15" />
-                    待到期 +7d
-                  </span>
-                  <span className="inline-flex items-center gap-1.5">
-                    <span className="inline-block size-2 rounded-xs border border-dashed border-[var(--theme-border-strong)] bg-[var(--theme-surface-muted)]" />
-                    已满 7d
-                  </span>
-                  <span className="inline-flex items-center gap-1 rounded border border-dashed border-[var(--theme-border)] bg-[var(--theme-surface-muted)]/50 px-1.5 py-px text-[10px] line-through opacity-75">
-                    被提前重置
-                  </span>
-                </div>
+                <ResetCalendarLegend />
               </div>
+
+              {/* 下轮自然重置速览（有未到期周期时展示，点击直跳对应日期） */}
+              {upcomingSummary.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  {upcomingSummary.map((u) => (
+                    <button
+                      key={u.pool}
+                      type="button"
+                      onClick={() => handleJumpToDay(u.tsMs, u.dayKey)}
+                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-[var(--theme-border)] bg-[var(--theme-surface-solid)] px-2.5 py-0.5 text-[11px] text-[var(--theme-text)] transition-colors hover:border-[var(--theme-border-strong)] tabular-nums"
+                    >
+                      <PoolBrandMark pool={u.pool} sizeClass="size-3" />
+                      <span className="text-[var(--theme-text-muted)]">下轮自然</span>
+                      <span className="font-mono font-medium">{u.dateText}</span>
+                      <span className="font-mono text-emerald-700 dark:text-emerald-300">剩 {u.remText}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
             </CardHeader>
 
             <CardContent className="px-3 sm:px-5">
@@ -533,6 +462,7 @@ export function ResetCalendarPage({
                       key={cell.dayKey}
                       role={hasItems ? "button" : undefined}
                       tabIndex={hasItems ? 0 : undefined}
+                      title={hasItems ? "点击查看当日重置明细" : undefined}
                       onClick={() => {
                         if (!hasItems) return;
                         setSelectedDayKey((prev) => (prev === cell.dayKey ? null : cell.dayKey));
@@ -568,41 +498,51 @@ export function ResetCalendarPage({
                         </span>
                       </div>
 
-                      {/* 移动端（<640px）：色点/短条指示器，避免截成 0… 1… 残字，点击下方展开当日完整明细 */}
+                      {/* 移动端/窄屏（<640px）：绿框=自然重置、黄框=提前重置，纯品牌 Logo 单行紧凑不撑高 */}
                       {hasItems && (
                         <div className="flex flex-wrap items-center justify-center gap-1 pt-0.5 sm:hidden">
                           {dayItems.map((it) => {
                             const meta = resolveResetCalendarItemMeta(it, nowMs);
-                            const dotCls =
-                              meta.state === "actual"
-                                ? ACTUAL_POOL_BG[it.pool]
-                                : NATURAL_DOT_CLS[meta.state];
+                            const isEarly = meta.state === "actual" && meta.resetOrigin === "early";
+                            const isUpcoming = meta.state === "upcoming";
+                            const chipCls = isEarly
+                              ? EARLY_CHIP_CLS
+                              : isUpcoming
+                                ? UPCOMING_NATURAL_CHIP_CLS
+                                : NATURAL_CHIP_CLS;
                             return (
                               <span
                                 key={it.key}
-                                className={`inline-block h-2 w-2 rounded-full ${dotCls}`}
-                                aria-label={`${meta.pillLabel} ${meta.statusLabel}`}
-                              />
+                                className={`inline-flex h-5 min-w-5 items-center justify-center rounded-[5px] px-1 ${chipCls}`}
+                                aria-label={`${POOL_LABEL[it.pool]} ${isEarly ? "提前重置" : isUpcoming ? "自然重置（预计）" : "自然重置"}`}
+                              >
+                                <span className={isUpcoming ? "opacity-70" : ""}>
+                                  <PoolBrandMark pool={it.pool} sizeClass="size-3" />
+                                </span>
+                              </span>
                             );
                           })}
                         </div>
                       )}
 
-                      {/* 桌面端（>=640px）：完整时间胶囊 + 悬浮明细 */}
+                      {/* 桌面端（>=640px）：品牌 Logo + 时间胶囊（绿框=自然重置、黄框=提前重置） */}
                       <div className="hidden space-y-1 sm:block">
                         {dayItems.map((it) => {
                           const meta = resolveResetCalendarItemMeta(it, nowMs);
-                          const pillCls =
-                            meta.state === "actual"
-                              ? `${ACTUAL_POOL_BG[it.pool]} text-white`
-                              : NATURAL_PILL_CLS[meta.state];
+                          const isActual = meta.state === "actual";
+                          const isEarly = isActual && meta.resetOrigin === "early";
+                          const isUpcoming = meta.state === "upcoming";
+                          const pillCls = isEarly
+                            ? EARLY_CHIP_CLS
+                            : isUpcoming
+                              ? UPCOMING_NATURAL_CHIP_CLS
+                              : NATURAL_CHIP_CLS;
 
                           const pillTitle = [
-                            `${meta.statusLabel} · ${POOL_LABEL[it.pool]}`,
+                            `${isEarly ? "提前重置" : isUpcoming ? "自然重置（预计）" : "自然重置"} · ${POOL_LABEL[it.pool]}`,
                             formatDateTime(new Date(it.timestampMs).toISOString()),
-                            meta.originTimeText ? `源自 ${meta.originTimeText} 重置 +7 天` : "",
-                            meta.supersededTimeText ? `已于 ${meta.supersededTimeText} 提前重置` : "",
-                            it.note || "",
+                            !isActual && meta.originTimeText ? `源自 ${meta.originTimeText} 满 7 天` : "",
+                            isActual ? cleanDisplayResetNote(it.note) : "",
                           ]
                             .filter(Boolean)
                             .join("\n");
@@ -611,9 +551,14 @@ export function ResetCalendarPage({
                             <div
                               key={it.key}
                               title={pillTitle}
-                              className={`cursor-pointer truncate rounded-md px-1.5 py-0.5 font-mono text-[10px] leading-tight tabular-nums ${pillCls}`}
+                              className={`flex cursor-pointer items-center gap-1 truncate rounded-md px-1.5 py-0.5 font-mono text-[10px] leading-tight tabular-nums ${pillCls}`}
                             >
-                              {meta.pillLabel}
+                              <span className={isUpcoming ? "opacity-70" : ""}>
+                                <PoolBrandMark pool={it.pool} sizeClass="size-2.5" />
+                              </span>
+                              <span className="truncate font-medium">
+                                {isUpcoming ? `${it.timeText} 预计` : it.timeText}
+                              </span>
                             </div>
                           );
                         })}
@@ -623,170 +568,25 @@ export function ResetCalendarPage({
                 })}
               </div>
 
-              {/* 点击月历中有事件的日期后，在下方即刻展示当日重置详情（手机端点击色点秒读具体时刻） */}
-              {selectedDayKey && (itemsByDay.get(selectedDayKey)?.length ?? 0) > 0 && (
-                <div className="mt-3 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-surface-muted)]/45 p-3 text-xs">
-                  <div className="mb-2 flex items-center justify-between gap-2">
-                    <span className="font-mono font-semibold text-[var(--theme-text)] tabular-nums">
-                      {selectedDayKey}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setSelectedDayKey(null)}
-                      className="cursor-pointer text-[11px] text-[var(--theme-text-muted)] hover:text-[var(--theme-text)]"
-                    >
-                      关闭
-                    </button>
-                  </div>
-                  <div className="space-y-1.5">
-                    {(itemsByDay.get(selectedDayKey) ?? []).map((it) => {
-                      const meta = resolveResetCalendarItemMeta(it, nowMs);
-                      const dotCls =
-                        meta.state === "actual"
-                          ? ACTUAL_POOL_BG[it.pool]
-                          : NATURAL_DETAIL_DOT_CLS[meta.state];
-                      return (
-                        <div
-                          key={it.key}
-                          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-surface-solid)] px-2.5 py-1.5"
-                        >
-                          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                            <span className={`inline-block size-2 shrink-0 rounded-full ${dotCls}`} />
-                            <span
-                              className={`font-mono font-semibold text-[var(--theme-text)] tabular-nums ${
-                                meta.state === "superseded" ? "line-through opacity-70" : ""
-                              }`}
-                            >
-                              {it.timeText}
-                            </span>
-                            <Badge variant="secondary" className="h-4.5 px-1.5 text-[10px]">
-                              {meta.statusLabel} · {POOL_LABEL[it.pool]}
-                            </Badge>
-                            {meta.supersededTimeText && (
-                              <span className="text-[10.5px] text-[var(--theme-text-muted)]">
-                                已于 {meta.supersededTimeText} 提前重置
-                                {meta.originTimeText ? `（源自 ${meta.originTimeText}）` : ""}
-                              </span>
-                            )}
-                            {!meta.supersededTimeText && meta.originTimeText && (
-                              <span className="text-[10.5px] text-[var(--theme-text-muted)]">
-                                源自 {meta.originTimeText} 重置
-                              </span>
-                            )}
-                            {it.note && (
-                              <span className="truncate text-[11px] text-[var(--theme-text-muted)]">
-                                {it.note}
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
+              {selectedDayKey && (
+                <ResetDayDetailPanel
+                  dayKey={selectedDayKey}
+                  items={itemsByDay.get(selectedDayKey) ?? []}
+                  nowMs={nowMs}
+                  onClose={() => setSelectedDayKey(null)}
+                />
               )}
             </CardContent>
           </Card>
 
-          {/* 极简记录清单 */}
-          <Card className="gap-3 py-4">
-            <CardHeader className="px-5 pb-0">
-              <div className="flex items-center gap-2">
-                <CardTitle className="text-[13px] font-semibold tracking-tight text-[var(--theme-text)]">
-                  重置记录
-                </CardTitle>
-                <Badge
-                  variant="secondary"
-                  className="theme-accent-pill h-5 rounded-full border px-2 font-mono text-[11px] tabular-nums"
-                >
-                  {resets.length}
-                </Badge>
-              </div>
-            </CardHeader>
-            <CardContent className="px-5">
-              {loading ? (
-                <div className="py-6 text-center text-xs text-[var(--theme-text-muted)]">
-                  加载中...
-                </div>
-              ) : pairedRows.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-[var(--theme-border)] py-6 text-center text-xs text-[var(--theme-text-muted)]">
-                  暂无记录
-                </div>
-              ) : (
-                <div className="divide-y divide-[var(--theme-border)]">
-                  {pairedRows.map(({ reset, actual, natural }) => {
-                    const startText = formatDateTime(reset.timestamp).slice(0, 11);
-                    const natText = natural
-                      ? formatDateTime(new Date(natural.timestampMs).toISOString()).slice(0, 11)
-                      : "-";
-                    const superseded = natural?.supersededByMs != null;
-                    const remMs = natural ? Math.max(0, natural.timestampMs - nowMs) : 0;
-                    return (
-                      <div
-                        key={reset.id}
-                        className="flex flex-wrap items-center justify-between gap-2 py-2.5 text-xs"
-                      >
-                        <div className="flex min-w-0 flex-wrap items-center gap-2">
-                          <span className="font-mono font-semibold text-[var(--theme-text)] tabular-nums">
-                            {startText}
-                          </span>
-                          <Badge variant="secondary" className="h-5 rounded-md px-1.5 text-[10px]">
-                            {POOL_LABEL[reset.pool]}
-                          </Badge>
-                          {reset.source === "shared" && (
-                            <Badge
-                              variant="outline"
-                              className="theme-accent-pill h-5 rounded-md px-1.5 text-[10px]"
-                            >
-                              公共
-                            </Badge>
-                          )}
-                          <span className="font-mono text-[11px] text-[var(--theme-text-muted)] tabular-nums">
-                            → {natText}
-                          </span>
-                          {superseded && actual?.actualDurationMs ? (
-                            <Badge
-                              variant="outline"
-                              className="h-5 rounded-md border-amber-500/40 px-1.5 text-[10px] text-amber-700 tabular-nums dark:text-amber-300"
-                            >
-                              提前 · {formatCycleCountdown(actual.actualDurationMs)}
-                            </Badge>
-                          ) : remMs > 0 ? (
-                            <Badge className="h-5 rounded-md bg-emerald-600 px-1.5 text-[10px] text-white tabular-nums">
-                              剩余 {formatCycleCountdown(remMs)}
-                            </Badge>
-                          ) : (
-                            <Badge
-                              variant="outline"
-                              className="h-5 rounded-md px-1.5 text-[10px] text-[var(--theme-text-muted)]"
-                            >
-                              满 7d
-                            </Badge>
-                          )}
-                          {reset.note && (
-                            <span className="truncate text-[var(--theme-text-muted)]">
-                              {reset.note}
-                            </span>
-                          )}
-                        </div>
-                        <Button
-                          type="button"
-                          size="xs"
-                          variant="ghost"
-                          aria-label={reset.source === "shared" ? "隐藏公共记录" : "删除记录"}
-                          title={reset.source === "shared" ? "仅本机隐藏此公共记录" : "删除记录"}
-                          onClick={() => void handleDeleteReset(reset.id)}
-                          className="h-7 w-7 rounded-md p-0 text-[var(--theme-text-muted)] hover:text-rose-600"
-                        >
-                          <Trash2 className="size-3.5" />
-                        </Button>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </CardContent>
-          </Card>
+          <ResetCalendarList
+            rows={pairedRows}
+            loading={loading}
+            nowMs={nowMs}
+            selectedDayKey={selectedDayKey}
+            onJumpToDay={handleJumpToDay}
+            onDeleteReset={handleDeleteReset}
+          />
         </main>
       </div>
     </TooltipProvider>

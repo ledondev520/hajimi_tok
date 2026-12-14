@@ -1,7 +1,7 @@
 /**
- * Input: vitest 断言原语、node:fs/node:path、../src/lib/theme、../src/lib/themeCss、../src/lib/chartPath 与 index.html。
- * Output: 校验主题模式规范化、localStorage 持久化回显、系统暗色解析、8 套主题预设完整性（含 Tremor）、index.html bgMap 冷启动同步、旧预设迁移映射、虚拟样式表 CSS 变量覆盖度以及平滑曲线路径生成。
- * Pos: 前端多主题系统与图表曲线工具的回归单元测试套件（tests/theme.test.ts）。
+ * Input: vitest 断言原语、node:fs/node:path、../src/lib/theme、../src/lib/themeCss、../src/lib/chartPath、重置日历/家庭车组件与 index.html。
+ * Output: 校验主题模式规范化、localStorage 持久化回显、系统暗色解析、8 套主题预设完整性（含 Tremor）、index.html bgMap 冷启动同步、旧预设迁移映射、虚拟样式表 CSS 变量覆盖度、平滑曲线路径生成、按日柱图反筛，以及重置日历来源标注与家庭车摘要/心跳 SSR 冒烟。
+ * Pos: 前端多主题系统、图表曲线工具与核心交互组件的回归单元测试套件（tests/theme.test.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { readFileSync } from "node:fs";
@@ -10,10 +10,13 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { createTelemetryService } from "../server/aggregator";
+import { ArenaFamilyTab } from "../src/arena/ArenaFamilyTab";
 import { ConversationExplorer } from "../src/components/ConversationExplorer";
 import { DailyUsageCard } from "../src/components/DailyUsageCard";
+import { FamilyPoolCard } from "../src/components/FamilyPoolCard";
+import { cleanDisplayResetNote, ResetCalendarLegend, ResetCalendarList, ResetDayDetailPanel } from "../src/components/ResetCalendarList";
 import { TooltipProvider } from "../src/components/ui/tooltip";
-import { toLocalDayKey } from "../src/lib/format";
+import { buildResetCalendarItems, toLocalDayKey } from "../src/lib/format";
 import {
   DEFAULT_THEME_MODE,
   DEFAULT_THEME_PRESET,
@@ -527,5 +530,128 @@ describe("daily drill-down & activeDays filter", () => {
     expect(html).toContain("跨天长会话");
     expect(html).not.toContain("仅第二天会话");
     expect(html).toContain(day1.slice(5));
+  });
+});
+
+describe("reset calendar origin annotations & family UX smoke", () => {
+  it("renders natural/early/shared origin labels in ResetCalendarList, ResetDayDetailPanel and legend", () => {
+    const nowMs = Date.parse("2026-12-09T10:00:00.000Z");
+    const resets = [
+      { id: "r-nat", timestamp: "2026-11-18T00:00:00.000Z", pool: "gemini" as const, note: "自然重置", source: "local" as const },
+      { id: "auto-live:gemini:early", timestamp: "2026-11-21T09:00:00.000Z", pool: "gemini" as const, note: "官方提前重置（自动检测）", source: "local" as const },
+      { id: "shared-1", timestamp: "2026-12-06T00:46:00.000Z", pool: "claude" as const, note: "公共波次", source: "shared" as const },
+    ];
+    const items = buildResetCalendarItems(resets, nowMs);
+    const actMap = new Map(items.filter((i) => i.kind === "actual").map((i) => [i.resetId, i]));
+    const natMap = new Map(items.filter((i) => i.kind === "natural").map((i) => [i.resetId, i]));
+    const rows = resets.map((reset) => ({ reset, actual: actMap.get(reset.id), natural: natMap.get(reset.id) }));
+    const html = renderToStaticMarkup(
+      createElement(
+        "div",
+        null,
+        createElement(ResetCalendarLegend),
+        createElement(ResetDayDetailPanel, {
+          dayKey: actMap.get("auto-live:gemini:early")!.dayKey,
+          items: [actMap.get("auto-live:gemini:early")!],
+          nowMs,
+          onClose: () => {},
+        }),
+        createElement(ResetCalendarList, {
+          rows,
+          loading: false,
+          nowMs,
+          selectedDayKey: null,
+          onJumpToDay: () => {},
+          onDeleteReset: () => {},
+        })
+      )
+    );
+    expect(html).toContain("自然重置");
+    expect(html).toContain("提前重置");
+    expect(html).not.toContain("自动检测");
+    expect(html).not.toContain("本机校准");
+    expect(cleanDisplayResetNote("官方重置（本机校准）")).toBe("");
+    expect(cleanDisplayResetNote("官方提前重置（自动检测）")).toBe("");
+    expect(cleanDisplayResetNote("周三首调起算")).toBe("周三首调起算");
+  });
+
+  it("shows collapsed total-pool remaining summary in FamilyPoolCard and member heartbeat in ArenaFamilyTab", () => {
+    const familyHtml = renderToStaticMarkup(
+      createElement(FamilyPoolCard, {
+        data: {
+          mode: "local",
+          configured: true,
+          canManage: true,
+          config: {
+            enabled: true,
+            rules: { poolName: "测试家庭车", warnPct: 80, limitPct: 100, graceHoursBeforeReset: 24, graceMinPoolRemainingPct: 40 },
+            members: [],
+          },
+          pool: {
+            cycle: "7d",
+            model: "pool:gemini",
+            reportedTotalCostUsd: 24,
+            reportedTotalTokens: 2200,
+            reportedCallCount: 12,
+            officialRemainingPct: 68,
+            officialResetTime: "2026-12-13T00:00:00.000Z",
+            officialResetInHours: 36,
+            estimatedPoolCapUsd: 100,
+            capSource: "official",
+            impliedPoolUsedUsd: 32,
+            unattributedCostUsd: 8,
+            unattributedPct: 8,
+            graceActive: false,
+            memberCount: 2,
+            activeMemberCount: 2,
+            syncedAt: "2026-12-09T10:00:00.000Z",
+          },
+          members: [],
+        },
+        onOpenConfig: () => {},
+        onQuickAction: async () => {},
+      })
+    );
+    expect(familyHtml).toContain("总池剩 68%");
+    expect(familyHtml).toContain("后重置");
+
+    const grp = { id: "g1", name: "我的车", invite_code: "ABCD1234", seat_count: 5, owner_uid: "u1", owner_label: "车主" };
+    const arenaHtml = renderToStaticMarkup(
+      createElement(ArenaFamilyTab, {
+        groups: [grp],
+        detail: {
+          group: grp,
+          isOwner: true,
+          officialRemainingPct: 72,
+          officialResetInHours: 40,
+          reportedTotalCostUsd: 24,
+          estimatedPoolCapUsd: 100,
+          graceActive: false,
+          members: [
+            {
+              id: "u1", label: "车主", isOwner: true, isSelf: true, action: "normal",
+              costUsd: 10, totalTokens: 1000, cacheHitRate: 0.9, effectiveSharePct: 20,
+              usedPoolPct: 12, usedPctOfFairShare: 60, shareOfReportedPct: 42, status: "ok", offlineHours: 0.05,
+            },
+            {
+              id: "u2", label: "离线队友", isOwner: false, isSelf: false, action: "normal",
+              costUsd: 14, totalTokens: 1200, cacheHitRate: 0.88, effectiveSharePct: 20,
+              usedPoolPct: 16, usedPctOfFairShare: 80, shareOfReportedPct: 58, status: "ok", offlineHours: 12.4,
+            },
+          ],
+        },
+        busy: false,
+        onSelectGroup: () => {},
+        onCreateGroup: async () => {},
+        onJoinGroup: async () => {},
+        onRotateInvite: async () => {},
+        onUpdateSeats: async () => {},
+        onMemberAction: async () => {},
+        onCalibrateRemaining: async () => {},
+        onLeaveGroup: async () => {},
+      })
+    );
+    expect(arenaHtml).toContain("刚刚同步");
+    expect(arenaHtml).toContain("12.4 小时前同步");
   });
 });

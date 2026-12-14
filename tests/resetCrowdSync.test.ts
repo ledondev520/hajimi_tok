@@ -16,7 +16,7 @@ import {
   fetchCrowdSharedResets,
   reportOfficialResetsToSupabase,
 } from "../server/sharedResetSync";
-import { buildResetCalendarItems, resolveResetCalendarItemMeta } from "../src/lib/format";
+import { buildResetCalendarItems, classifyResetOrigin, filterCalendarGridItems, resolveResetCalendarItemMeta } from "../src/lib/format";
 
 const tmpDirs: string[] = [];
 function mkTmp(): string {
@@ -439,5 +439,58 @@ describe("Layer 2: Supabase crowd-sourced reset sync", () => {
     expect(byKey.get("natural-r-gem-2")?.state).toBe("upcoming");
     expect(byKey.get("natural-r-gem-2")?.pillLabel).toMatch(/Gem\+7d$/);
     expect(byKey.get("natural-r-gem-2")?.supersededTimeText).toBeNull();
+  });
+
+  it("classifies reset origin into natural vs early (including shared waves and 30m jitter tolerance)", () => {
+    const t0 = Date.parse("2026-11-07T00:00:00.000Z");
+    const t7dMinus15m = t0 + 7 * 86_400_000 - 15 * 60_000;
+    const tEarly = t0 + 3 * 86_400_000;
+    expect(classifyResetOrigin({ source: "local", note: "周六自然重置" }, null, t0)).toBe("natural");
+    expect(classifyResetOrigin({ source: "local", note: "官方周周期重置（自动检测）" }, t0, t7dMinus15m)).toBe("natural");
+    expect(classifyResetOrigin({ source: "local", note: "" }, t0, tEarly)).toBe("early");
+    expect(classifyResetOrigin({ source: "local", note: "官方提前重置" }, null, t0)).toBe("early");
+    expect(classifyResetOrigin({ source: "local", note: "官方重置（本机校准）" }, null, t0)).toBe("early");
+    expect(classifyResetOrigin({ source: "shared", note: "全网共识重置" }, null, t0)).toBe("early");
+
+    const nowMs = Date.parse("2026-12-09T10:00:00.000Z");
+    const items = buildResetCalendarItems(
+      [
+        { id: "r-nat", timestamp: "2026-11-18T00:00:00.000Z", pool: "gemini", note: "自然重置", source: "local" },
+        { id: "auto-live:gemini:2026-11-21", timestamp: "2026-11-21T09:00:00.000Z", pool: "gemini", note: "官方提前重置（自动检测）", source: "local" },
+        { id: "shared-wave", timestamp: "2026-12-06T00:46:00.000Z", pool: "claude", note: "周日提前重置", source: "shared" },
+      ],
+      nowMs
+    );
+    const byKey = new Map(items.map((it) => [it.key, { item: it, meta: resolveResetCalendarItemMeta(it, nowMs) }]));
+    expect(byKey.get("actual-r-nat")?.meta.resetOrigin).toBe("natural");
+    expect(byKey.get("actual-r-nat")?.meta.statusLabel).toBe("自然重置");
+
+    expect(byKey.get("actual-auto-live:gemini:2026-11-21")?.item.isAutoDetected).toBe(true);
+    expect(byKey.get("actual-auto-live:gemini:2026-11-21")?.meta.resetOrigin).toBe("early");
+    expect(byKey.get("actual-auto-live:gemini:2026-11-21")?.meta.statusLabel).toBe("提前重置");
+
+    expect(byKey.get("actual-shared-wave")?.item.isShared).toBe(true);
+    expect(byKey.get("actual-shared-wave")?.meta.resetOrigin).toBe("early");
+    expect(byKey.get("actual-shared-wave")?.meta.statusLabel).toBe("提前重置");
+  });
+
+  it("filters out superseded +7d ghosts and merges same-day natural rollovers into the measured actual reset", () => {
+    const items = buildResetCalendarItems(
+      [
+        { id: "cla-1125", timestamp: "2026-11-24T23:55:00.000Z", pool: "claude", note: "官方提前重置", source: "local" },
+        { id: "cla-1202", timestamp: "2026-12-02T01:29:00.000Z", pool: "claude", note: "官方周周期重置（自动检测）", source: "local" },
+        { id: "cla-1203", timestamp: "2026-12-03T09:34:00.000Z", pool: "claude", note: "官方提前重置", source: "local" },
+      ],
+      Date.parse("2026-12-14T00:00:00.000Z")
+    );
+    const grid = filterCalendarGridItems(items);
+    const keys = grid.map((it) => it.key);
+    // 11-25 的 +7d（12-02 07:55）与同日实测 12-02 09:29 合并 -> 不重复显示
+    expect(keys).not.toContain("natural-cla-1125");
+    expect(keys).toContain("actual-cla-1202");
+    // 12-02 的 +7d（12-09）已被 12-03 提前打断 -> 作废幽灵不进日历网格
+    expect(keys).not.toContain("natural-cla-1202");
+    // 12-03 的 +7d（12-10）完整到期且无同日重复 -> 保留为自然重置
+    expect(keys).toContain("natural-cla-1203");
   });
 });

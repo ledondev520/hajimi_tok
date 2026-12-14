@@ -2,9 +2,9 @@
 
 - `BrandLogo.tsx`｜MiTok 2D 像素少女明暗双态与全机累计用量 12 档里程碑徽标（日夜装扮自动切换）及 1/2/3 连击极简隐藏彩蛋组件（移动端单行胶囊 30 句短祝福、2 秒自动关闭）
 - `SourceSwitcherBar.tsx`｜单行横滑极简多账号切换条（统一承载 `全部`、Antigravity、`Pi Ultra` 与独立分开的各 Claude 账号胶囊，支持开闭眼邮箱隐私打码、就地自定义账号别名持久化、Google / Claude 品牌图标 7d 周剩余配额徽标、第三方 Ultra 池上限徽标与独立 Claude 5h/7d 双窗余量直览，独立 Claude 账号严格不汇入“全部”总账，且顶栏激活模型池筛选时自动隐藏零流量非选中账号）与多机设备切换条（`全部` 与远端副机紧凑徽标）
-- `FamilyPoolCard.tsx`｜家庭拼车状态钩子（含 ETag/304 协商、未启用零轮询、本机 10s / 远程 30s 轮询、远程镜像首探延迟 600ms 避让首屏 `/api/summary` 与 OAuth/SSO `#access_token=` 回调接管）、顶栏入口按钮与纯 7d 总池百分比平分卡片（每人已用总池 `%`、邀请码一键复制、缓存效率、心跳、车主快捷停手及乘客本机单行视图）
+- `FamilyPoolCard.tsx`｜家庭拼车状态钩子（含 ETag/304 协商、未启用零轮询、本机 10s / 远程 30s 轮询、远程镜像首探延迟 600ms 避让首屏 `/api/summary` 与 OAuth/SSO `#access_token=` 回调接管）、顶栏入口按钮与纯 7d 总池百分比平分卡片（收起态摘要显示总池剩余 `%` 与重置倒计时并持久化折叠偏好、每人已用总池 `%`、邀请码一键复制、缓存效率、心跳、车主快捷停手及乘客本机单行视图）
 - `FamilyConfigDialog.tsx`｜极简家庭拼车设置弹窗（统一承载云端同步面板与传统 2~6 人均分 7d 总池百分比及远程口令解锁）
-- `FamilyCloudPanel.tsx`｜家庭拼车云端同步子组件（通用 Supabase/BaaS 服务配置、OAuth/SSO/邮箱登录、8 位邀请码建组/入组、家庭车多选账号合并上报与同步本地自定义别名/邮箱打码、组内席位管理及自愿上榜开关）
+- `FamilyCloudPanel.tsx`｜家庭拼车云端同步子组件（通用 Supabase/BaaS 服务配置、OAuth/SSO/邮箱登录、8 位邀请码建组/入组、切组状态重置、换码二次确认、花名/校准回车直提、家庭车多选账号合并上报与同步本地自定义别名/邮箱打码、组内席位管理及自愿上榜开关）
 - `KpiCards.tsx`｜一体化建筑级四列核心指标条（含 7d 周期环比徽标、真实内联 Sparkline、3px 占比条、本机/远端同步极简图标拆解、前三格点击跳转至对应图表、周剩余 `%` 手动刷新/满额反算与第三方 Ultra 池 $200/429 上限底栏）
 - `KpiWeeklyQuotaBar.tsx`｜KpiCards 配套子组件，承载极简周期环比徽标 `WowDeltaPill`、单池 7d 周剩余校准/官方刷新/满额反算单行底栏、第三方 Ultra 池固定周期底栏 `KpiThirdPartyQuotaBar` 及独立 Claude 订阅池 5h+7d 双窗口底栏 `KpiClaudeQuotaBar`
 - `SvgChartPrimitives.tsx`｜SVG 折线图共享底座（容器宽度监听、路径构造、网格坐标轴、渐变定义、准星与防溢出浮窗）
@@ -18,7 +18,8 @@
 - `ConversationCacheRateChart.tsx`｜单会话弹窗内的触摸友好单步缓存率折线图子组件（多模型分相带/切模标记、TTL 失效标注与超长会话滑块缩放）
 - `ConversationDetailDialog.tsx`｜单会话响应式明细弹窗（移动端 76svh 底部安全抽屉与固定顶栏关闭、一键复制完整 UUID 与键盘/按钮上下切换相邻会话、主会话+子代理「全部汇总」与成员切换条、2×2 汇总格、Swarm/Orchestrator 标、Top6 可展开工具条并集成 `ConversationCacheRateChart`）
 - `ConversationStepList.tsx`｜会话单步明细响应式列表（移动端单层滚动 15 轮首屏卡片流、桌面端零横滑精简表、汇总视图归属成员标、多模型色点、缓存失效/工具快筛与分页加载）
-- `ResetCalendarPage.tsx`｜`/calendar` 配额重置月历与在线登记页（移动端色点月历 + 点击展开当日明细，自动过滤不参与 Antigravity 周配额重置的 Pi 源，支持 SPA 无缝切回主面板）
+- `ResetCalendarPage.tsx`｜`/calendar` 配额重置月历页（免手工登记纯浏览视图，全池直出，以 Google / Claude 品牌 Logo 替代池色块，隐藏已作废 `+7d` 幽灵并合并同日实测自然重置，仅保留绿/黄两态区分自然与提前重置，提供下轮倒计时速览与隐私脱敏账号切换，支持 SPA 无缝切回主面板）
+- `ResetCalendarList.tsx`｜重置日历配套子组件（`PoolBrandMark` 品牌图标、`cleanDisplayResetNote` 系统冗余备注降噪、极简二项图例、选中日详情面板、带自然/提前类型标注、Gemini/Claude 快捷筛选、点击定位月历与 5 秒两步确认删记录的精简清单）
 - `CompactHookIndicator.tsx`｜顶栏右上角极简上下文提醒绿/红状态灯按钮（动态展示当前阈值如 `400K`/`300K`，无弹窗，悬浮看状态、点击切换关闭/一键修复或复检，非本机环回来源零请求静默跳过）
 - `ThemeSwitcher.tsx`｜顶栏主题配色弹窗（明暗切换、按是否含远端同步动态区分「全机累计 / 本机累计」的 12 档日夜头像装扮解锁栏与本机/同步/停用历史极简图标拆解、经典原版 + 7 套风格主题 2×4 缩略卡实时预览、移动端视口安全定位）与一键明暗切换控件
 - `GithubRepoButton.tsx`｜顶栏右上角极简 GitHub 仓库跳转图标按钮（新标签页直达本项目 GitHub 仓库）

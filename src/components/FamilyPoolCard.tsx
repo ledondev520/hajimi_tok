@@ -1,6 +1,6 @@
 /**
  * Input: FamilyDashboardPayload、FamilyMemberAction、FamilyMemberSummary 类型、@/lib/format 格式化函数、@/lib/summaryCache 本机环回判定与现有 Radix UI 原语。
- * Output: 导出 buildMemberJoinCommand、useFamilyPoolState、FamilyHeaderButton、FamilyPoolCard 与 FamilyPoolSection，支持 OAuth/SSO 回调接管、ETag/304 协商、未启用零轮询、远程镜像首探延迟 600ms 避让首屏 /api/summary、纯 7d 总池百分比平分进度展示与云端邀请码一键复制。
+ * Output: 导出 buildMemberJoinCommand、useFamilyPoolState、FamilyHeaderButton、FamilyPoolCard 与 FamilyPoolSection，支持 OAuth/SSO 回调接管、ETag/304 协商、未启用零轮询、远程镜像首探延迟 600ms 避让首屏 /api/summary、收起态展示总池余量与重置倒计时并持久化折叠偏好、纯 7d 总池百分比平分进度展示与云端邀请码一键复制。
  * Pos: 主看板顶部家庭拼车状态钩子、顶栏入口按钮与极简百分比分摊卡片（src/components/FamilyPoolCard.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -382,12 +382,22 @@ function statusBadge(status: FamilyMemberSummary["status"]) {
   return hit ? <Badge variant="outline" className={`h-4 px-1.5 text-[10px] ${hit.cls}`}>{hit.label}</Badge> : null;
 }
 
+const FAMILY_EXPANDED_KEY = "mitok_family_card_expanded_v1";
+
 export const FamilyPoolCard = memo(function FamilyPoolCard({
   data,
   onOpenConfig,
   onQuickAction,
 }: FamilyPoolCardProps) {
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(() => {
+    try { return typeof window !== "undefined" && window.localStorage.getItem(FAMILY_EXPANDED_KEY) === "1"; }
+    catch { return false; }
+  });
+  const toggleExpanded = () => setExpanded((prev) => {
+    const next = !prev;
+    try { window.localStorage.setItem(FAMILY_EXPANDED_KEY, next ? "1" : "0"); } catch { /* ignore */ }
+    return next;
+  });
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
 
@@ -481,13 +491,14 @@ export const FamilyPoolCard = memo(function FamilyPoolCard({
   const selfMember = (cloud?.userUid ? members.find((m) => m.id === cloud.userUid) : null) || members.find((m) => m.isOwner) || members[0];
   const overCount = members.filter((m) => m.status === "over" || m.status === "paused").length;
   const selfTone = selfMember ? progressTone(selfMember.status, selfMember.usedPctOfFairShare, rules.warnPct, rules.limitPct) : null;
+  const poolResetHint = formatResetShort(pool.officialResetInHours);
 
   return (
     <section aria-label="家庭拼车配额分摊" className="theme-card rounded-xl border px-3.5 py-2">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <button
           type="button"
-          onClick={() => setExpanded((v) => !v)}
+          onClick={toggleExpanded}
           aria-expanded={expanded}
           className="flex min-w-0 flex-1 cursor-pointer flex-wrap items-center gap-2 text-left"
         >
@@ -498,6 +509,11 @@ export const FamilyPoolCard = memo(function FamilyPoolCard({
               {selfMember.usedPoolPct !== null
                 ? `我已用 ${selfMember.usedPoolPct}% / ${selfMember.effectiveSharePct}%`
                 : `占全车 ${selfMember.shareOfReportedPct}% · 份额 ${selfMember.effectiveSharePct}%`}
+            </span>
+          )}
+          {pool.officialRemainingPct !== null && (
+            <span className="font-mono text-[11px] text-[var(--theme-text-muted)] tabular-nums">
+              总池剩 {pool.officialRemainingPct}%{poolResetHint ? ` · ${poolResetHint}` : ""}
             </span>
           )}
           {overCount > 0 && (
@@ -533,7 +549,7 @@ export const FamilyPoolCard = memo(function FamilyPoolCard({
             type="button"
             variant="ghost"
             size="xs"
-            onClick={() => setExpanded((v) => !v)}
+            onClick={toggleExpanded}
             className="h-6 gap-0.5 rounded-md px-1.5 text-[11px] text-[var(--theme-text-muted)]"
             aria-label={expanded ? "收起家庭车详情" : "展开家庭车详情"}
           >

@@ -1,10 +1,10 @@
 /**
  * Input: OnlineFamilyGroup、OnlineFamilyDetail 类型、formatPercent/formatTokens/formatUsd 与 Radix UI 原语。
- * Output: 导出 ArenaFamilyTab，在线上统一网页内按 RLS 严格隔离展示登录用户所属家庭车的 7d 百分比进度、邀请码建组/入组与车主停手/换码/调席位。
+ * Output: 导出 ArenaFamilyTab，在线上统一网页内按 RLS 严格隔离展示登录用户所属家庭车的 7d 百分比进度、成员在线心跳点、单处展开校准（回车提交）、邀请码建组/入组、切组状态重置与车主停手/二次确认换码/调席位。
  * Pos: 线上「Token 竞技台 & 家庭车」的私密家庭车管理标签页（src/arena/ArenaFamilyTab.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Check, Copy, PauseCircle, PlayCircle, RefreshCw, Shield, SlidersHorizontal, Sparkles, Trash2, UserPlus, Users } from "lucide-react";
 import type { AdminFamilyOverview, OnlineFamilyDetail, OnlineFamilyGroup } from "@/arena/arenaApi";
 import { formatPercent, formatTokens, formatUsd } from "@/lib/format";
@@ -44,6 +44,15 @@ function formatReset(hours: number | null): string {
   return hours >= 24 ? `${(hours / 24).toFixed(1).replace(/\.0$/, "")} 天后重置` : `${Math.max(1, Math.round(hours))} 小时后重置`;
 }
 
+function heartbeatVisual(offlineHours: number | null): { dotCls: string; text: string } {
+  if (offlineHours === null || !Number.isFinite(offlineHours)) return { dotCls: "bg-zinc-400", text: "尚未上报" };
+  const dotCls = offlineHours <= 1 ? "bg-emerald-500" : offlineHours <= 24 ? "bg-amber-400" : "bg-zinc-400";
+  if (offlineHours < 0.1) return { dotCls, text: "刚刚同步" };
+  if (offlineHours < 1) return { dotCls, text: `${Math.max(1, Math.round(offlineHours * 60))} 分钟前同步` };
+  if (offlineHours < 24) return { dotCls, text: `${offlineHours.toFixed(1).replace(/\.0$/, "")} 小时前同步` };
+  return { dotCls, text: `${(offlineHours / 24).toFixed(1).replace(/\.0$/, "")} 天前同步` };
+}
+
 export function ArenaFamilyTab({
   groups,
   detail,
@@ -63,12 +72,23 @@ export function ArenaFamilyTab({
   const [code, setCode] = useState("");
   const [copied, setCopied] = useState(false);
   const [confirmLeave, setConfirmLeave] = useState(false);
+  const [confirmRotate, setConfirmRotate] = useState(false);
+  const rotateTimerRef = useRef<number | null>(null);
   const [calOpen, setCalOpen] = useState(false);
   const [calInput, setCalInput] = useState("");
   const [viewMode, setViewMode] = useState<"mine" | "all" | null>(null);
   const [permOpen, setPermOpen] = useState(false);
   const [grantUid, setGrantUid] = useState("");
   const [grantCustomUid, setGrantCustomUid] = useState("");
+
+  const activeGroupId = detail?.group.id ?? "";
+  useEffect(() => {
+    setConfirmLeave(false);
+    setConfirmRotate(false);
+    setCalOpen(false);
+    if (rotateTimerRef.current !== null) { window.clearTimeout(rotateTimerRef.current); rotateTimerRef.current = null; }
+  }, [activeGroupId]);
+  useEffect(() => () => { if (rotateTimerRef.current !== null) window.clearTimeout(rotateTimerRef.current); }, []);
 
   const isAdmin = Boolean(adminOverview?.isAdmin);
   const effectiveView: "mine" | "all" = isAdmin ? (viewMode ?? (detail ? "mine" : "all")) : "mine";
@@ -250,10 +270,13 @@ export function ArenaFamilyTab({
                       : null;
                     const tone = toneForStatus(m.action === "pause" ? "paused" : usedPctOfShare !== null && usedPctOfShare >= 100 ? "over" : "ok", usedPctOfShare);
                     const width = Math.min(100, Math.max(0, usedPctOfShare ?? m.share_of_reported_pct));
+                    const seenMs = m.last_seen_at ? Date.parse(m.last_seen_at) : NaN;
+                    const hb = heartbeatVisual(Number.isFinite(seenMs) ? Math.max(0, (Date.now() - seenMs) / 3_600_000) : null);
                     return (
                       <div key={m.user_uid} className="space-y-1.5 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-surface-elevated)]/40 p-2.5">
                         <div className="flex items-center justify-between gap-2 text-xs">
-                          <div className="flex min-w-0 items-center gap-1">
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <span className={`size-2 shrink-0 rounded-full ${hb.dotCls}`} title={`心跳：${hb.text}`} aria-label={hb.text} />
                             <span className="truncate font-semibold text-[var(--theme-text)]">{m.display_name}</span>
                             {m.role === "owner" && <Badge variant="secondary" className="h-4 px-1 text-[10px]">车主</Badge>}
                           </div>
@@ -388,48 +411,40 @@ export function ArenaFamilyTab({
               {copied ? <Check className="size-3 text-emerald-500" /> : <Copy className="size-3" />}
               {copied ? "已复制" : `邀请码 ${group.invite_code}`}
             </Button>
-            {calOpen && (
-          <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--theme-accent-border)] bg-[var(--theme-accent-soft)]/35 px-3 py-2 text-xs">
-            <span className="text-[var(--theme-text-secondary)]">主动上报当前总池剩余 %（全车共享，按等效美元动态推演满额）：</span>
-            <div className="flex items-center gap-1.5">
-              <Input
-                type="number"
-                min={0}
-                max={100}
-                step={0.1}
-                value={calInput}
-                onChange={(e) => setCalInput(e.target.value)}
-                placeholder="如 45"
-                className="h-7 w-24 font-mono text-xs"
-              />
+            {isOwner && (
               <Button
                 type="button"
+                variant={confirmRotate ? "outline" : "ghost"}
                 size="xs"
-                disabled={busy || calInput.trim() === "" || !Number.isFinite(Number(calInput)) || Number(calInput) < 0 || Number(calInput) > 100}
+                disabled={busy}
                 onClick={() => {
-                  const pct = Number(calInput);
-                  void onCalibrateRemaining(group.id, pct).then(() => setCalOpen(false));
+                  if (!confirmRotate) {
+                    setConfirmRotate(true);
+                    if (rotateTimerRef.current !== null) window.clearTimeout(rotateTimerRef.current);
+                    rotateTimerRef.current = window.setTimeout(() => setConfirmRotate(false), 3000);
+                    return;
+                  }
+                  setConfirmRotate(false);
+                  if (rotateTimerRef.current !== null) { window.clearTimeout(rotateTimerRef.current); rotateTimerRef.current = null; }
+                  void onRotateInvite(group.id);
                 }}
-                className="h-7 px-2.5 text-xs"
+                className={confirmRotate ? "h-7 gap-1 border-amber-500/45 px-2 text-[11px] text-amber-700 dark:text-amber-300" : "h-7 w-7 p-0 text-[var(--theme-text-muted)]"}
+                title={confirmRotate ? "再点一次确认更换邀请码（旧码立刻失效）" : "重置邀请码（旧码失效）"}
               >
-                保存
-              </Button>
-              <Button type="button" variant="ghost" size="xs" onClick={() => setCalOpen(false)} className="h-7 text-xs">
-                取消
-              </Button>
-            </div>
-          </div>
-        )}
-
-        {isOwner && (
-              <Button type="button" variant="ghost" size="xs" disabled={busy} onClick={() => void onRotateInvite(group.id)} className="h-7 w-7 p-0 text-[var(--theme-text-muted)]" title="重置邀请码（旧码失效）">
                 <RefreshCw className={`size-3.5 ${busy ? "animate-spin" : ""}`} />
+                {confirmRotate && <span>确认换码</span>}
               </Button>
             )}
           </div>
         </div>
 
-        {calOpen && (
+        {calOpen && (() => {
+          const calValid = calInput.trim() !== "" && Number.isFinite(Number(calInput)) && Number(calInput) >= 0 && Number(calInput) <= 100;
+          const submitCal = () => {
+            if (busy || !calValid) return;
+            void onCalibrateRemaining(group.id, Number(calInput)).then(() => setCalOpen(false));
+          };
+          return (
           <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--theme-accent-border)] bg-[var(--theme-accent-soft)]/35 px-3 py-2 text-xs">
             <span className="text-[var(--theme-text-secondary)]">主动上报当前总池剩余 %（全车共享，按等效美元动态推演满额）：</span>
             <div className="flex items-center gap-1.5">
@@ -440,19 +455,11 @@ export function ArenaFamilyTab({
                 step={0.1}
                 value={calInput}
                 onChange={(e) => setCalInput(e.target.value)}
+                onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); submitCal(); } }}
                 placeholder="如 45"
                 className="h-7 w-24 font-mono text-xs"
               />
-              <Button
-                type="button"
-                size="xs"
-                disabled={busy || calInput.trim() === "" || !Number.isFinite(Number(calInput)) || Number(calInput) < 0 || Number(calInput) > 100}
-                onClick={() => {
-                  const pct = Number(calInput);
-                  void onCalibrateRemaining(group.id, pct).then(() => setCalOpen(false));
-                }}
-                className="h-7 px-2.5 text-xs"
-              >
+              <Button type="button" size="xs" disabled={busy || !calValid} onClick={submitCal} className="h-7 px-2.5 text-xs">
                 保存
               </Button>
               <Button type="button" variant="ghost" size="xs" onClick={() => setCalOpen(false)} className="h-7 text-xs">
@@ -460,7 +467,8 @@ export function ArenaFamilyTab({
               </Button>
             </div>
           </div>
-        )}
+          );
+        })()}
 
         {isOwner && (
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--theme-border)]/70 pt-2.5 text-xs">
@@ -479,10 +487,12 @@ export function ArenaFamilyTab({
           {members.map((m) => {
             const tone = toneForStatus(m.status, m.usedPctOfFairShare);
             const width = Math.min(100, Math.max(0, m.usedPctOfFairShare ?? m.shareOfReportedPct));
+            const hb = heartbeatVisual(m.offlineHours);
             return (
               <div key={m.id} className="flex flex-col justify-between gap-2 rounded-xl border border-[var(--theme-border)] bg-[var(--theme-surface-elevated)]/45 p-3">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex min-w-0 items-center gap-1.5">
+                    <span className={`size-2 shrink-0 rounded-full ${hb.dotCls}`} title={`心跳：${hb.text}`} aria-label={hb.text} />
                     <span className="truncate text-xs font-semibold text-[var(--theme-text)]">{m.label}</span>
                     {m.isOwner && <Badge variant="secondary" className="h-4 px-1 text-[10px]">车主</Badge>}
                     {m.isSelf && <Badge variant="outline" className="h-4 px-1 text-[10px]">我</Badge>}

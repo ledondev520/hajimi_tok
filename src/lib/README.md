@@ -5,7 +5,7 @@
 - `brandBlessings.ts`｜MiTok Logo 三连击隐藏彩蛋的 30 句吉祥话文案与无重复洗牌抽签状态机
 - `models.ts`｜复用 `deploy/remote-board/modelPools.mjs` 单一真源的模型池判定、过滤匹配、紧凑短名、顶栏配额池快捷项生成器与顶栏优先切池时的源联动函数（`resolveSourceAfterModelChange`）
 - `callChartModel.ts`｜单次调用节点曲线图纯数据建模层（多模型防撞色图例、TTL 缓存归因、断线分段路径与坐标刻度计算）
-- `format.ts`｜数值/时间格式化、今日摘要提取、周满额反算与重置日历生成
+- `format.ts`｜数值/时间格式化、今日摘要提取、周满额反算、重置类型判定（自然重置 / 提前重置）与双轨重置日历生成
 - `quotaForecast.ts`｜周配额燃尽速率预测（可撑至重置 / 预计触顶时长与日均预算）、副机同步滞后与周期环比格式化纯计算层
 - `exportTelemetry.ts`｜当前筛选主会话列表的纯前端 CSV（含 UTF-8 BOM 与表格公式注入转义）与 JSON 序列化及离线下载工具
 - `useWeeklyCalibration.ts`｜周配额剩余 `%` 抗瞬断同步、只读云端镜像实时快照跟随、按池隔离防抖写回与卸载立即刷盘 Hook

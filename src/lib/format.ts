@@ -1,6 +1,6 @@
 /**
  * Input: @/types/telemetry 中的 CallNodePoint、ModelUsageBreakdown、QuotaResetEvent、StepUsageRecord、UsageTimeBucket 与 WeeklyQuotaCalibration 类型定义。
- * Output: 导出 Token/金额/百分比/耗时/时间格式化函数、日历与今日摘要工具、会话单步缓存率序列构造、上下文水位评估及周配额满额反算纯函数。
+ * Output: 导出 Token/金额/百分比/耗时/时间格式化函数、重置类型判定（classifyResetOrigin：自然重置/提前重置）、双轨重置日历构造与网格去重合并（filterCalendarGridItems）、今日摘要提取、会话单步缓存率序列构造、上下文水位评估及周配额满额反算纯函数。
  * Pos: 前端通用数值/时间格式化与图表数据纯函数工具模块（src/lib/format.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -251,11 +251,17 @@ export function computeWeeklyQuotaProjection(
 
 const SEVEN_DAYS_MS = 7 * 86_400_000; // 官方自然周周期跨度（7 天毫秒数）
 
+/** 单次实际重置的触发性质（early: 官方提前/临时公布重置，含公共表同步；natural: 满 7d 自然到期滚期或首周期起算） */
+export type ResetOriginKind = "early" | "natural";
+
 /** 重置日历单条展示项（区分实际登记重置与 +7 天自然重置） */
 export interface ResetCalendarItem {
   key: string; // 唯一渲染键
   resetId: string; // 关联的原始登记事件 ID
   kind: "actual" | "natural"; // actual: 实际登记重置；natural: +7 天推算自然重置
+  resetOrigin: ResetOriginKind; // 该重置事件的触发性质（自然重置 / 提前重置）
+  isShared?: boolean; // 是否来自公共重置表或全网共识同步
+  isAutoDetected?: boolean; // 是否由本机 official live-quota 自动捕获
   timestampMs: number; // 发生/预计时刻毫秒时间戳
   dayKey: string; // 本地 YYYY-MM-DD 日期键
   timeText: string; // 本地 HH:mm 时刻文本
@@ -263,6 +269,27 @@ export interface ResetCalendarItem {
   note: string; // 备注
   supersededByMs: number | null; // 仅 natural：若在到期前已被更早一次实际重置覆盖，记录覆盖时刻
   actualDurationMs: number | null; // 仅 actual：距下一次同池重置或自然到期的周期时长
+}
+
+const EARLY_RESET_NOTE_RE = /提前|强制|公布|官方推|全网|本机校准/i;
+const NATURAL_ROLLOVER_JITTER_MS = 30 * 60_000; // 与 server/resetStore 对齐的 30 分钟采样抖动容差
+
+/** 结合事件来源、同池距上次重置跨度与备注，确定性判定单次重置属于「提前重置」还是「自然重置」（公共表同步本身即官方提前波次） */
+export function classifyResetOrigin(
+  reset: Pick<QuotaResetEvent, "source" | "note">,
+  prevSamePoolTsMs: number | null,
+  curTsMs: number
+): ResetOriginKind {
+  if (reset.source === "shared") return "early";
+  if (
+    prevSamePoolTsMs !== null &&
+    curTsMs > prevSamePoolTsMs &&
+    curTsMs - prevSamePoolTsMs < SEVEN_DAYS_MS - NATURAL_ROLLOVER_JITTER_MS
+  ) {
+    return "early";
+  }
+  if (EARLY_RESET_NOTE_RE.test(reset.note || "")) return "early";
+  return "natural";
 }
 
 /**
@@ -292,6 +319,17 @@ export function buildResetCalendarItems(
   const items: ResetCalendarItem[] = [];
   for (let i = 0; i < sorted.length; i++) {
     const cur = sorted[i];
+    let prevSamePoolTsMs: number | null = null;
+    for (let j = i - 1; j >= 0; j--) {
+      const prev = sorted[j];
+      if (prev.tsMs < cur.tsMs && (cur.pool === "all" || prev.pool === "all" || prev.pool === cur.pool)) {
+        prevSamePoolTsMs = prev.tsMs;
+        break;
+      }
+    }
+    const resetOrigin = classifyResetOrigin(cur, prevSamePoolTsMs, cur.tsMs);
+    const isShared = cur.source === "shared";
+    const isAutoDetected = cur.id.startsWith("auto-live:");
     const naturalMs = cur.tsMs + SEVEN_DAYS_MS;
     const nextOverlap = sorted.find(
       (other, j) =>
@@ -305,6 +343,9 @@ export function buildResetCalendarItems(
       key: `actual-${cur.id}`,
       resetId: cur.id,
       kind: "actual",
+      resetOrigin,
+      ...(isShared ? { isShared: true } : {}),
+      ...(isAutoDetected ? { isAutoDetected: true } : {}),
       timestampMs: cur.tsMs,
       dayKey: actualParts.dayKey,
       timeText: actualParts.timeText,
@@ -323,6 +364,9 @@ export function buildResetCalendarItems(
       key: `natural-${cur.id}`,
       resetId: cur.id,
       kind: "natural",
+      resetOrigin,
+      ...(isShared ? { isShared: true } : {}),
+      ...(isAutoDetected ? { isAutoDetected: true } : {}),
       timestampMs: naturalMs,
       dayKey: natParts.dayKey,
       timeText: natParts.timeText,
@@ -336,18 +380,42 @@ export function buildResetCalendarItems(
   return items.sort((a, b) => a.timestampMs - b.timestampMs);
 }
 
+const NATURAL_MERGE_WINDOW_MS = 24 * 3_600_000; // 同池实测自然重置与 +7d 推算合并窗口（24 小时）
+
+/** 过滤月历格子展示项：隐藏已被提前重置作废的 +7d 幽灵项，并将同池同日/24h 内已有实测重置落盘的 +7d 合并为单条 */
+export function filterCalendarGridItems(items: ResetCalendarItem[]): ResetCalendarItem[] {
+  const actuals = items.filter((it) => it.kind === "actual");
+  return items.filter((it) => {
+    if (it.kind === "actual") return true;
+    if (it.supersededByMs !== null) return false;
+    const mergedByActual = actuals.some(
+      (a) =>
+        (a.pool === "all" || it.pool === "all" || a.pool === it.pool) &&
+        (a.dayKey === it.dayKey || Math.abs(a.timestampMs - it.timestampMs) <= NATURAL_MERGE_WINDOW_MS)
+    );
+    return !mergedByActual;
+  });
+}
+
 /** 重置日历单条展示语义四态（实际重置 / 待到期 +7d / 已满 +7d / 被提前重置覆盖） */
 export type ResetCalendarItemState = "actual" | "upcoming" | "completed" | "superseded";
 
 /** 重置日历条目的展示状态与文案摘要 */
 export interface ResetCalendarItemMeta {
   state: ResetCalendarItemState;
+  resetOrigin: ResetOriginKind;
+  originLabel: string;
   poolShort: string;
   pillLabel: string;
   statusLabel: string;
   originTimeText: string | null;
   supersededTimeText: string | null;
 }
+
+const RESET_ORIGIN_LABEL: Record<ResetOriginKind, string> = {
+  early: "提前重置",
+  natural: "自然重置",
+};
 
 const POOL_SHORT_LABEL: Record<QuotaResetEvent["pool"], string> = {
   all: "双池",
@@ -356,7 +424,7 @@ const POOL_SHORT_LABEL: Record<QuotaResetEvent["pool"], string> = {
 };
 
 /**
- * 职责：统一解析重置日历项的四态语义与展示文案，区分「实际」「待到期 +7d」「已满 7d」与「被提前重置覆盖」。
+ * 职责：统一解析重置日历项的四态语义与展示文案，区分「实际（自然重置 / 提前重置）」「待到期 +7d」「已满 7d」与「被提前重置覆盖」。
  * 参数：item — 日历条目；nowMs — 当前参考时间戳（默认 Date.now()）。
  * 返回值：ResetCalendarItemMeta 状态与文案结构。
  */
@@ -365,12 +433,16 @@ export function resolveResetCalendarItemMeta(
   nowMs = Date.now()
 ): ResetCalendarItemMeta {
   const poolShort = POOL_SHORT_LABEL[item.pool];
+  const resetOrigin = item.resetOrigin ?? "natural";
+  const originLabel = RESET_ORIGIN_LABEL[resetOrigin];
   if (item.kind === "actual") {
     return {
       state: "actual",
+      resetOrigin,
+      originLabel,
       poolShort,
       pillLabel: `${item.timeText} ${poolShort}`,
-      statusLabel: "实际重置",
+      statusLabel: originLabel,
       originTimeText: null,
       supersededTimeText: null,
     };
@@ -380,6 +452,8 @@ export function resolveResetCalendarItemMeta(
     const supersededTimeText = formatDateTime(new Date(item.supersededByMs).toISOString()).slice(0, 11);
     return {
       state: "superseded",
+      resetOrigin,
+      originLabel,
       poolShort,
       pillLabel: `${item.timeText} ${poolShort}+7d`,
       statusLabel: "原定 +7d（已提前重置）",
@@ -390,6 +464,8 @@ export function resolveResetCalendarItemMeta(
   if (item.timestampMs <= nowMs) {
     return {
       state: "completed",
+      resetOrigin,
+      originLabel,
       poolShort,
       pillLabel: `${item.timeText} ${poolShort}+7d`,
       statusLabel: "已满 +7d",
@@ -399,6 +475,8 @@ export function resolveResetCalendarItemMeta(
   }
   return {
     state: "upcoming",
+    resetOrigin,
+    originLabel,
     poolShort,
     pillLabel: `${item.timeText} ${poolShort}+7d`,
     statusLabel: "预计 +7d",

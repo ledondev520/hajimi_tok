@@ -1,10 +1,10 @@
 /**
  * Input: FamilyCloudState、FamilyDashboardPayload 类型、SourceSwitcherBar 共享的账号别名/邮箱打码工具与 Radix Button/Input/Switch 原语。
- * Output: 导出 FamilyCloudSetupForm 与 FamilyCloudPanel，承载通用 Supabase/BaaS 服务连接、OAuth/SSO/邮箱登录、8 位邀请码建组/入组、家庭车多选账号合并上报（同步本地自定义短名与邮箱打码）及自愿上榜开关。
+ * Output: 导出 FamilyCloudSetupForm 与 FamilyCloudPanel，承载通用 Supabase/BaaS 服务连接、OAuth/SSO/邮箱登录、8 位邀请码建组/入组、切组重置与换码二次确认、花名/校准回车直提、家庭车多选账号合并上报及自愿上榜开关。
  * Pos: 家庭拼车弹窗云端同步面板子组件（src/components/FamilyCloudPanel.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Check, Cloud, Copy, ExternalLink, Eye, EyeOff, LogIn, LogOut, RefreshCw, SlidersHorizontal, Trophy } from "lucide-react";
 import type { FamilyCloudState, FamilyDashboardPayload } from "@/types/telemetry";
 import { buildArenaTabUrl } from "@/arena/arenaApi";
@@ -92,6 +92,8 @@ export function FamilyCloudPanel({ cloud, data, busy, onCall, onClose }: FamilyC
   const [password, setPassword] = useState("");
   const [copied, setCopied] = useState(false);
   const [confirmLeave, setConfirmLeave] = useState(false);
+  const [confirmRotate, setConfirmRotate] = useState(false);
+  const rotateTimerRef = useRef<number | null>(null);
   const [showSetup, setShowSetup] = useState(false);
   const [arenaAnon, setArenaAnon] = useState(cloud.arenaAnonymous !== false);
   const [arenaAlias, setArenaAlias] = useState(cloud.arenaAlias || "");
@@ -99,6 +101,18 @@ export function FamilyCloudPanel({ cloud, data, busy, onCall, onClose }: FamilyC
   const [calInput, setCalInput] = useState("");
   const [sourceAliases, setSourceAliases] = useState<Record<string, string>>(() => readStoredSourceAliases());
   const [showSourceEmail, setShowSourceEmail] = useState<boolean>(() => readStoredShowEmail());
+
+  useEffect(() => {
+    setConfirmLeave(false);
+    setConfirmRotate(false);
+    setCalOpen(false);
+    if (rotateTimerRef.current !== null) { window.clearTimeout(rotateTimerRef.current); rotateTimerRef.current = null; }
+  }, [cloud.activeGroupId]);
+  useEffect(() => {
+    setArenaAnon(cloud.arenaAnonymous !== false);
+    setArenaAlias(cloud.arenaAlias || "");
+  }, [cloud.arenaAnonymous, cloud.arenaAlias]);
+  useEffect(() => () => { if (rotateTimerRef.current !== null) window.clearTimeout(rotateTimerRef.current); }, []);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -164,6 +178,7 @@ export function FamilyCloudPanel({ cloud, data, busy, onCall, onClose }: FamilyC
                 <Input
                   value={arenaAlias}
                   onChange={(e) => setArenaAlias(e.target.value)}
+                  onKeyDown={(e) => { if (e.key === "Enter" && !busy) { e.preventDefault(); submitArena(true, true, arenaAlias); } }}
                   placeholder="输入花名，留空自动分配"
                   className="h-7 min-w-0 flex-1 text-xs"
                 />
@@ -317,8 +332,27 @@ export function FamilyCloudPanel({ cloud, data, busy, onCall, onClose }: FamilyC
               {copied ? "已复制" : "复制邀请码"}
             </Button>
             {cloud.isGroupOwner && (
-              <Button type="button" variant="ghost" size="xs" disabled={busy} onClick={() => void onCall("/api/family/cloud/rotate-invite", {}, "已更换邀请码，旧码立即失效。")} className="h-7 w-7 p-0 text-[var(--theme-text-muted)]" title="更换邀请码（旧码失效）">
+              <Button
+                type="button"
+                variant={confirmRotate ? "outline" : "ghost"}
+                size="xs"
+                disabled={busy}
+                onClick={() => {
+                  if (!confirmRotate) {
+                    setConfirmRotate(true);
+                    if (rotateTimerRef.current !== null) window.clearTimeout(rotateTimerRef.current);
+                    rotateTimerRef.current = window.setTimeout(() => setConfirmRotate(false), 3000);
+                    return;
+                  }
+                  setConfirmRotate(false);
+                  if (rotateTimerRef.current !== null) { window.clearTimeout(rotateTimerRef.current); rotateTimerRef.current = null; }
+                  void onCall("/api/family/cloud/rotate-invite", {}, "已更换邀请码，旧码立即失效。");
+                }}
+                className={confirmRotate ? "h-7 gap-1 border-amber-500/45 px-2 text-[11px] text-amber-700 dark:text-amber-300" : "h-7 w-7 p-0 text-[var(--theme-text-muted)]"}
+                title={confirmRotate ? "再点一次确认更换邀请码（旧码立刻失效）" : "更换邀请码（旧码失效）"}
+              >
                 <RefreshCw className={`size-3.5 ${busy ? "animate-spin" : ""}`} />
+                {confirmRotate && <span>确认换码</span>}
               </Button>
             )}
           </div>
@@ -458,7 +492,15 @@ export function FamilyCloudPanel({ cloud, data, busy, onCall, onClose }: FamilyC
             {data.pool.officialRemainingPct !== null ? "校准余量" : "填余量推演额度"}
           </button>
         </div>
-        {calOpen && (
+        {calOpen && (() => {
+          const calValid = calInput.trim() !== "" && Number.isFinite(Number(calInput)) && Number(calInput) >= 0 && Number(calInput) <= 100;
+          const submitCal = () => {
+            if (busy || !calValid) return;
+            const pct = Number(calInput);
+            setCalOpen(false);
+            void onCall("/api/family/cloud/calibrate", { remainingPct: pct }, `已上报总池剩余 ${pct}%，全车额度已刷新。`);
+          };
+          return (
           <div className="flex items-center gap-1.5">
             <Input
               type="number"
@@ -467,24 +509,16 @@ export function FamilyCloudPanel({ cloud, data, busy, onCall, onClose }: FamilyC
               step={0.1}
               value={calInput}
               onChange={(e) => setCalInput(e.target.value)}
+              onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); submitCal(); } }}
               placeholder="输入当前总池剩余 %（如 45）"
               className="h-7 min-w-0 flex-1 font-mono text-xs"
             />
-            <Button
-              type="button"
-              size="xs"
-              disabled={busy || calInput.trim() === "" || !Number.isFinite(Number(calInput)) || Number(calInput) < 0 || Number(calInput) > 100}
-              onClick={() => {
-                const pct = Number(calInput);
-                setCalOpen(false);
-                void onCall("/api/family/cloud/calibrate", { remainingPct: pct }, `已上报总池剩余 ${pct}%，全车额度已刷新。`);
-              }}
-              className="h-7 px-2.5 text-xs"
-            >
+            <Button type="button" size="xs" disabled={busy || !calValid} onClick={submitCal} className="h-7 px-2.5 text-xs">
               上报
             </Button>
           </div>
-        )}
+          );
+        })()}
       </div>
 
       <div className="space-y-1.5 rounded-xl border border-[var(--theme-border)] p-3">
