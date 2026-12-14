@@ -1,23 +1,13 @@
 /**
  * Input: React 状态/副作用/记忆化钩子、@/types/telemetry 类型、@/lib/resilientFetch 抗瞬断请求原语、@/lib/summaryCache 历史持久缓存与下拉预热工具、@/components 业务组件、@/components/ui 基础组件与 lucide-react 图标。
- * Output: 导出 App 紧凑高密度版统计主界面与 buildModelShortcuts 动态模型家族快捷项生成器（含首屏秒开快照 ETag/304 无损复用、独立 Claude 订阅池隔离视图与双窗限额底栏；选中 Pi/Claude 独立池源时隐藏 Antigravity 周倒计时、家庭车与周校准）。
+ * Output: 导出 App 紧凑高密度版统计主界面与 buildModelShortcuts 动态模型家族快捷项生成器（含首屏秒开快照 ETag/304 无损复用、独立 Claude 订阅池隔离视图与双窗限额底栏；选中 Pi/Claude 独立池源时隐藏 Antigravity 周倒计时、家庭车与周校准，单 Antigravity + 独立池时「全部」视图保留 7d 倒计时，支持按日柱图下钻与全局筛选提示条）。
  * Pos: 前端单页根组件，自动识别本机已用模型生成顶栏快捷切换并展示单行四卡与主会话折叠表。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { lazy, startTransition, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertCircle, ArrowUp, CalendarDays, List, Loader2 } from "lucide-react";
-import type {
-  ConversationUsageSummary,
-  DashboardSummaryPayload,
-  QuotaCycleMode,
-} from "@/types/telemetry";
-import {
-  formatCycleCountdown,
-  formatDateTime,
-  formatTokens,
-  readStoredJson,
-  writeStoredJson,
-} from "@/lib/format";
+import { AlertCircle, ArrowUp, CalendarDays, List, Loader2, X } from "lucide-react";
+import type { ConversationUsageSummary, DashboardSummaryPayload, QuotaCycleMode } from "@/types/telemetry";
+import { formatCycleCountdown, formatDateTime, formatTokens, readStoredJson, writeStoredJson } from "@/lib/format";
 import { buildModelShortcuts, resolveSourceAfterModelChange, type ModelShortcutItem } from "@/lib/models";
 export { buildModelShortcuts, type ModelShortcutItem };
 import { bindPageResumeLifecycle, fetchWithRetry, isSilentFetchAbort } from "@/lib/resilientFetch";
@@ -79,13 +69,7 @@ export function App() {
 
   // 0.1. 筛选、主题与详情弹窗状态（配额池、项目、节点窗口与周期均持久化至 localStorage）
   const initViewPrefs = useMemo(
-    () =>
-      readStoredJson<{
-        selectedSource?: string;
-        selectedModel?: string;
-        selectedWorkspace?: string;
-        chartWindow?: NodeWindowKey;
-      }>("agy_dashboard_view_prefs_v1", {}),
+    () => readStoredJson<{ selectedSource?: string; selectedModel?: string; selectedWorkspace?: string; chartWindow?: NodeWindowKey }>("agy_dashboard_view_prefs_v1", {}),
     []
   );
   const [selectedSource, setSelectedSource] = useState<string>(initViewPrefs.selectedSource ?? "all");
@@ -113,6 +97,8 @@ export function App() {
   const [isSwitching, setIsSwitching] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [activeConvId, setActiveConvId] = useState<string | null>(null);
+  const [navConvIds, setNavConvIds] = useState<string[]>([]);
+  const [selectedDay, setSelectedDay] = useState<string>("");
   const family = useFamilyPoolState(cycle, selectedModel, !isCalendarRoute);
   const activeConvIdRef = useRef<string | null>(null);
   activeConvIdRef.current = activeConvId;
@@ -134,6 +120,7 @@ export function App() {
   }, []);
   const handleCycleChange = useCallback((next: QuotaCycleMode) => {
     setCycle(next);
+    setSelectedDay("");
     if (next !== cycle && chartGranularity === "today") {
       setChartGranularity("7d");
       writeStoredJson("agy_chart_granularity_v2", "7d");
@@ -178,13 +165,9 @@ export function App() {
   }, [cycle]);
 
   useEffect(() => {
-    writeStoredJson("agy_dashboard_view_prefs_v1", {
-      selectedSource,
-      selectedModel,
-      selectedWorkspace,
-      chartWindow,
-    });
+    writeStoredJson("agy_dashboard_view_prefs_v1", { selectedSource, selectedModel, selectedWorkspace, chartWindow });
   }, [selectedSource, selectedModel, selectedWorkspace, chartWindow]);
+  useEffect(() => { setSelectedDay(""); }, [selectedModel]);
 
   const applyViewData = useCallback(
     (data: DashboardSummaryPayload, syncSource = false) => {
@@ -393,7 +376,12 @@ export function App() {
   }, [isCalendarRoute, hasSummary]);
 
   // 非 Antigravity 周配额池源（Pi 独立试点池或独立 Claude 订阅池）：隐藏周倒计时胶囊、KPI 周校准与日历 source 参数
+  const isPiSourceMeta = (s: { id: string; kind?: string }) => s.kind === "pi" || s.id.startsWith("pi:") || s.id.includes(":pi:");
+  const isIsolatedSourceMeta = (s: { id: string; kind?: string }) => isPiSourceMeta(s) || s.kind === "claude" || s.id === "claude:pool" || s.id.startsWith("claude:");
   const activeSourceMeta = summary?.sources?.find((s) => s.id === appliedSource);
+  const nonPiSources = useMemo(() => (summary?.sources ?? []).filter((s) => !isIsolatedSourceMeta(s)), [summary?.sources]);
+  const hasActivePiTokens = useMemo(() => (summary?.sources ?? []).some((s) => isPiSourceMeta(s) && (s.totalTokens > 0 || s.callCount > 0)), [summary?.sources]);
+  const soleQuotaSourceId = appliedSource === "all" && nonPiSources.length === 1 && !hasActivePiTokens ? nonPiSources[0].id : appliedSource;
   const isClaudePoolSource = Boolean(activeSourceMeta?.kind === "claude" || appliedSource === "claude:pool" || appliedSource.startsWith("claude:"));
   const isNonQuotaPoolSource = Boolean(isClaudePoolSource || activeSourceMeta?.kind === "pi" || appliedSource.startsWith("pi:") || appliedSource.includes(":pi:"));
   const selectedIsIsolatedSource = selectedSource !== "all" && (selectedSource.startsWith("pi:") || selectedSource.includes(":pi:") || selectedSource.startsWith("claude:") || ["pi", "claude"].includes(summary?.sources?.find((s) => s.id === selectedSource)?.kind ?? ""));
@@ -448,17 +436,16 @@ export function App() {
     () => modelShortcuts.find((item) => item.modelQuery === appliedModel) ?? modelShortcuts[0],
     [modelShortcuts, appliedModel]
   );
-  const handleInspectConversation = useCallback((conv: ConversationUsageSummary) => { setActiveConvId(conv.conversationId); }, []);
-
+  const handleInspectConversation = useCallback((conv: ConversationUsageSummary, orderedIds?: string[]) => {
+    setActiveConvId(conv.conversationId); setNavConvIds(orderedIds ?? []);
+  }, []);
+  const handleSelectConvFromChart = useCallback((id: string) => { setActiveConvId(id); setNavConvIds([]); }, []);
   const handleSelectSource = useCallback((nextSource: string) => {
     const nextIsClaude = nextSource === "claude:pool" || nextSource.startsWith("claude:");
-    setSelectedSource(nextSource);
-    setSelectedPeer("");
-    setSelectedWorkspace("");
+    setSelectedSource(nextSource); setSelectedPeer(""); setSelectedWorkspace(""); setSelectedDay("");
     if (nextIsClaude) setSelectedModel((prev) => (prev === "pool:gemini" ? "" : prev));
   }, []);
-
-  const handleSelectPeer = useCallback((nextPeer: string) => { setSelectedPeer(nextPeer); setSelectedWorkspace(""); }, []);
+  const handleSelectPeer = useCallback((nextPeer: string) => { setSelectedPeer(nextPeer); setSelectedWorkspace(""); setSelectedDay(""); }, []);
 
   if (isCalendarRoute) {
     return (
@@ -541,29 +528,14 @@ export function App() {
                       </span>
                     </SelectTrigger>
                     <SelectContent>
-                      {!cycleInOptions && (
-                        <SelectItem value={cycle} className="text-xs tabular-nums">
-                          {fallbackCycleLabel}
-                        </SelectItem>
-                      )}
+                      {!cycleInOptions && <SelectItem value={cycle} className="text-xs tabular-nums">{fallbackCycleLabel}</SelectItem>}
                       {availableCycles.length > 0 ? (
                         availableCycles.map((opt) => {
-                          const startText = formatDateTime(
-                            new Date(opt.startMs).toISOString()
-                          ).slice(0, 11);
-                          const endText = formatDateTime(new Date(opt.endMs).toISOString()).slice(
-                            0,
-                            11
-                          );
+                          const startText = formatDateTime(new Date(opt.startMs).toISOString()).slice(0, 11);
+                          const endText = formatDateTime(new Date(opt.endMs).toISOString()).slice(0, 11);
                           return (
-                            <SelectItem
-                              key={opt.key}
-                              value={opt.key}
-                              className="text-xs tabular-nums"
-                            >
-                              {opt.isCurrent
-                                ? `当前 7d (${startText} ~ ${endText})`
-                                : `${startText} ~ ${endText} (${formatTokens(opt.totalTokens)})`}
+                            <SelectItem key={opt.key} value={opt.key} className="text-xs tabular-nums">
+                              {opt.isCurrent ? `当前 7d (${startText} ~ ${endText})` : `${startText} ~ ${endText} (${formatTokens(opt.totalTokens)})`}
                             </SelectItem>
                           );
                         })
@@ -573,9 +545,7 @@ export function App() {
                           <SelectItem value="prev-7d">上一 7d 周周期</SelectItem>
                         </>
                       )}
-                      <SelectItem value="all" className="text-xs">
-                        全部
-                      </SelectItem>
+                      <SelectItem value="all" className="text-xs">全部</SelectItem>
                     </SelectContent>
                   </Select>
                 );
@@ -583,7 +553,8 @@ export function App() {
 
               {(() => {
                 const qw = summary?.quotaWindow;
-                if (!qw || qw.mode !== cycle || (summary?.sources && summary.sources.length > 1 && appliedSource === "all") || qw.mode === "all" || isNonQuotaPoolSource) return null;
+                const multiOrNoQuotaPoolAll = Boolean(summary?.sources?.length && appliedSource === "all" && nonPiSources.length !== 1);
+                if (!qw || qw.mode !== cycle || multiOrNoQuotaPoolAll || qw.mode === "all" || isNonQuotaPoolSource) return null;
                 const endMs = qw.windowEnd ? Date.parse(qw.windowEnd) : Number.NaN;
                 const liveResetsInMs = Number.isFinite(endMs) ? Math.max(0, endMs - Date.now()) : qw.resetsInMs;
                 if (!qw.isIdleReset && liveResetsInMs <= 0) return null;
@@ -698,18 +669,36 @@ export function App() {
                 />
               )}
               {!isClaudePoolSource && <FamilyPoolSection family={family} />}
+              {(selectedWorkspace || selectedDay) && (
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  <span className="text-[var(--theme-text-muted)]">当前筛选</span>
+                  {selectedWorkspace && (
+                    <button type="button" onClick={() => setSelectedWorkspace("")} title="点击清除项目筛选" className="theme-accent-pill inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border px-2 font-medium">
+                      <span>项目: {selectedWorkspace}</span><X className="size-3" />
+                    </button>
+                  )}
+                  {selectedDay && (
+                    <>
+                      <button type="button" onClick={() => setSelectedDay("")} title="点击清除日期筛选" className="theme-accent-pill inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border px-2 font-mono font-medium tabular-nums">
+                        <span>日期: {selectedDay.slice(5)}</span><X className="size-3" />
+                      </button>
+                      <button type="button" onClick={() => document.getElementById("main-conversations")?.scrollIntoView({ behavior: "smooth" })} className="cursor-pointer rounded-md px-1.5 py-0.5 text-[11px] text-[var(--theme-text-muted)] hover:text-[var(--theme-text)] hover:underline">
+                        定位当日主会话 ↓
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
               <KpiCards
-                key={appliedSource || "all"}
-                activeSource={appliedSource}
+                key={soleQuotaSourceId || "all"}
+                activeSource={soleQuotaSourceId}
                 totals={summary.totals}
                 prevCycleComparison={summary.prevCycleComparison}
                 byModel={summary.byModel}
                 dailyTrend={summary.dailyTrend}
                 callTimeline={summary.callTimeline}
                 mainConversationCount={mainConvCount}
-                activeModelLabel={
-                  appliedModelShortcut.modelQuery ? appliedModelShortcut.label : undefined
-                }
+                activeModelLabel={appliedModelShortcut.modelQuery ? appliedModelShortcut.label : undefined}
                 activePoolKey={appliedModelShortcut.modelQuery}
                 quotaWindow={isNonQuotaPoolSource ? undefined : summary.quotaWindow}
                 liveQuota={isNonQuotaPoolSource ? undefined : (appliedModelShortcut.modelQuery ? summary.liveQuota?.[appliedModelShortcut.modelQuery] : undefined)}
@@ -717,11 +706,9 @@ export function App() {
                 claudeQuota={isClaudePoolSource ? summary.claudeQuota : undefined}
                 isWorkspaceFiltered={
                   Boolean(selectedWorkspace || appliedWorkspace || selectedPeer || appliedPeer) ||
-                  selectedModel !== appliedModel ||
-                  selectedSource !== appliedSource ||
-                  Boolean(summary.sources && summary.sources.length > 1 && appliedSource === "all") ||
-                  Boolean(summary.quotaWindow && summary.quotaWindow.mode !== cycle) ||
-                  isNonQuotaPoolSource
+                  selectedModel !== appliedModel || selectedSource !== appliedSource ||
+                  Boolean(summary.sources?.length && appliedSource === "all" && (nonPiSources.length !== 1 || hasActivePiTokens)) ||
+                  Boolean(summary.quotaWindow && summary.quotaWindow.mode !== cycle) || isNonQuotaPoolSource
                 }
                 onRefreshLiveQuota={handleRefreshLiveQuota}
               />
@@ -731,7 +718,7 @@ export function App() {
                     dailyTrend={summary.dailyTrend} callTimeline={summary.callTimeline} byModel={summary.byModel} byWorkspace={summary.byWorkspace} cacheTtl={summary.cacheTtl}
                     windowKey={chartWindow} onWindowKeyChange={setChartWindow}
                     granularity={cacheTtlMode ? "ttl" : chartGranularity} manualGranularity={manualGranularity} onGranularityChange={syncGranularity}
-                    hoveredSeq={!cacheTtlMode && chartGranularity === "today" ? hoveredNodeSeq : null} onHoverSeq={handleHoverSeq} onSelectConversationId={setActiveConvId}
+                    hoveredSeq={!cacheTtlMode && chartGranularity === "today" ? hoveredNodeSeq : null} onHoverSeq={handleHoverSeq} onSelectConversationId={handleSelectConvFromChart}
                   />
                 </div>
                 <div id="chart-daily-usage" className="grid min-w-0 scroll-mt-24">
@@ -739,7 +726,8 @@ export function App() {
                     dailyTrend={summary.dailyTrend} callTimeline={summary.callTimeline} byModel={summary.byModel}
                     windowKey={chartWindow} onWindowKeyChange={setChartWindow}
                     granularity={chartGranularity} manualGranularity={manualGranularity} onGranularityChange={syncGranularity}
-                    hoveredSeq={chartGranularity === "today" ? hoveredNodeSeq : null} onHoverSeq={handleHoverSeq} onSelectConversationId={setActiveConvId}
+                    selectedDay={selectedDay} onSelectDay={setSelectedDay}
+                    hoveredSeq={chartGranularity === "today" ? hoveredNodeSeq : null} onHoverSeq={handleHoverSeq} onSelectConversationId={handleSelectConvFromChart}
                   />
                 </div>
               </div>
@@ -748,14 +736,15 @@ export function App() {
                   <ModelCallChart
                     variant="tps" nodes={summary.callTimeline} byModel={summary.byModel}
                     totalCallCount={summary.totals.callCount} windowKey={chartWindow} onWindowKeyChange={setChartWindow}
-                    hoveredSeq={hoveredNodeSeq} onHoverSeq={handleHoverSeq} onSelectConversationId={setActiveConvId}
+                    hoveredSeq={hoveredNodeSeq} onHoverSeq={handleHoverSeq} onSelectConversationId={handleSelectConvFromChart}
                   />
                 </div>
               )}
               <div id="main-conversations" className="scroll-mt-24">
                 <ConversationExplorer
                   conversations={summary.conversations} selectedWorkspace={selectedWorkspace} onWorkspaceChange={setSelectedWorkspace}
-                  selectedModel={selectedModel} onModelChange={setSelectedModel} onInspectConversation={handleInspectConversation}
+                  selectedModel={selectedModel} onModelChange={setSelectedModel} selectedDay={selectedDay} onDayChange={setSelectedDay}
+                  onInspectConversation={handleInspectConversation}
                 />
               </div>
             </div>
@@ -781,8 +770,10 @@ export function App() {
             <ConversationDetailDialog
               conversationId={activeConvId}
               sourceId={appliedSource}
+              navIds={navConvIds}
+              onSelectConversationId={setActiveConvId}
               open
-              onOpenChange={(open) => { if (!open) setActiveConvId(null); }}
+              onOpenChange={(open) => { if (!open) { setActiveConvId(null); setNavConvIds([]); } }}
             />
           </Suspense>
         )}

@@ -334,13 +334,18 @@ describe("Zero-credential discovery & strict source isolation (server/sources.ts
     expect(piSummary.totals.totalTokens).toBe(1500);
     expect(piSummary.liveQuota).toBeUndefined();
     expect(piSummary.conversations.map((c) => c.sourceId)).toEqual(["pi:google-ai-ultra"]);
-    // 全源视图：Pi 卡片无 weeklyQuota，t3 卡片照常带 live 周剩徽章
+    // 全源视图：Pi 卡片无 weeklyQuota，t3 卡片照常带 live 周剩徽章；仅 1 个非 Pi 账号时对齐唯一 quotaWindow 且有 Pi 混入时不透传 liveQuota 防污染
     const all7d = svc.getSummary({ source: "all", cycle: "7d", nowMs: NOW_MS });
     const piCard = all7d.sources?.find((s) => s.id === "pi:google-ai-ultra");
     const t3Card = all7d.sources?.find((s) => s.id === "t3:antigravity");
     expect(piCard?.weeklyQuota).toBeUndefined();
     expect(t3Card?.weeklyQuota?.gemini?.remainingPct).toBe(62.1);
     expect(t3Card?.weeklyQuota?.gemini?.source).toBe("live");
+    expect(all7d.quotaWindow?.windowStart).toBe("2026-11-26T07:04:48.000Z");
+    expect(all7d.liveQuota).toBeUndefined();
+    // 当筛选模型下 Pi 无消耗时，全源视图透传唯一非 Pi 账号的 liveQuota 供周校准复用
+    const allClaude7d = svc.getSummary({ source: "all", cycle: "7d", model: "pool:claude", nowMs: NOW_MS });
+    expect(allClaude7d.liveQuota?.["pool:gemini"]?.remainingPct).toBe(62.1);
 
     // 公共重置只落到 t3，Pi 源重置记录恒为空
     expect(svc.getResets?.("t3:antigravity").map((r) => r.id)).toEqual(["s-1126"]);

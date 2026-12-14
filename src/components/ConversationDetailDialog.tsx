@@ -4,8 +4,8 @@
  * Pos: 会话级单步 Token、缓存命中率变化曲线、上下文窗口、耗时与数据源溯源详情弹窗（src/components/ConversationDetailDialog.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { AlertCircle, Bot, CornerDownRight, Loader2, RefreshCw, Wrench } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AlertCircle, Bot, Check, ChevronLeft, ChevronRight, Copy, CornerDownRight, Loader2, RefreshCw, Wrench } from "lucide-react";
 import type { ConversationDetail } from "@/types/telemetry";
 import {
   formatDateTime,
@@ -42,6 +42,8 @@ export interface ConversationDetailDialogProps {
   open: boolean; // 受控打开状态
   onOpenChange: (open: boolean) => void; // 模态框状态变更回调
   sourceId?: string; // 可选数据源 ID（多账号场景下透传至详情接口）
+  navIds?: string[]; // 可选：当前筛选列表有序主会话 ID，供弹窗内一键上下切换
+  onSelectConversationId?: (id: string) => void; // 可选：切换到相邻会话回调
 }
 
 export function ConversationDetailDialog({
@@ -49,6 +51,8 @@ export function ConversationDetailDialog({
   open,
   onOpenChange,
   sourceId = "",
+  navIds,
+  onSelectConversationId,
 }: ConversationDetailDialogProps) {
   const [detail, setDetail] = useState<ConversationDetail | null>(null);
   const [loading, setLoading] = useState(false);
@@ -58,6 +62,39 @@ export function ConversationDetailDialog({
   const [focusedCallIndex, setFocusedCallIndex] = useState<number | null>(null);
   const clearFocus = useCallback(() => setFocusedCallIndex(null), []);
   const [activeMemberId, setActiveMemberId] = useState<string>("all");
+  const [copiedId, setCopiedId] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setCopiedId(false);
+    return () => { if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current); };
+  }, [conversationId]);
+
+  const navIdx = conversationId && navIds?.length ? navIds.indexOf(conversationId) : -1;
+  const prevConvId = navIdx > 0 ? navIds![navIdx - 1] : null;
+  const nextConvId = navIdx >= 0 && navIdx < navIds!.length - 1 ? navIds![navIdx + 1] : null;
+
+  useEffect(() => {
+    if (!open || !onSelectConversationId || (!prevConvId && !nextConvId)) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing) return;
+      const el = e.target as HTMLElement | null;
+      if (el && el.closest('input, textarea, select, [role="slider"], [contenteditable="true"]')) return;
+      if (e.key === "ArrowLeft" && prevConvId) { e.preventDefault(); onSelectConversationId(prevConvId); }
+      else if (e.key === "ArrowRight" && nextConvId) { e.preventDefault(); onSelectConversationId(nextConvId); }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, onSelectConversationId, prevConvId, nextConvId]);
+
+  const handleCopyId = useCallback(() => {
+    if (!conversationId) return;
+    navigator.clipboard?.writeText(conversationId).then(() => {
+      setCopiedId(true);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => setCopiedId(false), 1500);
+    }).catch(() => { /* 受限剪贴板环境静默忽略 */ });
+  }, [conversationId]);
 
   useEffect(() => {
     if (!open || !conversationId) return;
@@ -152,8 +189,47 @@ export function ConversationDetailDialog({
               ) : (
                 detail?.primaryModel && <span>· {stripModelBrandPrefix(detail.primaryModel)}</span>
               )}
-              <span>· {conversationId ? conversationId.slice(0, 8) : "-"}</span>
+              <span>·</span>
+              {conversationId ? (
+                <button
+                  type="button"
+                  onClick={handleCopyId}
+                  title={copiedId ? "已复制完整会话 ID" : `点击复制完整 ID: ${conversationId}`}
+                  aria-label="复制完整会话 ID"
+                  className="inline-flex cursor-pointer items-center gap-1 rounded px-1 py-0.5 transition-colors hover:bg-[var(--theme-surface-elevated)] hover:text-[var(--theme-text)]"
+                >
+                  <span>{conversationId.slice(0, 8)}</span>
+                  {copiedId ? <Check className="size-2.5 text-emerald-500" /> : <Copy className="size-2.5 opacity-70" />}
+                </button>
+              ) : (
+                <span>-</span>
+              )}
             </DialogDescription>
+            {navIdx >= 0 && navIds && navIds.length > 1 && onSelectConversationId && (
+              <div className="ml-auto inline-flex shrink-0 items-center gap-0.5 font-mono text-[10.5px] tabular-nums text-[var(--theme-text-muted)]">
+                <button
+                  type="button"
+                  disabled={!prevConvId}
+                  onClick={() => prevConvId && onSelectConversationId(prevConvId)}
+                  title="上一条会话 (←)"
+                  aria-label="上一条会话"
+                  className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md border border-[var(--theme-border)] bg-[var(--theme-surface-solid)] transition-colors hover:border-[var(--theme-border-strong)] hover:text-[var(--theme-text)] disabled:cursor-not-allowed disabled:opacity-35"
+                >
+                  <ChevronLeft className="size-3.5" />
+                </button>
+                <span className="px-1">{navIdx + 1}/{navIds.length}</span>
+                <button
+                  type="button"
+                  disabled={!nextConvId}
+                  onClick={() => nextConvId && onSelectConversationId(nextConvId)}
+                  title="下一条会话 (→)"
+                  aria-label="下一条会话"
+                  className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md border border-[var(--theme-border)] bg-[var(--theme-surface-solid)] transition-colors hover:border-[var(--theme-border-strong)] hover:text-[var(--theme-text)] disabled:cursor-not-allowed disabled:opacity-35"
+                >
+                  <ChevronRight className="size-3.5" />
+                </button>
+              </div>
+            )}
           </div>
         </DialogHeader>
 

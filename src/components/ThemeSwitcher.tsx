@@ -183,13 +183,24 @@ export function ThemeSwitcher({ theme, avatar }: ThemeSwitcherProps) {
             </div>
           </div>
 
-          {/* 1.2.1. 全机全局头像装扮解锁栏（12 档 2×6 网格，白天 / 黑夜双套实时预览） */}
-          {avatar && (
+          {/* 1.2.1. 头像装扮解锁栏（12 档 2×6 网格，白天 / 黑夜双套实时预览；按是否含远端同步动态区分「全机累计 / 本机累计」） */}
+          {avatar && (() => {
+            const hasPeerLifetime = (avatar.lifetimeBreakdown?.peerTokens ?? 0) > 0;
+            const lifetimeScopeLabel = hasPeerLifetime ? "全机累计" : "本机累计";
+            const scopeTitle = (
+              <span className={`text-[11px] font-medium text-[var(--theme-text-muted)] ${hasPeerLifetime ? "" : "cursor-default"}`}>
+                头像装扮 · {lifetimeScopeLabel} {formatTokens(avatar.lifetimeTokens)}
+              </span>
+            );
+            return (
             <div className="mb-3.5 space-y-1.5">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-medium text-[var(--theme-text-muted)]">
-                  头像装扮 · 全机累计 {formatTokens(avatar.lifetimeTokens)}
-                </span>
+                {hasPeerLifetime ? scopeTitle : (
+                  <Tooltip>
+                    <TooltipTrigger asChild>{scopeTitle}</TooltipTrigger>
+                    <TooltipContent>仅统计当前设备本地全部历史（不含其他同步设备）</TooltipContent>
+                  </Tooltip>
+                )}
                 <div className="flex items-center gap-1.5">
                   {avatar.preference !== "auto" && (
                     <button
@@ -250,7 +261,7 @@ export function ThemeSwitcher({ theme, avatar }: ThemeSwitcherProps) {
                 )}
               <div
                 role="radiogroup"
-                aria-label="全机累计头像装扮"
+                aria-label={`${lifetimeScopeLabel}头像装扮`}
                 className="grid grid-cols-6 gap-1.5"
               >
                 {AVATAR_MILESTONES.map((item) => {
@@ -258,7 +269,7 @@ export function ThemeSwitcher({ theme, avatar }: ThemeSwitcherProps) {
                   const selected = avatar.active.id === item.id;
                   const tip = unlocked
                     ? `${item.name} · ${item.badge}`
-                    : `全机累计满 ${item.badge} 解锁（当前 ${formatTokens(avatar.lifetimeTokens)}）`;
+                    : `${lifetimeScopeLabel}满 ${item.badge} 解锁（当前 ${formatTokens(avatar.lifetimeTokens)}）`;
                   return (
                     <Tooltip key={item.id}>
                       <TooltipTrigger asChild>
@@ -306,7 +317,8 @@ export function ThemeSwitcher({ theme, avatar }: ThemeSwitcherProps) {
                 })}
               </div>
             </div>
-          )}
+            );
+          })()}
 
           {/* 1.3. 经典原版（默认）+ 7 套鲜明风格主题 2x4 对称缩略图卡片 */}
           <div className="space-y-2">

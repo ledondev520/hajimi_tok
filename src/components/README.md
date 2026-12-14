@@ -8,18 +8,18 @@
 - `KpiCards.tsx`｜一体化建筑级四列核心指标条（含 7d 周期环比徽标、真实内联 Sparkline、3px 占比条、本机/远端同步极简图标拆解、前三格点击跳转至对应图表、周剩余 `%` 手动刷新/满额反算与第三方 Ultra 池 $200/429 上限底栏）
 - `KpiWeeklyQuotaBar.tsx`｜KpiCards 配套子组件，承载极简周期环比徽标 `WowDeltaPill`、单池 7d 周剩余校准/官方刷新/满额反算单行底栏、第三方 Ultra 池固定周期底栏 `KpiThirdPartyQuotaBar` 及独立 Claude 订阅池 5h+7d 双窗口底栏 `KpiClaudeQuotaBar`
 - `SvgChartPrimitives.tsx`｜SVG 折线图共享底座（容器宽度监听、路径构造、网格坐标轴、渐变定义、准星与防溢出浮窗）
-- `DailyUsageCard.tsx`｜按日分模型堆叠圆角柱状图（Token / 费用切换收敛为头部 28x28 极简 $ 图标按钮，带 Tooltip 提示）与今日单次消耗折线（四卡统一响应式头部：移动端双行 grid / 桌面端单行 flex，按日视图头部与缓存命中率卡片 1:1 对称）
+- `DailyUsageCard.tsx`｜按日分模型堆叠圆角柱状图（Token / 费用切换收敛为头部 28x28 极简 $ 图标按钮，支持点击历史日柱体高亮并反筛当日主会话）与今日单次消耗折线（四卡统一响应式头部：移动端双行 grid / 桌面端单行 flex，按日视图头部与缓存命中率卡片 1:1 对称）
 - `CacheHitRateCard.tsx`｜缓存命中率（今日 / 按日 / TTL 衰减切换，按日仅含今日单活跃日时默认切至今日，含无冲突模型配色与扁平图例；移动端 TTL 标签简写为 TTL）
 - `CacheTtlPanel.tsx`｜实测缓存 TTL 衰减曲线与各项目速览（统一响应式头部，移动端摘要徽标下沉第二行）
 - `ModelCallChart.tsx`｜单次节点折线（消耗 / 缓存率含冷启动、压缩紫点、切模型与距上步 TTL 浮窗 / TPS，大空窗断线、多系列去重叠面积与模型色彩去重器；统一响应式头部，TPS 均峰统计移动端亦展示）
-- `ConversationExplorer.tsx`｜响应式主会话列表调度容器（搜索、低缓存/超 400K 异常快筛、CSV/JSON 一键导出、Swarm/Orchestrator 执行模式对比快筛条、极简图标筛选、移动端排序条与首屏分页展开）
+- `ConversationExplorer.tsx`｜响应式主会话列表调度容器（搜索、按日柱图反筛含跨天 `activeDays` 匹配、低缓存/超 400K 异常快筛、CSV/JSON 一键导出、Swarm/Orchestrator 执行模式对比快筛条、极简图标筛选、移动端排序条、首屏分页展开与有序详情导航透传）
 - `ConversationDesktopTable.tsx`｜主会话列表桌面端（>=768px）精简 6 列表格（金额深色为主、Token 浅色为辅、Swarm/Orchestrator 编排标、消耗占比条与子行限流展开）
 - `ConversationMobileList.tsx`｜主会话列表移动端（<768px）零横滑紧凑双行视图（金额深色加粗为主、Token 浅色为辅）与共享图标/Swarm/Orchestrator/`/btw` 旁路徽章原语
 - `ConversationCacheRateChart.tsx`｜单会话弹窗内的触摸友好单步缓存率折线图子组件（多模型分相带/切模标记、TTL 失效标注与超长会话滑块缩放）
-- `ConversationDetailDialog.tsx`｜单会话响应式明细弹窗（移动端 76svh 底部安全抽屉与固定顶栏关闭、主会话+子代理「全部汇总」与成员切换条、2×2 汇总格、Swarm/Orchestrator 标、Top6 可展开工具条并集成 `ConversationCacheRateChart`）
+- `ConversationDetailDialog.tsx`｜单会话响应式明细弹窗（移动端 76svh 底部安全抽屉与固定顶栏关闭、一键复制完整 UUID 与键盘/按钮上下切换相邻会话、主会话+子代理「全部汇总」与成员切换条、2×2 汇总格、Swarm/Orchestrator 标、Top6 可展开工具条并集成 `ConversationCacheRateChart`）
 - `ConversationStepList.tsx`｜会话单步明细响应式列表（移动端单层滚动 15 轮首屏卡片流、桌面端零横滑精简表、汇总视图归属成员标、多模型色点、缓存失效/工具快筛与分页加载）
 - `ResetCalendarPage.tsx`｜`/calendar` 配额重置月历与在线登记页（移动端色点月历 + 点击展开当日明细，自动过滤不参与 Antigravity 周配额重置的 Pi 源，支持 SPA 无缝切回主面板）
 - `CompactHookIndicator.tsx`｜顶栏右上角极简上下文提醒绿/红状态灯按钮（动态展示当前阈值如 `400K`/`300K`，无弹窗，悬浮看状态、点击切换关闭/一键修复或复检，非本机环回来源零请求静默跳过）
-- `ThemeSwitcher.tsx`｜顶栏主题配色弹窗（明暗切换、全机累计 12 档日夜头像装扮解锁栏与本机/同步/停用历史极简图标拆解、经典原版 + 7 套风格主题 2×4 缩略卡实时预览、移动端视口安全定位）与一键明暗切换控件
+- `ThemeSwitcher.tsx`｜顶栏主题配色弹窗（明暗切换、按是否含远端同步动态区分「全机累计 / 本机累计」的 12 档日夜头像装扮解锁栏与本机/同步/停用历史极简图标拆解、经典原版 + 7 套风格主题 2×4 缩略卡实时预览、移动端视口安全定位）与一键明暗切换控件
 - `GithubRepoButton.tsx`｜顶栏右上角极简 GitHub 仓库跳转图标按钮（新标签页直达本项目 GitHub 仓库）
 - `ui/`｜`shadcn/ui` 基础无障碍组件

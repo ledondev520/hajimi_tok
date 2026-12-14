@@ -85,6 +85,8 @@ export interface DailyUsageCardProps {
   granularity?: TrendGranularityMode; // 可选：外部共享的「按日 / 今日」联动状态
   manualGranularity?: boolean; // 可选：外部已手动切换粒度标记
   onGranularityChange?: (mode: TrendGranularityMode) => void; // 可选：联动切换回调
+  selectedDay?: string; // 可选：当前选中的按日筛选键（YYYY-MM-DD）
+  onSelectDay?: (dayKey: string) => void; // 可选：点击历史日柱体切换当日主会话筛选
   hoveredSeq: number | null; // 跨图同步悬停节点序号
   onHoverSeq: (seq: number | null) => void; // 悬停节点变更回调
   onSelectConversationId: (conversationId: string) => void; // 点击单次节点打开会话详情
@@ -139,6 +141,8 @@ export const DailyUsageCard = memo(function DailyUsageCard({
   granularity: controlledGranularity,
   manualGranularity: controlledManual,
   onGranularityChange,
+  selectedDay = "",
+  onSelectDay,
   hoveredSeq,
   onHoverSeq,
   onSelectConversationId,
@@ -511,12 +515,13 @@ export const DailyUsageCard = memo(function DailyUsageCard({
                 );
               })}
 
-              {/* 堆叠圆角柱列 + 悬停聚焦底轨 + 柱顶数值直出 */}
+              {/* 堆叠圆角柱列 + 悬停/选中聚焦底轨 + 柱顶数值直出 */}
               {dayColumns.map((col, idx) => {
                 const cx = toSlotCenterX(idx);
                 const barX = cx - barW / 2;
                 const isHovered = hoveredDayIdx === idx;
-                const dimmed = hoveredDayIdx !== null && !isHovered;
+                const isSelected = Boolean(selectedDay && col.day.bucketKey === selectedDay);
+                const dimmed = (hoveredDayIdx !== null && !isHovered && !isSelected) || (hoveredDayIdx === null && Boolean(selectedDay) && !isSelected);
                 const totalH = toBarHeight(col.visibleTotal);
                 const topY = baseLineY - totalH;
 
@@ -541,16 +546,18 @@ export const DailyUsageCard = memo(function DailyUsageCard({
                       transition: "opacity 140ms ease",
                     }}
                   >
-                    {/* 悬停高亮柔和底轨 */}
-                    {isHovered && (
+                    {/* 悬停或选中高亮柔和底轨 */}
+                    {(isHovered || isSelected) && (
                       <rect
                         x={cx - backdropW / 2}
                         y={PAD_TOP - 4}
                         width={backdropW}
                         height={plotH + 4}
                         rx={8}
-                        fill="var(--theme-surface-elevated)"
-                        fillOpacity={0.85}
+                        fill={isSelected ? "var(--theme-accent-soft)" : "var(--theme-surface-elevated)"}
+                        fillOpacity={isSelected ? 0.9 : 0.85}
+                        stroke={isSelected ? "var(--theme-accent-border)" : "none"}
+                        strokeWidth={isSelected ? 1 : 0}
                       />
                     )}
 
@@ -571,18 +578,18 @@ export const DailyUsageCard = memo(function DailyUsageCard({
                     )}
 
                     {/* 柱顶当日合计值标签 */}
-                    {col.visibleTotal > 0 && (days.length <= 10 || isHovered) && (
+                    {col.visibleTotal > 0 && (days.length <= 10 || isHovered || isSelected) && (
                       <text
                         x={cx}
                         y={Math.max(11, topY - 7)}
                         textAnchor="middle"
                         fill={
-                          isHovered || col.day.isToday
+                          isHovered || isSelected || col.day.isToday
                             ? "var(--theme-text)"
                             : "var(--theme-text-muted)"
                         }
                         className={`font-mono text-[10px] tabular-nums ${
-                          isHovered || col.day.isToday ? "font-semibold" : "font-medium"
+                          isHovered || isSelected || col.day.isToday ? "font-semibold" : "font-medium"
                         }`}
                       >
                         {formatVal(col.visibleTotal)}
@@ -595,25 +602,27 @@ export const DailyUsageCard = memo(function DailyUsageCard({
                       y={CHART_HEIGHT - 5}
                       textAnchor="middle"
                       fill={
-                        col.day.isToday || isHovered
-                          ? "var(--theme-text)"
-                          : "var(--theme-chart-axis)"
+                        isSelected
+                          ? "var(--theme-accent-ink)"
+                          : col.day.isToday || isHovered
+                            ? "var(--theme-text)"
+                            : "var(--theme-chart-axis)"
                       }
                       className={`font-mono text-[10px] ${
-                        col.day.isToday || isHovered ? "font-semibold" : ""
+                        col.day.isToday || isHovered || isSelected ? "font-semibold" : ""
                       }`}
                     >
                       {col.day.isToday ? "今日" : col.day.label}
                     </text>
 
-                    {/* 全列透明交互热区（支持桌面悬停与移动端触摸点选查看） */}
+                    {/* 全列透明交互热区（支持桌面悬停与移动端触摸点选查看/反筛当日会话） */}
                     <rect
                       x={PAD_LEFT + idx * slotW}
                       y={0}
                       width={slotW}
                       height={CHART_HEIGHT}
                       fill="transparent"
-                      className={col.day.isToday ? "cursor-pointer" : "cursor-crosshair"}
+                      className={col.day.isToday || onSelectDay ? "cursor-pointer" : "cursor-crosshair"}
                       onMouseEnter={() => setHoveredDayIdx(idx)}
                       onPointerDown={(e) => {
                         if (e.pointerType !== "mouse") {
@@ -621,16 +630,18 @@ export const DailyUsageCard = memo(function DailyUsageCard({
                         }
                       }}
                       onClick={(e) => {
-                        if (col.day.isToday && (e.detail > 0 || hoveredDayIdx === idx)) {
-                          if (window.matchMedia("(pointer: fine)").matches || hoveredDayIdx === idx) {
-                            if (onGranularityChange) {
-                              onGranularityChange("today");
-                            } else {
-                              setInnerManual(true);
-                              setInnerGranularity("today");
-                              writeStoredJson("agy_chart_daily_granularity_v1", "today");
-                            }
+                        const allowAct = (e.detail > 0 || hoveredDayIdx === idx) && (window.matchMedia("(pointer: fine)").matches || hoveredDayIdx === idx);
+                        if (!allowAct) return;
+                        if (col.day.isToday) {
+                          if (onGranularityChange) {
+                            onGranularityChange("today");
+                          } else {
+                            setInnerManual(true);
+                            setInnerGranularity("today");
+                            writeStoredJson("agy_chart_daily_granularity_v1", "today");
                           }
+                        } else if (onSelectDay) {
+                          onSelectDay(isSelected ? "" : col.day.bucketKey);
                         }
                       }}
                     />
@@ -697,9 +708,13 @@ export const DailyUsageCard = memo(function DailyUsageCard({
                     );
                   })}
                 </div>
-                {hoveredDay.isToday && (
+                {(hoveredDay.isToday || onSelectDay) && (
                   <div className="mt-1.5 border-t border-[var(--theme-border)] pt-1 text-[10px] text-[var(--theme-text-muted)]">
-                    点击柱体切入今日单次调用节点
+                    {hoveredDay.isToday
+                      ? "点击柱体切入今日单次调用节点"
+                      : selectedDay === hoveredDay.bucketKey
+                        ? "再次点击取消日期筛选"
+                        : "点击柱体筛选当日主会话"}
                   </div>
                 )}
               </div>

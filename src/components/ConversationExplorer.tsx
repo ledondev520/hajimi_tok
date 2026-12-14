@@ -7,7 +7,7 @@
 import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { Archive, ArrowDown, ArrowUp, Download, Flame, Gauge, Network, RotateCcw, Search, TrendingDown, Workflow, X } from "lucide-react";
 import type { ConversationUsageSummary } from "@/types/telemetry";
-import { formatPercent, formatTokens, formatUsd, readStoredJson, writeStoredJson } from "@/lib/format";
+import { formatPercent, formatTokens, formatUsd, readStoredJson, toLocalDayKey, writeStoredJson } from "@/lib/format";
 import { groupByMainConversation, type MainConversationGroup } from "@/lib/conversationGroups";
 import { resolveLiveCacheWarmth } from "@/lib/cacheTtl";
 import {
@@ -51,6 +51,12 @@ function resolveGroupMode(g: MainConversationGroup): Exclude<ExecutionModeFilter
   return "normal";
 }
 
+function matchesConversationDay(c: ConversationUsageSummary, dayKey: string): boolean {
+  if (Array.isArray(c.activeDays) && c.activeDays.length > 0) return c.activeDays.includes(dayKey);
+  const d = new Date(c.lastModifiedAt);
+  return !Number.isNaN(d.getTime()) && toLocalDayKey(d) === dayKey;
+}
+
 /** ConversationExplorer 组件入参属性 */
 export interface ConversationExplorerProps {
   conversations: ConversationUsageSummary[]; // 服务端返回的全量会话（含主会话与 Subagent）
@@ -58,7 +64,9 @@ export interface ConversationExplorerProps {
   onWorkspaceChange: (ws: string) => void; // 项目筛选变更回调
   selectedModel: string; // 当前选中的模型过滤值
   onModelChange: (model: string) => void; // 模型筛选变更回调
-  onInspectConversation: (conv: ConversationUsageSummary) => void; // 打开单会话步骤明细回调
+  selectedDay?: string; // 可选：按日柱状图点选的日期过滤值（YYYY-MM-DD）
+  onDayChange?: (dayKey: string) => void; // 可选：清除或变更日期过滤回调
+  onInspectConversation: (conv: ConversationUsageSummary, orderedIds?: string[]) => void; // 打开单会话步骤明细回调（附带当前有序主会话 ID 供弹窗上下切换）
 }
 
 /**
@@ -69,12 +77,7 @@ export interface ConversationExplorerProps {
  * 返回值：高信息密度响应式主会话列表卡片。
  */
 export const ConversationExplorer = memo(function ConversationExplorer({
-  conversations,
-  selectedWorkspace,
-  onWorkspaceChange,
-  selectedModel,
-  onModelChange,
-  onInspectConversation,
+  conversations, selectedWorkspace, onWorkspaceChange, selectedModel, onModelChange, selectedDay = "", onDayChange, onInspectConversation,
 }: ConversationExplorerProps) {
   // 0. 持久化排序、归档开关、缓存仍热开关，刷新页面自动恢复上次筛选态
   const initPrefs = useMemo(
@@ -228,6 +231,7 @@ export const ConversationExplorer = memo(function ConversationExplorer({
       if (onlyLowCache && !lowCacheGroupIds.has(c.conversationId)) return false;
       if (onlyOver400k && !over400kGroupIds.has(c.conversationId)) return false;
       if (selectedWorkspace && c.workspaceName !== selectedWorkspace) return false;
+      if (selectedDay && !matchesConversationDay(c, selectedDay) && !g.children.some((ch) => matchesConversationDay(ch, selectedDay))) return false;
       if (!q) return true;
       const inRoot =
         c.title.toLowerCase().includes(q) || (c.firstPromptPreview || "").toLowerCase().includes(q) ||
@@ -239,7 +243,7 @@ export const ConversationExplorer = memo(function ConversationExplorer({
       );
       return inRoot || inChild;
     });
-  }, [allGroups, includeArchived, onlyWarm, onlyLowCache, onlyOver400k, warmGroupIds, lowCacheGroupIds, over400kGroupIds, selectedWorkspace, deferredSearchQuery]);
+  }, [allGroups, includeArchived, onlyWarm, onlyLowCache, onlyOver400k, warmGroupIds, lowCacheGroupIds, over400kGroupIds, selectedWorkspace, selectedDay, deferredSearchQuery]);
 
   // 1.2. 汇总 Swarm / Orchestrator / 普通会话横向对比（基于模式筛选前集合，便于点击对比切换）
   const modeBreakdown = useMemo(() => {
@@ -303,7 +307,11 @@ export const ConversationExplorer = memo(function ConversationExplorer({
   );
   const hiddenRowCount = Math.max(0, filteredGroups.length - visibleGroups.length);
   const hasActiveFilter = Boolean(
-    searchQuery.trim() || selectedWorkspace || selectedModel || !includeArchived || onlyWarm || onlyLowCache || onlyOver400k || modeFilter !== "all"
+    searchQuery.trim() || selectedWorkspace || selectedModel || selectedDay || !includeArchived || onlyWarm || onlyLowCache || onlyOver400k || modeFilter !== "all"
+  );
+  const handleInspect = useCallback(
+    (conv: ConversationUsageSummary) => onInspectConversation(conv, filteredGroups.map((g) => g.root.conversationId)),
+    [onInspectConversation, filteredGroups]
   );
 
   const toggleExpand = useCallback((rootId: string) => {
@@ -324,14 +332,8 @@ export const ConversationExplorer = memo(function ConversationExplorer({
   }, []);
 
   const resetAllFilters = () => {
-    setSearchQuery("");
-    setModeFilter("all");
-    onWorkspaceChange("");
-    onModelChange("");
-    setIncludeArchived(true);
-    setOnlyWarm(false);
-    setOnlyLowCache(false);
-    setOnlyOver400k(false);
+    setSearchQuery(""); setModeFilter("all"); onWorkspaceChange(""); onModelChange(""); onDayChange?.("");
+    setIncludeArchived(true); setOnlyWarm(false); setOnlyLowCache(false); setOnlyOver400k(false);
   };
 
   const handleExport = (format: "csv" | "json") => {
@@ -376,14 +378,13 @@ export const ConversationExplorer = memo(function ConversationExplorer({
               {filteredGroups.length}
             </Badge>
             {selectedWorkspace && (
-              <button
-                type="button"
-                onClick={() => onWorkspaceChange("")}
-                title="点击清除项目筛选"
-                className="theme-accent-pill inline-flex h-6 max-w-28 cursor-pointer items-center gap-1 rounded-md border px-2 text-[11px] font-medium"
-              >
-                <span className="truncate">{selectedWorkspace}</span>
-                <X className="size-3 shrink-0" />
+              <button type="button" onClick={() => onWorkspaceChange("")} title="点击清除项目筛选" className="theme-accent-pill inline-flex h-6 max-w-28 cursor-pointer items-center gap-1 rounded-md border px-2 text-[11px] font-medium">
+                <span className="truncate">{selectedWorkspace}</span><X className="size-3 shrink-0" />
+              </button>
+            )}
+            {selectedDay && (
+              <button type="button" onClick={() => onDayChange?.("")} title={`正在筛选 ${selectedDay} 活跃会话，点击清除`} className="theme-accent-pill inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-md border px-2 font-mono text-[11px] font-medium tabular-nums">
+                <span>{selectedDay.slice(5)}</span><X className="size-3 shrink-0" />
               </button>
             )}
           </div>
@@ -737,7 +738,7 @@ export const ConversationExplorer = memo(function ConversationExplorer({
             onWorkspaceChange={onWorkspaceChange}
             onToggleExpand={toggleExpand}
             onExpandAllChildren={expandAllChildrenFor}
-            onInspectConversation={onInspectConversation}
+            onInspectConversation={handleInspect}
           />
         ) : (
           <ConversationMobileList
@@ -751,7 +752,7 @@ export const ConversationExplorer = memo(function ConversationExplorer({
             onWorkspaceChange={onWorkspaceChange}
             onToggleExpand={toggleExpand}
             onExpandAllChildren={expandAllChildrenFor}
-            onInspectConversation={onInspectConversation}
+            onInspectConversation={handleInspect}
           />
         )}
 

@@ -80,6 +80,7 @@ export interface ConversationUsageSummary {
   orchestrator?: boolean; // 是否为 Orchestrator 编排会话（plan_execute:true 或调用 Orchestrator 模型）
   swarm?: boolean; // 是否为 Swarm 多 Agent 协同会话（含 swarm 工具调用或 monitor 子代理）
   cacheTtl?: CacheTtlSummary; // 基于会话内相邻间隔实测反推的缓存 TTL 摘要
+  activeDays?: string[]; // 跨多天或与末步本地日不同的实际调用日期列表（YYYY-MM-DD，供按日柱状图精准反筛）
 }
 
 /** 单个空闲间隔分桶的缓存 TTL 实测衰减点 */

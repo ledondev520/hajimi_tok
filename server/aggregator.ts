@@ -274,6 +274,7 @@ export function createTelemetryService(
       const wsTtlObsMap = new Map<string, CacheTtlObservation[]>();
       const allTtlObs: CacheTtlObservation[] = [];
       const convTtlMap = new Map<string, ReturnType<typeof analyzeStepCacheTtl>["summary"]>();
+      const convDaysMap = new Map<string, Set<string>>();
 
       let subagentCount = 0, callCount = 0, inputTokens = 0, cacheReadTokens = 0, outputTokens = 0;
       let thinkingTokens = 0, responseTokens = 0, latencySum = 0, estimatedCostUsd = 0, cacheSavedUsd = 0;
@@ -345,6 +346,7 @@ export function createTelemetryService(
 
         // 2.2. 逐推理步累加模型、时间桶、今日指标与工具关联（nodeLimit=0 时免分配 8 万+ rawStepEntries 临时数组）
         const convTsList = getStepsTimestampMs(conv.steps);
+        const convDays = new Set<string>();
         for (let stepIdx = 0; stepIdx < conv.steps.length; stepIdx++) {
           const s = conv.steps[stepIdx];
           const safeTsMs = convTsList[stepIdx];
@@ -352,6 +354,7 @@ export function createTelemetryService(
           const mk = s.modelName || "Unknown Model";
           const bk = toLocalBucketKeys(safeTsMs);
           if (bk) {
+            convDays.add(bk.dayKey);
             if (todayKey && bk.dayKey === todayKey) {
               todayTotalTokens += s.totalTokens;
               todayEstimatedCostUsd += s.estimatedCostUsd;
@@ -426,6 +429,7 @@ export function createTelemetryService(
           mItem.cacheSavedUsd += s.cacheSavedUsd;
           modelAgg.set(mk, mItem);
         }
+        if (convDays.size > 0) convDaysMap.set(conv.conversationId, convDays);
       }
 
       // 3. 归一化比例、生成速率 TPS 并排序返回
@@ -491,7 +495,10 @@ export function createTelemetryService(
         .map((c) => {
           const stripped = stripSteps(c);
           const ttl = convTtlMap.get(c.conversationId);
-          return ttl ? { ...stripped, cacheTtl: ttl } : stripped;
+          const days = convDaysMap.get(c.conversationId);
+          const lastDay = toLocalBucketKeys(Date.parse(c.lastModifiedAt))?.dayKey ?? "";
+          const activeDays = days && (days.size > 1 || (days.size === 1 && !days.has(lastDay))) ? [...days].sort() : undefined;
+          return { ...stripped, ...(ttl ? { cacheTtl: ttl } : {}), ...(activeDays ? { activeDays } : {}) };
         });
 
       // 3.1. 按时间升序生成逐次调用增量节点序列（严格遵守 nodeLimit 上限，避免高活跃日单次响应膨胀至 MB 级；今日全量汇总由 dailyTrend 今日桶提供）

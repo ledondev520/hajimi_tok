@@ -6,7 +6,14 @@
  */
 import { readFileSync } from "node:fs";
 import path from "node:path";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
+import { createTelemetryService } from "../server/aggregator";
+import { ConversationExplorer } from "../src/components/ConversationExplorer";
+import { DailyUsageCard } from "../src/components/DailyUsageCard";
+import { TooltipProvider } from "../src/components/ui/tooltip";
+import { toLocalDayKey } from "../src/lib/format";
 import {
   DEFAULT_THEME_MODE,
   DEFAULT_THEME_PRESET,
@@ -460,5 +467,65 @@ describe("global lifetime token avatar milestones", () => {
     ]);
     expect(sumAllAccountsTokens(legacy)).toBe(1_500_000_000);
     expect(resolveMilestoneLifetimeTokens(legacy)).toBe(1_500_000_000);
+  });
+});
+
+describe("daily drill-down & activeDays filter", () => {
+  it("emits activeDays only for cross-day conversations and filters them in ConversationExplorer", () => {
+    const t1 = "2026-12-08T04:00:00.000Z";
+    const t2 = "2026-12-10T04:00:00.000Z";
+    const day1 = toLocalDayKey(new Date(t1));
+    const day2 = toLocalDayKey(new Date(t2));
+    const mkStep = (idx: number, ts: string, tok: number) => ({
+      callIndex: idx, stepIndex: idx, timestamp: ts, modelId: "gemini-4-neon", modelName: "Gemini 4 Neon (XHigh)",
+      inputTokens: tok, cacheReadTokens: 0, outputTokens: 100, thinkingTokens: 0, responseTokens: 100, totalTokens: tok + 100,
+      contextUsed: tok, contextLimit: 1_000_000, latencyMs: 1000, ttftMs: 200, toolNames: [], estimatedCostUsd: 0.1, cacheSavedUsd: 0, dataSource: "hybrid" as const,
+    });
+    const mkConv = (id: string, title: string, steps: ReturnType<typeof mkStep>[]) => ({
+      conversationId: id, title, firstPromptPreview: title, workspaceUri: "", workspaceName: "token", workspacePath: "",
+      parentConversationId: "", nestingDepth: 0, agentName: "", archived: false, status: "done",
+      createdAt: steps[0].timestamp, lastModifiedAt: steps[steps.length - 1].timestamp,
+      models: ["Gemini 4 Neon (XHigh)"], primaryModel: "Gemini 4 Neon (XHigh)", callCount: steps.length, stepCount: steps.length,
+      inputTokens: steps.reduce((a, s) => a + s.inputTokens, 0), cacheReadTokens: 0, outputTokens: steps.length * 100,
+      thinkingTokens: 0, responseTokens: steps.length * 100, totalTokens: steps.reduce((a, s) => a + s.totalTokens, 0),
+      cacheHitRate: 0, peakContextUsed: 1000, latestContextUsed: 1000, contextLimit: 1_000_000, totalLatencyMs: 1000,
+      estimatedCostUsd: steps.length * 0.1, cacheSavedUsd: 0, subagentCount: 0, steps, toolUsageCounts: {},
+    });
+    const spanConv = mkConv("conv-span", "跨天长会话", [mkStep(0, t1, 5000), mkStep(1, t2, 6000)]);
+    const singleConv = mkConv("conv-day2", "仅第二天会话", [mkStep(0, t2, 4000)]);
+    const svc = createTelemetryService(undefined, undefined, {
+      isolated: true, resetsPath: null,
+      scanner: {
+        scan: () => ({
+          conversations: [spanConv, singleConv],
+          health: { dataDir: "", exists: true, summaryDbAvailable: false, conversationDbCount: 2, transcriptCount: 0, sqliteReadMode: "none", scanDurationMs: 0, scannedAt: t2, warnings: [] },
+          version: 1,
+        }),
+      },
+    });
+    const sum = svc.getSummary({ cycle: "all", nowMs: Date.parse(t2) + 3600_000 });
+    const outSpan = sum.conversations.find((c) => c.conversationId === "conv-span")!;
+    const outSingle = sum.conversations.find((c) => c.conversationId === "conv-day2")!;
+    expect(outSpan.activeDays).toEqual([day1, day2]);
+    expect(outSingle.activeDays).toBeUndefined();
+
+    // 按 day1 反筛：命中跨天长会话，过滤掉仅第二天会话，同时渲染日期药丸与柱图选中态
+    const html = renderToStaticMarkup(
+      createElement(TooltipProvider, null,
+        createElement(DailyUsageCard, {
+          dailyTrend: sum.dailyTrend, callTimeline: [], byModel: sum.byModel, windowKey: "60",
+          onWindowKeyChange: () => {}, selectedDay: day1, onSelectDay: () => {},
+          hoveredSeq: null, onHoverSeq: () => {}, onSelectConversationId: () => {},
+        }),
+        createElement(ConversationExplorer, {
+          conversations: sum.conversations, selectedWorkspace: "", onWorkspaceChange: () => {},
+          selectedModel: "", onModelChange: () => {}, selectedDay: day1, onDayChange: () => {},
+          onInspectConversation: () => {},
+        })
+      )
+    );
+    expect(html).toContain("跨天长会话");
+    expect(html).not.toContain("仅第二天会话");
+    expect(html).toContain(day1.slice(5));
   });
 });

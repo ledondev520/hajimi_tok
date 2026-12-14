@@ -408,6 +408,11 @@ export function createMultiSourceTelemetryService(
     });
   };
 
+  const compareSources = (a: DataSourceInfo, b: DataSourceInfo): number =>
+    (a.kind === "pi" ? 1 : 0) - (b.kind === "pi" ? 1 : 0) ||
+    b.estimatedCostUsd - a.estimatedCostUsd ||
+    b.totalTokens - a.totalTokens;
+
   const buildSourcesList = (filterOpts: SummaryQueryOptions = {}): DataSourceInfo[] => {
     const perSourceOpts: SummaryQueryOptions = { ...filterOpts, source: undefined, nodeLimit: 0 };
     return entries
@@ -419,7 +424,7 @@ export function createMultiSourceTelemetryService(
           getThirdPartyQuotaForEntry(entry, filterOpts.nowMs),
         )
       )
-      .sort((a, b) => b.estimatedCostUsd - a.estimatedCostUsd || b.totalTokens - a.totalTokens);
+      .sort(compareSources);
   };
 
   const getLiveQuotaFilesSig = (): string =>
@@ -507,9 +512,14 @@ export function createMultiSourceTelemetryService(
         }
         activePerSourceWindowOverride = perSourceWindowOverride;
         const mergedRaw = mergedProvider.getSummary({ ...baseOpts, perSourceWindowOverride });
-        payload = mergedRaw.quotaWindow
-          ? { ...mergedRaw, quotaWindow: { ...mergedRaw.quotaWindow, active7dTokens: sumActive7d, active5hTokens: sumActive5h } }
-          : mergedRaw;
+        const soleNonPi = nonPiEntries.length === 1 ? perEntry.find((x) => x.entry.meta.kind !== "pi")?.sum : undefined;
+        const hasActivePi = perEntry.some((x) => x.entry.meta.kind === "pi" && (x.sum.totals.totalTokens > 0 || x.sum.totals.callCount > 0));
+        const baseQw = soleNonPi?.quotaWindow ?? mergedRaw.quotaWindow;
+        payload = {
+          ...mergedRaw,
+          ...(baseQw ? { quotaWindow: { ...baseQw, active7dTokens: sumActive7d, active5hTokens: sumActive5h } } : {}),
+          ...(soleNonPi?.liveQuota && !hasActivePi ? { liveQuota: soleNonPi.liveQuota } : {}),
+        };
         sources = perEntry
           .map(({ entry, sum }) =>
             buildSourceInfo(
@@ -519,7 +529,7 @@ export function createMultiSourceTelemetryService(
               getThirdPartyQuotaForEntry(entry, baseOpts.nowMs),
             )
           )
-          .sort((a, b) => b.estimatedCostUsd - a.estimatedCostUsd || b.totalTokens - a.totalTokens);
+          .sort(compareSources);
       } else {
         payload = targetEntry
           ? targetEntry.provider.getSummary(baseOpts)
