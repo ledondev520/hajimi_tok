@@ -1,6 +1,6 @@
 /**
- * Input: React 钩子、lucide-react 图标、@/lib/theme 主题预设与控制器类型、@/lib/avatarMilestones 12 档全机全局头像里程碑、@/lib/format Token 格式化、@/components/ui Button 与 Tooltip。
- * Output: 导出 ThemeSwitcher 顶栏主题配色弹窗与一键明暗切换组合控件（实时展示每套主题预览与全机累计 12 档头像装扮解锁栏）。
+ * Input: React 钩子、lucide-react 图标、@/lib/theme 主题预设与控制器类型、@/lib/avatarMilestones 18 档全机全局头像里程碑、@/lib/format Token 格式化、@/components/ui Button 与 Tooltip。
+ * Output: 导出 ThemeSwitcher 顶栏主题配色弹窗与一键明暗切换组合控件（实时展示每套主题预览与全机累计 18 档头像装扮解锁栏）。
  * Pos: 全局顶栏外观定制入口组件，供主看板（App.tsx）与重置日历页（ResetCalendarPage.tsx）共同复用（src/components/ThemeSwitcher.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -183,7 +183,7 @@ export function ThemeSwitcher({ theme, avatar }: ThemeSwitcherProps) {
             </div>
           </div>
 
-          {/* 1.2.1. 头像装扮解锁栏（12 档 2×6 网格，白天 / 黑夜双套实时预览；按是否含远端同步动态区分「全机累计 / 本机累计」） */}
+          {/* 1.2.1. 头像装扮解锁栏（18 档 3×6 网格，白天 / 黑夜双套实时预览；按是否含远端同步动态区分「全机累计 / 本机累计」） */}
           {avatar && (() => {
             const hasPeerLifetime = (avatar.lifetimeBreakdown?.peerTokens ?? 0) > 0;
             const lifetimeScopeLabel = hasPeerLifetime ? "全机累计" : "本机累计";

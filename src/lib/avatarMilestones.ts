@@ -1,6 +1,6 @@
 /**
- * Input: 无外部运行时依赖，纯数据与状态计算工具，关联 public/mitok-logo*.png 12 档日夜双态里程碑头像资源。
- * Output: 导出 12 档全机累计用量头像里程碑清单（默认 / 500M / 1B / 3B / 5B / 7B / 10B / 12B / 15B / 17B / 20B / 25B）、解锁判定、全机累计 Token 解析与本地偏好读写原语。
+ * Input: 无外部运行时依赖，纯数据与状态计算工具，关联 public/mitok-logo*.png 18 档日夜双态里程碑头像资源。
+ * Output: 导出 18 档全机累计用量头像里程碑清单（默认 / 500M / 1B / 3B / 5B / 7B / 10B / 12B / 15B / 17B / 20B / 25B / 28B / 30B / 33B / 36B / 40B / 45B）、解锁判定、全机累计 Token 解析与本地偏好读写原语。
  * Pos: 前端全机全局成就头像系统核心引擎，为 BrandLogo、ThemeSwitcher 与标签页 Favicon 提供不受周期/模型池/项目筛选影响的统一解锁口径（src/lib/avatarMilestones.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -8,7 +8,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ResolvedThemeMode } from "@/lib/theme";
 import type { DashboardSummaryPayload, LifetimeTokenBreakdown } from "@/types/telemetry";
 
-/** 头像里程碑档位 ID（12 档全机累计 Token 成就） */
+/** 头像里程碑档位 ID（18 档全机累计 Token 成就） */
 export type AvatarMilestoneId =
   | "base"
   | "500m"
@@ -21,7 +21,13 @@ export type AvatarMilestoneId =
   | "15b"
   | "17b"
   | "20b"
-  | "25b";
+  | "25b"
+  | "28b"
+  | "30b"
+  | "33b"
+  | "36b"
+  | "40b"
+  | "45b";
 
 /** 用户头像偏好：自动跟随全机最高解锁档位，或手动指定某一已解锁档位 */
 export type AvatarPreference = "auto" | AvatarMilestoneId;
@@ -42,7 +48,7 @@ export const AVATAR_PREF_STORAGE_KEY = "mitok_avatar_pref_v1";
 export const AVATAR_LAST_TOKENS_STORAGE_KEY = "mitok_lifetime_tokens_v2";
 export const AVATAR_LAST_BREAKDOWN_STORAGE_KEY = "mitok_lifetime_breakdown_v1";
 
-/** 12 档全机累计 Token 里程碑头像配置（按阈值升序排列） */
+/** 18 档全机累计 Token 里程碑头像配置（按阈值升序排列） */
 export const AVATAR_MILESTONES: readonly AvatarMilestoneMeta[] = [
   {
     id: "base",
@@ -163,6 +169,66 @@ export const AVATAR_MILESTONES: readonly AvatarMilestoneMeta[] = [
     darkSrc: "/mitok-logo-25b-dark.png",
     lightFavicon: "/mitok-logo-25b.png",
     darkFavicon: "/mitok-logo-25b-dark.png",
+  },
+  {
+    id: "28b",
+    threshold: 28_000_000_000,
+    badge: "28B",
+    name: "时计",
+    lightSrc: "/mitok-logo-28b.png",
+    darkSrc: "/mitok-logo-28b-dark.png",
+    lightFavicon: "/mitok-logo-28b.png",
+    darkFavicon: "/mitok-logo-28b-dark.png",
+  },
+  {
+    id: "30b",
+    threshold: 30_000_000_000,
+    badge: "30B",
+    name: "沧溟",
+    lightSrc: "/mitok-logo-30b.png",
+    darkSrc: "/mitok-logo-30b-dark.png",
+    lightFavicon: "/mitok-logo-30b.png",
+    darkFavicon: "/mitok-logo-30b-dark.png",
+  },
+  {
+    id: "33b",
+    threshold: 33_000_000_000,
+    badge: "33B",
+    name: "炽凰",
+    lightSrc: "/mitok-logo-33b.png",
+    darkSrc: "/mitok-logo-33b-dark.png",
+    lightFavicon: "/mitok-logo-33b.png",
+    darkFavicon: "/mitok-logo-33b-dark.png",
+  },
+  {
+    id: "36b",
+    threshold: 36_000_000_000,
+    badge: "36B",
+    name: "星航",
+    lightSrc: "/mitok-logo-36b.png",
+    darkSrc: "/mitok-logo-36b-dark.png",
+    lightFavicon: "/mitok-logo-36b.png",
+    darkFavicon: "/mitok-logo-36b-dark.png",
+  },
+  {
+    id: "40b",
+    threshold: 40_000_000_000,
+    badge: "40B",
+    name: "绯月",
+    lightSrc: "/mitok-logo-40b.png",
+    darkSrc: "/mitok-logo-40b-dark.png",
+    lightFavicon: "/mitok-logo-40b.png",
+    darkFavicon: "/mitok-logo-40b-dark.png",
+  },
+  {
+    id: "45b",
+    threshold: 45_000_000_000,
+    badge: "45B",
+    name: "奇点",
+    lightSrc: "/mitok-logo-45b.png",
+    darkSrc: "/mitok-logo-45b-dark.png",
+    lightFavicon: "/mitok-logo-45b.png",
+    darkFavicon: "/mitok-logo-45b-dark.png",
   },
 ];
 

@@ -1,5 +1,5 @@
 /**
- * Input: React 状态/引用/副作用钩子、@/lib/brandBlessings 30 句吉祥话洗牌抽签与 @/lib/avatarMilestones 12 档全机累计明暗双态像素头像资源。
+ * Input: React 状态/引用/副作用钩子、@/lib/brandBlessings 30 句吉祥话洗牌抽签与 @/lib/avatarMilestones 18 档全机累计明暗双态像素头像资源。
  * Output: 导出 BrandLogo 可互动品牌徽标组件，按亮/暗模式与全机累计用量解锁档位无缝展示日夜像素少女形象，支持 1/2/3 连击渐进反馈与三连击单行胶囊吉祥话浮层（2 秒自动关闭）。
  * Pos: 全局品牌视觉与轻互动彩蛋入口，复用于主看板与重置日历顶栏（src/components/BrandLogo.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。

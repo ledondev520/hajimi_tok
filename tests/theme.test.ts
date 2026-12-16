@@ -411,9 +411,11 @@ describe("model style & distinct chart palette resolution", () => {
 });
 
 describe("global lifetime token avatar milestones", () => {
-  it("unlocks 12 global lifetime tiers (0 / 500M / 1B / 3B / 5B / 7B / 10B..25B) with day & night assets", () => {
+  it("unlocks 18 global lifetime tiers (0 / 500M / 1B..25B / 28B..45B) with day & night assets", () => {
     expect(AVATAR_MILESTONES.map((m) => m.id)).toEqual([
-      "base", "500m", "1b", "3b", "5b", "7b", "10b", "12b", "15b", "17b", "20b", "25b",
+      "base", "500m", "1b", "3b", "5b", "7b",
+      "10b", "12b", "15b", "17b", "20b", "25b",
+      "28b", "30b", "33b", "36b", "40b", "45b",
     ]);
     expect(resolveHighestUnlockedAvatar(0).id).toBe("base");
     expect(resolveHighestUnlockedAvatar(499_999_999).id).toBe("base");
@@ -428,8 +430,14 @@ describe("global lifetime token avatar milestones", () => {
     expect(resolveHighestUnlockedAvatar(17_000_000_000).id).toBe("17b");
     expect(resolveHighestUnlockedAvatar(20_000_000_000).id).toBe("20b");
     expect(resolveHighestUnlockedAvatar(25_000_000_000).id).toBe("25b");
+    expect(resolveHighestUnlockedAvatar(28_000_000_000).id).toBe("28b");
+    expect(resolveHighestUnlockedAvatar(30_000_000_000).id).toBe("30b");
+    expect(resolveHighestUnlockedAvatar(33_000_000_000).id).toBe("33b");
+    expect(resolveHighestUnlockedAvatar(36_000_000_000).id).toBe("36b");
+    expect(resolveHighestUnlockedAvatar(40_000_000_000).id).toBe("40b");
+    expect(resolveHighestUnlockedAvatar(45_000_000_000).id).toBe("45b");
 
-    // 验证所有 12 档日夜双态头像文件均已落盘存在
+    // 验证所有 18 档日夜双态头像文件均已落盘存在
     for (const m of AVATAR_MILESTONES) {
       expect(readFileSync(path.resolve(process.cwd(), "public", m.lightSrc.slice(1))).length).toBeGreaterThan(1000);
       expect(readFileSync(path.resolve(process.cwd(), "public", m.darkSrc.slice(1))).length).toBeGreaterThan(1000);
