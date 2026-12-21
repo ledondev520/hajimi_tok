@@ -535,23 +535,18 @@ export function computeArenaBoard(
   const opted = entries.filter((e) => e.opted_in !== false);
   const activeModel = modelFilter.trim();
   const modelTotals = new Map<string, { totalTokens: number; userCount: number }>();
+  const refNowMs = todayDate === localTodayDateKey() ? Date.now() : Date.parse(`${todayDate}T23:59:59.999Z`);
 
   const prepared = opted.map((e) => {
     const isTodayFresh = e.today_date === todayDate;
-    const baseTokens =
-      period === "today" ? (isTodayFresh ? Number(e.today_tokens) || 0 : 0)
-        : period === "all" ? Number(e.lifetime_tokens) || 0
-          : Number(e.week_tokens) || 0;
-    const baseCostUsd =
-      period === "today" ? (isTodayFresh ? Number(e.today_cost_usd) || 0 : 0)
-        : Number(e.week_cost_usd) || 0;
-    const baseCacheHitRate = period === "all" ? Number(e.lifetime_cache_hit_rate) || 0 : Number(e.week_cache_hit_rate) || 0;
-    const baseAvgTps = period === "all" ? Number(e.lifetime_avg_tps) || 0 : Number(e.week_avg_tps) || 0;
-    const modelStats = normalizeArenaModels(
-      period === "today" ? (isTodayFresh ? e.today_models : [])
-        : period === "all" ? e.lifetime_models
-          : e.week_models
-    );
+    const syncedMs = Date.parse(e.synced_at || "");
+    const isWeekFresh = Number.isFinite(syncedMs) && Number.isFinite(refNowMs) && refNowMs - syncedMs <= 7 * 86_400_000;
+    const isPeriodFresh = period === "all" || (period === "today" ? isTodayFresh : isWeekFresh);
+    const baseTokens = period === "today" ? (isTodayFresh ? Number(e.today_tokens) || 0 : 0) : period === "all" ? Number(e.lifetime_tokens) || 0 : isWeekFresh ? Number(e.week_tokens) || 0 : 0;
+    const baseCostUsd = period === "today" ? (isTodayFresh ? Number(e.today_cost_usd) || 0 : 0) : isPeriodFresh ? Number(e.week_cost_usd) || 0 : 0;
+    const baseCacheHitRate = period === "all" ? Number(e.lifetime_cache_hit_rate) || 0 : isPeriodFresh ? Number(e.week_cache_hit_rate) || 0 : 0;
+    const baseAvgTps = period === "all" ? Number(e.lifetime_avg_tps) || 0 : isPeriodFresh ? Number(e.week_avg_tps) || 0 : 0;
+    const modelStats = normalizeArenaModels(period === "today" ? (isTodayFresh ? e.today_models : []) : period === "all" ? e.lifetime_models : isWeekFresh ? e.week_models : []);
     for (const ms of modelStats) {
       if (ms.m.toLowerCase() === "unknown model") continue;
       const agg = modelTotals.get(ms.m) || { totalTokens: 0, userCount: 0 };
@@ -561,14 +556,14 @@ export function computeArenaBoard(
     }
     const modelSumTokens = modelStats.reduce((s, x) => s + x.t, 0);
     const shareBase = Math.max(baseTokens, modelSumTokens);
-    return { e, baseTokens, baseCostUsd, baseCacheHitRate, baseAvgTps, modelStats, shareBase };
+    return { e, baseTokens, baseCostUsd, baseCacheHitRate, baseAvgTps, modelStats, shareBase, isPeriodFresh };
   });
 
   const availableModels: ArenaModelOption[] = [...modelTotals.entries()]
     .map(([modelName, v]) => ({ modelName, totalTokens: v.totalTokens, userCount: v.userCount }))
     .sort((a, b) => b.totalTokens - a.totalTokens);
 
-  const rawRows = prepared.flatMap(({ e, baseTokens, baseCostUsd, baseCacheHitRate, baseAvgTps, modelStats, shareBase }) => {
+  const rawRows = prepared.flatMap(({ e, baseTokens, baseCostUsd, baseCacheHitRate, baseAvgTps, modelStats, shareBase, isPeriodFresh }) => {
     if (activeModel) {
       const hit = modelStats.find((ms) => ms.m === activeModel);
       if (!hit || hit.t <= 0) return [];
@@ -596,7 +591,7 @@ export function computeArenaBoard(
       isSelf: e.user_uid === selfUid,
       tokens: baseTokens,
       costUsd: baseCostUsd,
-      callCount: Number(e.week_call_count) || 0,
+      callCount: isPeriodFresh ? Number(e.week_call_count) || 0 : 0,
       cacheHitRate: Math.max(0, Math.min(1, baseCacheHitRate)),
       avgTps: Math.max(0, baseAvgTps),
       syncedAt: e.synced_at || "",

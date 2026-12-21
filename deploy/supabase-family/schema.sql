@@ -501,17 +501,17 @@ BEGIN
     COUNT(*)::integer,
     COALESCE(SUM(CASE WHEN today_date = COALESCE(p_today_date, '') THEN today_tokens ELSE 0 END), 0)::bigint,
     COALESCE(SUM(CASE WHEN today_date = COALESCE(p_today_date, '') THEN today_cost_usd ELSE 0 END), 0)::numeric(12,4),
-    COALESCE(SUM(CASE WHEN synced_at >= now() - interval '14 days' THEN week_tokens ELSE 0 END), 0)::bigint,
-    COALESCE(SUM(CASE WHEN synced_at >= now() - interval '14 days' THEN week_cost_usd ELSE 0 END), 0)::numeric(12,4),
-    COALESCE(SUM(CASE WHEN synced_at >= now() - interval '14 days' THEN week_call_count ELSE 0 END), 0)::integer,
+    COALESCE(SUM(CASE WHEN synced_at >= now() - interval '7 days' THEN week_tokens ELSE 0 END), 0)::bigint,
+    COALESCE(SUM(CASE WHEN synced_at >= now() - interval '7 days' THEN week_cost_usd ELSE 0 END), 0)::numeric(12,4),
+    COALESCE(SUM(CASE WHEN synced_at >= now() - interval '7 days' THEN week_call_count ELSE 0 END), 0)::integer,
     COALESCE(
-      SUM(CASE WHEN synced_at >= now() - interval '14 days' AND week_tokens > 0 THEN week_cache_hit_rate * week_tokens ELSE 0 END)
-      / NULLIF(SUM(CASE WHEN synced_at >= now() - interval '14 days' AND week_tokens > 0 THEN week_tokens ELSE 0 END), 0),
+      SUM(CASE WHEN synced_at >= now() - interval '7 days' AND week_tokens > 0 THEN week_cache_hit_rate * week_tokens ELSE 0 END)
+      / NULLIF(SUM(CASE WHEN synced_at >= now() - interval '7 days' AND week_tokens > 0 THEN week_tokens ELSE 0 END), 0),
       0
     )::numeric(6,4),
     COALESCE(
-      SUM(CASE WHEN synced_at >= now() - interval '14 days' AND week_avg_tps > 0 AND week_tokens > 0 THEN week_avg_tps * week_tokens ELSE 0 END)
-      / NULLIF(SUM(CASE WHEN synced_at >= now() - interval '14 days' AND week_avg_tps > 0 AND week_tokens > 0 THEN week_tokens ELSE 0 END), 0),
+      SUM(CASE WHEN synced_at >= now() - interval '7 days' AND week_avg_tps > 0 AND week_tokens > 0 THEN week_avg_tps * week_tokens ELSE 0 END)
+      / NULLIF(SUM(CASE WHEN synced_at >= now() - interval '7 days' AND week_avg_tps > 0 AND week_tokens > 0 THEN week_tokens ELSE 0 END), 0),
       0
     )::numeric(8,2),
     COALESCE(SUM(lifetime_tokens), 0)::bigint,
@@ -526,7 +526,7 @@ BEGIN
       0
     )::numeric(8,2),
     public.mitok_merge_model_stats(COALESCE(jsonb_agg(today_models) FILTER (WHERE today_date = COALESCE(p_today_date, '')), '[]'::jsonb)),
-    public.mitok_merge_model_stats(COALESCE(jsonb_agg(week_models) FILTER (WHERE synced_at >= now() - interval '14 days'), '[]'::jsonb)),
+    public.mitok_merge_model_stats(COALESCE(jsonb_agg(week_models) FILTER (WHERE synced_at >= now() - interval '7 days'), '[]'::jsonb)),
     public.mitok_merge_model_stats(COALESCE(jsonb_agg(lifetime_models), '[]'::jsonb))
   INTO v_dev_count, v_today_tokens, v_today_cost, v_week_tokens, v_week_cost, v_week_calls, v_week_hit, v_week_tps, v_life_tokens, v_life_hit, v_life_tps, v_today_models, v_week_models, v_life_models
   FROM public.mitok_arena_devices

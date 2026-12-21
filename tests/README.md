@@ -28,3 +28,4 @@
 - `familyMemberMatch.test.ts`｜家庭拼车 `resolvePeerMemberId` 最长成员 id 前缀归属，避免短 id 抢走 `${id}__` 子成员用量
 - `peerLabelOverrides.test.ts`｜远程看板服务端 `PEER_LABEL_OVERRIDES` 别名映射解析、`upsert`/`applyDelta` 覆写与 `rawRevision` 兼容、映射变更触发 `epoch`/`revision`/`ETag` 更新防 304 漏拉，以及云端直合引擎 Pi 源隔离单测
 - `claudePool.test.ts`｜独立 Claude 账号（A/B 分拆为 `claude:a` / `claude:b` 并兼容旧 `claude:pool` 回退）与 Antigravity / Gemini 池及“全部”总账严格隔离、逐账号 5h+7d 双窗口限额与官方周期对齐、`GET /api/peer-ledger` 默认屏蔽防旧推手污染、增量 JSONL 扫描去重与单行横滑账号条 / 单账号配额底栏 SSR 渲染单测
+- `arenaFreshness.test.ts`｜竞技台 `本周 7d` / `今日` 榜单过期快照清零（含缓存率/TPS 排序防抢榜、历史累计保留、7d 精确边界）与 `schema.sql` 多机周汇总 7 天窗口回归单测
