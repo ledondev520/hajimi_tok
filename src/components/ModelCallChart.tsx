@@ -303,7 +303,7 @@ export const ModelCallChart = memo(function ModelCallChart({
                   ) : (
                     s.poolTokens > 0 && (
                       <span className="font-mono text-[10.5px] font-normal text-[var(--theme-text-muted)]">
-                        {formatTokens(s.poolTokens)}
+                        {`${formatTokens(s.poolTokens)}${(s.poolCostUsd ?? 0) > 0 ? ` · ${formatUsd(s.poolCostUsd!)}` : ""}`}
                       </span>
                     )
                   )}

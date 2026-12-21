@@ -103,10 +103,12 @@ export function buildModelCallChartData(input: BuildCallChartInput): ModelCallCh
             nextTokens
           : m.cacheHitRate;
       existing.poolTokens = nextTokens;
+      existing.poolCostUsd = (existing.poolCostUsd ?? 0) + (m.estimatedCostUsd || 0);
     } else {
       styleMap.set(probe.familyKey, {
         ...probe,
         poolTokens: m.totalTokens,
+        poolCostUsd: m.estimatedCostUsd || 0,
         avgTps: m.avgOutputTps,
         avgCacheHitRate: m.cacheHitRate,
       });

@@ -735,13 +735,14 @@ export function extractTodayCallSummary(
     };
   }
 
-  const modelStatsMap = new Map<string, { inputTokens: number; cacheReadTokens: number; outputTokens: number; totalTokens: number }>();
+  const modelStatsMap = new Map<string, { inputTokens: number; cacheReadTokens: number; outputTokens: number; totalTokens: number; estimatedCostUsd: number }>();
   for (const n of matchedNodes) {
-    const cur = modelStatsMap.get(n.modelName) ?? { inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, totalTokens: 0 };
+    const cur = modelStatsMap.get(n.modelName) ?? { inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, totalTokens: 0, estimatedCostUsd: 0 };
     cur.inputTokens += n.inputTokens;
     cur.cacheReadTokens += n.cacheReadTokens;
     cur.outputTokens += n.outputTokens;
     cur.totalTokens += n.totalTokens;
+    cur.estimatedCostUsd += n.estimatedCostUsd || 0;
     modelStatsMap.set(n.modelName, cur);
   }
   return {

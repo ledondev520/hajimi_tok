@@ -11,6 +11,7 @@ export interface ModelSeriesStyle {
   shortLabel: string; // 去前缀紧凑图例名称（如 Opus 5.5 / Neon High / Neon Medium / Argon / Carbon）
   color: string; // 绑定至当前主题的 CSS 颜色令牌（var(--theme-chart-N)）
   poolTokens: number; // 当前过滤视图下该模型家族累计总 Token
+  poolCostUsd?: number; // 当前过滤视图下该模型家族累计等效美元成本
   avgTps: number; // 当前过滤视图下该模型家族端到端平均 TPS
   avgCacheHitRate?: number; // 当前过滤视图下该模型家族平均缓存命中率（0 ~ 1）
 }

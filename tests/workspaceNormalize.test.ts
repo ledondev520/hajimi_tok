@@ -443,6 +443,9 @@ describe("scanner workspace normalization, empty-shell filtering, and cross-sour
     expect(todayNodes).toHaveLength(2);
     expect(todayTotalCalls).toBe(5);
     expect(todayByModel.reduce((acc, m) => acc + m.totalTokens, 0)).toBe(5 * 5200);
+    expect(todayByModel.reduce((acc, m) => acc + m.estimatedCostUsd, 0)).toBeGreaterThan(0);
+    const fullToday = extractTodayCallSummary(svc.getSummary({ cycle: "7d", nowMs: now.getTime() }).callTimeline, summary.byModel);
+    expect(fullToday.todayByModel.reduce((acc, m) => acc + m.estimatedCostUsd, 0)).toBeGreaterThan(0);
   });
 
   it("attaches full-history prevStepGapMs and cacheTtlStatus onto callTimeline even when nodeLimit slices out the prior step", () => {

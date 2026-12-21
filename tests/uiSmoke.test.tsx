@@ -351,6 +351,8 @@ describe("single-source modelPools parity & chart model", () => {
     });
     expect(res.legend).toHaveLength(2);
     expect(res.legend[0].color).not.toBe(res.legend[1].color);
+    expect(res.legend[0].poolCostUsd).toBeCloseTo(833.18, 2);
+    expect(res.legend[1].poolCostUsd).toBeCloseTo(39.64, 2);
     expect(res.plotted).toHaveLength(3);
     expect(res.windowPeakTps).toBe(75);
     expect(res.seriesPaths.some((s) => s.drawnSegments.length > 0)).toBe(true);
@@ -560,6 +562,7 @@ describe("core UI components SSR smoke render", () => {
           onHoverSeq={() => {}}
           onSelectConversationId={() => {}}
         />
+        <ModelCallChart nodes={sampleNodes()} byModel={sampleByModel()} totalCallCount={3} onSelectConversationId={() => {}} variant="tokens" />
         <ModelCallChart
           nodes={sampleNodes()}
           byModel={sampleByModel()}
@@ -606,6 +609,8 @@ describe("core UI components SSR smoke render", () => {
     expect(html).toContain("架构重构与冒烟测试");
     expect(html).toContain("<svg");
     expect(html).toContain('aria-label="单步缓存率区间滑块"');
+    expect(html).toContain("2.11B · $833.18");
+    expect(html).toContain("326.18M · $39.64");
     expect(html).not.toContain("NaN");
   });
 

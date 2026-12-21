@@ -11,7 +11,7 @@
 - `DailyUsageCard.tsx`｜按日分模型堆叠圆角柱状图（Token / 费用切换收敛为头部 28x28 极简 $ 图标按钮，支持点击历史日柱体高亮并反筛当日主会话）与今日单次消耗折线（四卡统一响应式头部：移动端双行 grid / 桌面端单行 flex，按日视图头部与缓存命中率卡片 1:1 对称）
 - `CacheHitRateCard.tsx`｜缓存命中率（今日 / 按日 / TTL 衰减切换，按日仅含今日单活跃日时默认切至今日，含无冲突模型配色与扁平图例；移动端 TTL 标签简写为 TTL）
 - `CacheTtlPanel.tsx`｜实测缓存 TTL 衰减曲线与各项目速览（统一响应式头部，移动端摘要徽标下沉第二行）
-- `ModelCallChart.tsx`｜单次节点折线（消耗 / 缓存率含冷启动、压缩紫点、切模型与距上步 TTL 浮窗 / TPS，大空窗断线、多系列去重叠面积与模型色彩去重器；统一响应式头部，TPS 均峰统计移动端亦展示）
+- `ModelCallChart.tsx`｜单次节点折线（消耗图例展示 `Token · $USD` / 缓存率含冷启动、压缩紫点、切模型与距上步 TTL 浮窗 / TPS，大空窗断线、多系列去重叠面积与模型色彩去重器；统一响应式头部，TPS 均峰统计移动端亦展示）
 - `ConversationExplorer.tsx`｜响应式主会话列表调度容器（搜索、按日柱图反筛含跨天 `activeDays` 匹配、低缓存/超 400K 异常快筛、CSV/JSON 一键导出、Swarm/Orchestrator 执行模式对比快筛条、极简图标筛选、移动端排序条、首屏分页展开与有序详情导航透传）
 - `ConversationDesktopTable.tsx`｜主会话列表桌面端（>=768px）精简 6 列表格（金额深色为主、Token 浅色为辅、Swarm/Orchestrator 编排标、消耗占比条与子行限流展开）
 - `ConversationMobileList.tsx`｜主会话列表移动端（<768px）零横滑紧凑双行视图（金额深色加粗为主、Token 浅色为辅）与共享图标/Swarm/Orchestrator/`/btw` 旁路徽章原语
