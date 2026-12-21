@@ -1,6 +1,6 @@
 /**
- * Input: vitest、node:fs/os/path/sqlite/http，以及 ../server/{scannerParsers,scanner,protobuf,app,multiSource}。
- * Output: 验证 transcript.jsonl 增量追加/半行/截断回退、SQLite gen_metadata 主键尾部增量扫描、GET /api/sources?lite=1 与静态 PNG ETag/304 缓存。
+ * Input: vitest、node:fs/os/path/sqlite/http/zlib，以及 ../server/{aggregator,scannerParsers,scanner,piScanner,protobuf,app,multiSource}。
+ * Output: 验证 transcript.jsonl 增量追加/半行/截断回退、SQLite gen_metadata 主键尾部增量扫描、主/Pi 扫描器闭包态磁盘种子防重复同步 gzipSync、conversation_summaries.db 瞬态失败保缓存防雪崩、getConversationDetail 15s~45s 后台异步刷新、GET /api/sources?lite=1 与静态 PNG ETag/304 缓存。
  * Pos: 活跃长会话增量解析与静态/元数据快路径单元测试套件（tests/incrementalScan.test.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -9,9 +9,12 @@ import type http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import zlib from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createTelemetryService } from "../server/aggregator";
 import { createTelemetryHttpServer } from "../server/app";
 import { createMultiSourceTelemetryService } from "../server/multiSource";
+import { createPiTelemetryScanner } from "../server/piScanner";
 import { concatBytes, encodeBytesField, encodeStringField, encodeVarintField } from "../server/protobuf";
 import { createTelemetryScanner } from "../server/scanner";
 import { parseTranscriptJsonl, parseTranscriptJsonlIncremental } from "../server/scannerParsers";
@@ -20,6 +23,8 @@ const tempDirs: string[] = [];
 const openServers: http.Server[] = [];
 
 afterEach(async () => {
+  vi.restoreAllMocks();
+  vi.clearAllTimers();
   vi.useRealTimers();
   while (openServers.length > 0) {
     const s = openServers.pop()!;
@@ -187,5 +192,152 @@ describe("HTTP /api/sources?lite=1 与根静态 PNG ETag/304 缓存", () => {
 
     const png2 = await fetch(`${base}/icon.png`, { headers: { "If-None-Match": etag! } });
     expect(png2.status).toBe(304);
+  });
+});
+
+describe("扫描缓存防同步阻塞、summaryDb 容错与详情 stale-while-refresh 回归", () => {
+  function writeSummaryDb(root: string, convId: string, title: string, stepCount = 1): string {
+    const dbPath = path.join(root, "conversation_summaries.db");
+    const db = new DatabaseSync(dbPath);
+    db.exec(`CREATE TABLE IF NOT EXISTS conversation_summaries (
+      conversation_id TEXT PRIMARY KEY, title TEXT, step_count INTEGER, last_modified_time TEXT,
+      workspace_uris TEXT, status TEXT, agent_name TEXT, parent_conversation_id TEXT, nesting_depth INTEGER
+    );`);
+    db.prepare("INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").run(
+      convId, title, stepCount, "2026-12-08T02:00:00.000Z", "[]", "idle", "", "", 0
+    );
+    db.close();
+    return dbPath;
+  }
+
+  function writeJsonlConv(root: string, convId: string, inputTokens = 100, ts = "2026-12-08T02:00:01.000Z"): string {
+    const logDir = path.join(root, "brain", convId, ".system_generated", "logs");
+    fs.mkdirSync(logDir, { recursive: true });
+    const file = path.join(logDir, "transcript.jsonl");
+    fs.writeFileSync(file, `${JSON.stringify({ type: "PLANNER_RESPONSE", step_index: 1, created_at: ts, input_tokens: inputTokens, cache_read_tokens: 0, output_tokens: 10 })}\n`);
+    return file;
+  }
+
+  it("主扫描器与 Pi 扫描器在首次冷建档或预热磁盘种子后，日常增量不再同步调用 gzipSync", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-08T02:00:00.000Z"));
+    const gzipSpy = vi.spyOn(zlib, "gzipSync");
+
+    // 1. 主扫描器：首次建档同步落盘 1 次，后续增量与重启加载种子后均为 0 次同步 gzipSync
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "mitok-seed-main-"));
+    tempDirs.push(root);
+    const cachePath = path.join(root, "scan-cache.json.gz");
+    const jsonlPath = writeJsonlConv(root, "conv-seed-1");
+    const sc1 = createTelemetryScanner(root, undefined, null, undefined, cachePath);
+    expect(sc1.scan(false).conversations).toHaveLength(1);
+    expect(gzipSpy).toHaveBeenCalledTimes(1);
+
+    vi.advanceTimersByTime(5000);
+    fs.appendFileSync(jsonlPath, `${JSON.stringify({ type: "PLANNER_RESPONSE", step_index: 2, created_at: "2026-12-08T02:00:06.000Z", input_tokens: 120, cache_read_tokens: 0, output_tokens: 12 })}\n`);
+    expect(sc1.scan(false).conversations[0].callCount).toBe(2);
+    expect(gzipSpy).toHaveBeenCalledTimes(1);
+
+    gzipSpy.mockClear();
+    const sc2 = createTelemetryScanner(root, undefined, null, undefined, cachePath);
+    fs.appendFileSync(jsonlPath, `${JSON.stringify({ type: "PLANNER_RESPONSE", step_index: 3, created_at: "2026-12-08T02:00:09.000Z", input_tokens: 130, cache_read_tokens: 0, output_tokens: 15 })}\n`);
+    expect(sc2.scan(false).conversations[0].callCount).toBe(3);
+    expect(gzipSpy).toHaveBeenCalledTimes(0);
+
+    // 2. Pi 扫描器：同款闭包态种子保护
+    gzipSpy.mockClear();
+    const piDir = fs.mkdtempSync(path.join(os.tmpdir(), "mitok-seed-pi-"));
+    tempDirs.push(piDir);
+    const piCache = path.join(piDir, "pi-cache.json.gz");
+    const piFile = path.join(piDir, "s1.jsonl");
+    const piLine = (id: string, input: number) => JSON.stringify({
+      type: "message", id, timestamp: "2026-12-08T02:00:01.000Z",
+      message: { role: "assistant", provider: "google-ai-ultra", model: "gemini-4-neon", usage: { input, output: 10, cacheRead: 0, cacheWrite: 0 } },
+    });
+    fs.writeFileSync(piFile, `${JSON.stringify({ type: "session", id: "pi-sess-1", timestamp: "2026-12-08T02:00:00.000Z", cwd: piDir })}\n${piLine("m1", 100)}\n`);
+    const p1 = createPiTelemetryScanner(piDir, undefined, piCache);
+    expect(p1.scan(false).conversations).toHaveLength(1);
+    expect(gzipSpy).toHaveBeenCalledTimes(1);
+
+    vi.advanceTimersByTime(5000);
+    fs.appendFileSync(piFile, `${piLine("m2", 150)}\n`);
+    expect(p1.scan(false).conversations[0].callCount).toBe(2);
+    expect(gzipSpy).toHaveBeenCalledTimes(1);
+
+    gzipSpy.mockClear();
+    const p2 = createPiTelemetryScanner(piDir, undefined, piCache);
+    fs.appendFileSync(piFile, `${piLine("m3", 200)}\n`);
+    expect(p2.scan(false).conversations[0].callCount).toBe(3);
+    expect(gzipSpy).toHaveBeenCalledTimes(0);
+  });
+
+  it("conversation_summaries.db 瞬态读失败时热/冷扫描器均保留缓存标题、不写脏磁盘且恢复后清空告警", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-08T02:00:00.000Z"));
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "mitok-sum-fail-"));
+    tempDirs.push(root);
+    const cachePath = path.join(root, "scan-cache.json.gz");
+    const convId = "conv-sum-1";
+    const sumDbPath = writeSummaryDb(root, convId, "原始标题", 1);
+    const validSumBuf = fs.readFileSync(sumDbPath);
+    writeJsonlConv(root, convId);
+
+    const sc = createTelemetryScanner(root, undefined, null, undefined, cachePath);
+    const s1 = sc.scan(false);
+    expect(s1.conversations[0].title).toBe("原始标题");
+    expect(s1.health.warnings).toEqual([]);
+
+    // 破坏 summaryDb 模拟瞬态锁/校验失败（热扫描器复用 lastSummaryMap，冷扫描器走 baseFp# 前缀命中磁盘缓存）
+    const gzipSpy = vi.spyOn(zlib, "gzipSync");
+    fs.writeFileSync(sumDbPath, "corrupted sqlite bytes");
+    vi.advanceTimersByTime(5000);
+    const s2 = sc.scan(false);
+    expect(s2.health.warnings.some((w) => w.includes("conversation_summaries.db"))).toBe(true);
+    expect(s2.conversations[0].title).toBe("原始标题");
+    expect(gzipSpy).toHaveBeenCalledTimes(0);
+
+    const coldSc = createTelemetryScanner(root, undefined, null, undefined, cachePath);
+    const sCold = coldSc.scan(false);
+    expect(sCold.health.warnings.some((w) => w.includes("conversation_summaries.db"))).toBe(true);
+    expect(sCold.conversations[0].title).toBe("原始标题");
+    expect(gzipSpy).toHaveBeenCalledTimes(0);
+
+    // 恢复有效库后再次扫描：告警自动清零且不丢标题
+    fs.writeFileSync(sumDbPath, validSumBuf);
+    vi.advanceTimersByTime(5000);
+    const s3 = sc.scan(false);
+    expect(s3.health.warnings).toEqual([]);
+    expect(s3.conversations[0].title).toBe("原始标题");
+  });
+
+  it("getConversationDetail 在 15s~45s 内先直返快照并仅调度 1 次后台刷新，超过 45s 才同步扫盘", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-08T02:00:00.000Z"));
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "mitok-detail-swr-"));
+    tempDirs.push(root);
+    const convId = "conv-swr-1";
+    writeJsonlConv(root, convId, 5000);
+
+    const scanner = createTelemetryScanner(root, undefined, null);
+    let scanCalls = 0;
+    const wrapped = {
+      peek: (maxAgeMs?: number) => scanner.peek(maxAgeMs),
+      scan: (force?: boolean) => { scanCalls += 1; return scanner.scan(force); },
+    };
+    const svc = createTelemetryService(undefined, undefined, { isolated: true, scanner: wrapped });
+    expect(svc.getSummary({ cycle: "all" }).conversations).toHaveLength(1);
+    expect(scanCalls).toBe(1);
+
+    // 20s 后已超 15s 新鲜窗但仍在 45s 容旧窗内：连续两次调用均零阻塞直返，后台仅触发 1 次刷新
+    vi.advanceTimersByTime(20_000);
+    expect(svc.getConversationDetail(convId, undefined, true)?.inputTokens).toBe(5000);
+    expect(svc.getConversationDetail(convId, undefined, true)?.inputTokens).toBe(5000);
+    expect(scanCalls).toBe(1);
+    vi.advanceTimersByTime(0);
+    expect(scanCalls).toBe(2);
+
+    // 再过 50s（超过 45s 容旧窗）则同步调用 scan()
+    vi.advanceTimersByTime(50_000);
+    expect(svc.getConversationDetail(convId, undefined, true)?.inputTokens).toBe(5000);
+    expect(scanCalls).toBe(3);
   });
 });

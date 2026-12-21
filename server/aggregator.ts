@@ -95,7 +95,7 @@ export function createTelemetryService(
       ? createCalibrationStore(serviceOpts.calibrationsPath)
       : null;
   const SUMMARY_CACHE_TTL_MS = 15_000, SUMMARY_CACHE_MAX = 24;
-  let cachedScanVersion = -1, lastLiveSyncedSig = "";
+  let cachedScanVersion = -1, lastLiveSyncedSig = "", detailRefreshInFlight = false;
   let cachedLiveQuotaKey = "", cachedLiveQuotaVal: Record<string, LivePoolQuotaSnapshot> = {};
   const summaryCache = new Map<string, { payload: DashboardSummaryPayload; expiresAt: number }>();
   const readMergedLiveQuota = (nowMs: number): Record<string, LivePoolQuotaSnapshot> => {
@@ -717,18 +717,23 @@ export function createTelemetryService(
       return payload;
     },
 
-    /** 按会话 UUID 查询单步详情（优先命中新鲜内存快照避免全量扫盘；includeGroup=true 时附带同组子代理/同线程成员）。 */
+    /** 按会话 UUID 查询单步详情（优先命中新鲜内存快照；15s~45s 内先直返并后台异步刷新；includeGroup=true 时附带同组子代理/同线程成员）。 */
     getConversationDetail(conversationId: string, _source?: string, includeGroup = false): ConversationDetail | null {
       const pick = (list: ConversationDetail[]) =>
         includeGroup
           ? attachConversationGroupMembers(list, conversationId)
           : (list.find((c) => c.conversationId === conversationId) ?? null);
       const peeked = scanner.peek?.();
-      if (peeked) {
-        const hit = pick(peeked.conversations);
-        if (hit) return hit;
+      const hit = peeked ? pick(peeked.conversations) : null;
+      if (hit) return hit;
+      const stale = scanner.peek?.(45_000);
+      const staleHit = stale && stale !== peeked ? pick(stale.conversations) : null;
+      if (!staleHit) return pick(scanner.scan(false).conversations);
+      if (!detailRefreshInFlight) {
+        detailRefreshInFlight = true;
+        setImmediate(() => { try { scanner.scan(false); } catch { /* ignore */ } finally { detailRefreshInFlight = false; } });
       }
-      return pick(scanner.scan(false).conversations);
+      return staleHit;
     },
 
     /**

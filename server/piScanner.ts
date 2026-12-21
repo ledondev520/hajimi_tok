@@ -408,6 +408,7 @@ export function createPiTelemetryScanner(
   const diskCache = scanCachePath ? createPersistentScanCache(scanCachePath, dataDir, rates) : null;
   const fileCache = new Map<string, PiFileCacheEntry>();
   let diskCacheLoaded = false;
+  let hasDiskCacheSeed = false;
   let scanVersion = 0;
   let lastScanAt = 0;
   let lastSnapshot: TelemetryScanSnapshot | null = null;
@@ -424,14 +425,13 @@ export function createPiTelemetryScanner(
       if (!forceRefresh && lastSnapshot && now - lastScanAt < SCAN_TTL_MS) return lastSnapshot;
       const t0 = performance.now();
       const warnings: string[] = [];
-      let hadDiskSeed = false;
       if (diskCache && !diskCacheLoaded) {
         diskCacheLoaded = true;
         for (const [fileKey, entry] of diskCache.load()) {
           // 跳过状态为 error 的历史缓存项，冷启动时重解析一次以补齐 429 报错事件
           if (entry.detail && entry.detail.status !== "error") {
             fileCache.set(fileKey, { sig: entry.fingerprint, detail: entry.detail, rateLimit429Events: [] });
-            hadDiskSeed = true;
+            hasDiskCacheSeed = true;
           }
         }
       }
@@ -469,7 +469,11 @@ export function createPiTelemetryScanner(
       }
       const changed = forceRefresh || lastSnapshot === null || parsedCount > 0 || evicted;
       if (changed) scanVersion++;
-      if (diskCache && (parsedCount > 0 || evicted)) diskCache.scheduleSave(diskEntries, !hadDiskSeed);
+      if (diskCache && (parsedCount > 0 || evicted)) {
+        const immediate = !hasDiskCacheSeed;
+        hasDiskCacheSeed = true;
+        diskCache.scheduleSave(diskEntries, immediate);
+      }
       lastScanAt = Date.now();
       lastSnapshot = {
         conversations: [...conversationsById.values()],

@@ -96,6 +96,7 @@ export function createTelemetryScanner(
   const diskCache = scanCachePath ? createPersistentScanCache(scanCachePath, dataDir, rates) : null; // 可选落盘扫描索引（加速重启冷启动与 CLI）
   const cache = new Map<string, CachedConversationEntry>(); // 会话级增量缓存
   let diskCacheLoaded = false; // 是否已从磁盘加载冷启动快照
+  let hasDiskCacheSeed = false; // 是否已存在可用的磁盘缓存种子（决定首次建档后走异步防抖落盘）
   const SCAN_TTL_MS = 4000; // 短时扫描结果复用窗口（4s），避免单次多源汇总或切池期间重复 stat/SQLite 阻塞
   let scanVersion = 0; // 数据实际变更版本号，供聚合层安全命中结果缓存
   let lastScanAt = 0; // 上次完整增量扫描的时间戳
@@ -126,7 +127,6 @@ export function createTelemetryScanner(
         return lastSnapshot;
       }
       const t0 = performance.now();
-      let hadDiskSeed = false;
       if (forceRefresh) {
         // 强制刷新时跳过 TTL、摘要表与活跃尾部缓存，但不清空几百条已封存老会话的内存缓存，避免重开 590 个 SQLite 冻住事件循环 10s+ 与 RSS 飙升
         lastSummarySig = "";
@@ -135,7 +135,7 @@ export function createTelemetryScanner(
       if (diskCache && !diskCacheLoaded) {
         diskCacheLoaded = true;
         const loaded = diskCache.load();
-        hadDiskSeed = loaded.size > 0;
+        hasDiskCacheSeed = loaded.size > 0;
         for (const [k, v] of loaded.entries()) cache.set(k, v);
       }
       let changed = forceRefresh || lastSnapshot === null;
@@ -162,9 +162,10 @@ export function createTelemetryScanner(
         return lastSnapshot;
       }
 
-      // 1. 读取 conversation_summaries.db（文件与 -wal 指纹未变时复用内存索引，免重复临时拷贝）
+      // 1. 读取 conversation_summaries.db（文件与 -wal 指纹未变时复用内存索引，免重复临时拷贝；瞬态失败保留旧索引避免全库雪崩）
       let summaryMap = new Map<string, SummaryDbRow>();
       let summaryDbAvailable = false;
+      let summaryReadFailed = false;
       const sumDbPath = path.join(dataDir, "conversation_summaries.db");
       const sumSig = `${getFileSig(sumDbPath)}#${getFileSig(`${sumDbPath}-wal`)}`;
       if (!forceRefresh && sumSig !== "0:0:0#0:0:0" && sumSig === lastSummarySig) {
@@ -184,7 +185,16 @@ export function createTelemetryScanner(
           lastSummarySig = sumSig;
           lastSummaryMap = summaryMap;
           lastSummaryMode = opened.mode;
-        } catch (e) { lastSummarySig = ""; warnings.push(`读取 conversation_summaries.db 失败: ${(e as Error).message}`); }
+        } catch (e) {
+          summaryReadFailed = true;
+          lastSummarySig = "";
+          warnings.push(`读取 conversation_summaries.db 失败: ${(e as Error).message}`);
+          if (lastSummaryMap.size > 0) {
+            summaryMap = lastSummaryMap;
+            summaryDbAvailable = true;
+            trackMode(lastSummaryMode);
+          }
+        }
         finally { try { opened?.db.close(); } catch { /* ignore */ } opened?.cleanup(); }
       } else {
         lastSummarySig = "";
@@ -219,11 +229,16 @@ export function createTelemetryScanner(
         const t3Link = t3ThreadMap.get(id.toLowerCase());
         const t3Sig = t3Link ? `${t3Link.t3ThreadId}|${t3Link.t3ThreadTitle}|${t3Link.t3Archived ? 1 : 0}|${t3Link.parentConversationId ?? ""}|${t3Link.parentRole ?? ""}` : "";
         const dbSig = `${getFileSig(dbPath)}#${getFileSig(`${dbPath}-wal`)}`;
-        const fp = `${dbSig}#${getFileSig(jsonlPath)}#${getFileSig(pbtxtPath)}#${t3Sig}#${sRow ? `${sRow.title ?? ""}|${sRow.step_count ?? 0}|${sRow.last_modified_time ?? ""}|${sRow.workspace_uris ?? ""}|${sRow.status ?? ""}|${sRow.parent_conversation_id ?? ""}` : ""}`;
+        const baseFp = `${dbSig}#${getFileSig(jsonlPath)}#${getFileSig(pbtxtPath)}#${t3Sig}`;
+        const fp = `${baseFp}#${sRow ? `${sRow.title ?? ""}|${sRow.step_count ?? 0}|${sRow.last_modified_time ?? ""}|${sRow.workspace_uris ?? ""}|${sRow.status ?? ""}|${sRow.parent_conversation_id ?? ""}` : ""}`;
         const hit = cache.get(id);
+        const fpMatched = Boolean(
+          hit &&
+          (hit.fingerprint === fp || (summaryReadFailed && lastSummaryMap.size === 0 && hit.fingerprint.startsWith(`${baseFp}#`)))
+        );
         const canReuseHit = Boolean(
           hit &&
-          hit.fingerprint === fp &&
+          fpMatched &&
           (!forceRefresh || now - Math.max(getFileMtimeMs(jsonlPath), getFileMtimeMs(dbPath)) > 60_000)
         );
         if (canReuseHit && hit) {
@@ -419,7 +434,7 @@ export function createTelemetryScanner(
       // 4. 清理过期缓存；若本轮零文件变更且零淘汰，直接复用既有快照跳过重排与二次标注解析
       let evicted = false;
       for (const k of cache.keys()) if (!allIds.has(k)) { cache.delete(k); activeTailCache.delete(k); changed = true; evicted = true; }
-      if (!changed && !evicted && !hadAnyReadError && lastSnapshot) {
+      if (!changed && !evicted && !hadAnyReadError && !summaryReadFailed && lastSnapshot && lastSnapshot.health.warnings.length === 0) {
         lastScanAt = Date.now();
         return lastSnapshot;
       }
@@ -521,9 +536,11 @@ export function createTelemetryScanner(
       );
 
       if (changed) scanVersion++;
-      if (diskCache && !hadAnyReadError && (parsedCount > 0 || evicted)) {
+      if (diskCache && !hadAnyReadError && !summaryReadFailed && (parsedCount > 0 || evicted)) {
         // 仅首次冷建档同步落盘，日常增量（含 Swarm 多子代理并发更新）一律走异步防抖，避免阻塞 HTTP 主线程
-        diskCache.scheduleSave(cache, !hadDiskSeed);
+        const immediate = !hasDiskCacheSeed;
+        hasDiskCacheSeed = true;
+        diskCache.scheduleSave(cache, immediate);
       }
       lastScanAt = hadAnyReadError ? 0 : Date.now();
       lastSnapshot = {

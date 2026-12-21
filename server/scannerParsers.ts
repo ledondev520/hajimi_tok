@@ -80,7 +80,7 @@ export function openSqliteSafe(
     let db: DatabaseSync | null = null;
     try {
       db = new DatabaseSync(dbPath, { readOnly: true });
-      db.exec("PRAGMA busy_timeout = 200; PRAGMA query_only = ON;");
+      db.exec("PRAGMA busy_timeout = 1000; PRAGMA query_only = ON;");
       db.prepare("SELECT count(*) FROM sqlite_master").get();
       return { db, mode: "wal-readonly", cleanup: noop };
     } catch {
