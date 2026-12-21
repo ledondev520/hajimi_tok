@@ -6,7 +6,7 @@
 - `FamilyConfigDialog.tsx`｜极简家庭拼车设置弹窗（统一承载云端同步面板与传统 2~6 人均分 7d 总池百分比及远程口令解锁）
 - `FamilyCloudPanel.tsx`｜家庭拼车云端同步子组件（通用 Supabase/BaaS 服务配置、OAuth/SSO/邮箱登录、8 位邀请码建组/入组、切组状态重置、换码二次确认、花名/校准回车直提、家庭车多选账号合并上报与同步本地自定义别名/邮箱打码、组内席位管理及自愿上榜开关）
 - `KpiCards.tsx`｜一体化建筑级四列核心指标条（含 7d 周期环比徽标、真实内联 Sparkline、3px 占比条、本机/远端同步极简图标拆解、前三格点击跳转至对应图表、周剩余 `%` 手动刷新/满额反算与第三方 Ultra 池 $200/429 上限底栏）
-- `KpiWeeklyQuotaBar.tsx`｜KpiCards 配套子组件，承载极简周期环比徽标 `WowDeltaPill`、单池 7d 周剩余校准/官方刷新/满额反算单行底栏、第三方 Ultra 池固定周期底栏 `KpiThirdPartyQuotaBar` 及独立 Claude 订阅池 5h+7d 双窗口底栏 `KpiClaudeQuotaBar`
+- `KpiWeeklyQuotaBar.tsx`｜KpiCards 配套子组件，承载极简周期环比徽标 `WowDeltaPill`、单池 7d 周剩余校准/另端美元补录/官方刷新/满额反算单行底栏、第三方 Ultra 池固定周期底栏 `KpiThirdPartyQuotaBar` 及独立 Claude 订阅池 5h+7d 双窗口底栏 `KpiClaudeQuotaBar`
 - `SvgChartPrimitives.tsx`｜SVG 折线图共享底座（容器宽度监听、路径构造、网格坐标轴、渐变定义、准星与防溢出浮窗）
 - `DailyUsageCard.tsx`｜按日分模型堆叠圆角柱状图（Token / 费用切换收敛为头部 28x28 极简 $ 图标按钮，支持点击历史日柱体高亮并反筛当日主会话）与今日单次消耗折线（四卡统一响应式头部：移动端双行 grid / 桌面端单行 flex，按日视图头部与缓存命中率卡片 1:1 对称）
 - `CacheHitRateCard.tsx`｜缓存命中率（今日 / 按日 / TTL 衰减切换，按日仅含今日单活跃日时默认切至今日，含无冲突模型配色与扁平图例；移动端 TTL 标签简写为 TTL）

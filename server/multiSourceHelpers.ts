@@ -380,21 +380,27 @@ export function resolveSourceWeeklyFullCostUsd(
       ...(explicitNowMs !== undefined ? { nowMs: explicitNowMs } : {}),
     });
     const live = poolSummary.liveQuota?.[poolKey] ?? rawLive[poolKey];
+    const matchedCal = resolveWeeklyCalibration(
+      calibrations,
+      poolKey,
+      poolSummary.quotaWindow?.windowStart,
+      poolSummary.quotaWindow?.windowEnd
+    )?.calibration;
+    const extCost =
+      typeof matchedCal?.externalCostUsd === "number" &&
+      Number.isFinite(matchedCal.externalCostUsd) &&
+      matchedCal.externalCostUsd > 0
+        ? matchedCal.externalCostUsd
+        : 0;
     const costUsd = poolSummary.totals.estimatedCostUsd;
     let fullCostUsd = 0;
-    if (live && Number.isFinite(live.remainingPct) && live.remainingPct >= 0 && live.remainingPct <= 99 && costUsd > 0) {
-      const baseCost =
+    if (live && Number.isFinite(live.remainingPct) && live.remainingPct >= 0 && live.remainingPct <= 99 && costUsd + extCost > 0) {
+      const baseLocalCost =
         typeof live.poolCostUsdAtSample === "number" && Number.isFinite(live.poolCostUsdAtSample) && live.poolCostUsdAtSample > 0
           ? live.poolCostUsdAtSample
           : costUsd;
-      fullCostUsd = baseCost / ((100 - live.remainingPct) / 100);
+      fullCostUsd = (baseLocalCost + extCost) / ((100 - live.remainingPct) / 100);
     } else {
-      const matchedCal = resolveWeeklyCalibration(
-        calibrations,
-        poolKey,
-        poolSummary.quotaWindow?.windowStart,
-        poolSummary.quotaWindow?.windowEnd
-      )?.calibration;
       const proj = computeWeeklyQuotaProjection(matchedCal, costUsd, poolSummary.totals.totalTokens);
       if (proj && proj.fullCostUsd > 0) fullCostUsd = proj.fullCostUsd;
     }

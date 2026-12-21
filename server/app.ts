@@ -558,7 +558,13 @@ export function createTelemetryHttpServer(
             const res = provider.migrateCalibrationsBatch(
               body.batch as Record<
                 string,
-                { remainingPct: number; calibratedCostUsd: number; calibratedTokens: number; calibratedAt: string }
+                {
+                  remainingPct: number;
+                  calibratedCostUsd: number;
+                  calibratedTokens: number;
+                  calibratedAt: string;
+                  externalCostUsd?: number;
+                }
               >,
               sourceParam
             );
@@ -592,6 +598,7 @@ export function createTelemetryHttpServer(
               calibratedCostUsd: body.calibratedCostUsd as number,
               calibratedTokens: body.calibratedTokens as number,
               calibratedAt,
+              ...(body.externalCostUsd !== undefined ? { externalCostUsd: body.externalCostUsd as number } : {}),
             },
             { source },
             sourceParam

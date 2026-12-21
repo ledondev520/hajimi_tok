@@ -477,6 +477,7 @@ export interface WeeklyQuotaCalibration {
   calibratedCostUsd: number; // 校准时刻本周期已消耗等效 API 成本（USD）
   calibratedTokens: number; // 校准时刻本周期已消耗总 Token
   calibratedAt: string; // 校准时间 ISO-8601
+  externalCostUsd?: number; // 可选：本周期另一端手动补录消耗（USD），仅用于校准周满额反算
 }
 
 export interface TelemetryProvider {

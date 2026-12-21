@@ -1,7 +1,7 @@
 /**
  * Input: 周配额校准控制态、第三方池上限状态（ThirdPartyQuotaStatus）、独立 Claude 双窗口限额状态（ClaudePoolQuotaStatus）、反算满额结果、@/lib/format、@/lib/quotaForecast 环比格式化函数及 UI 基础组件。
  * Output: 导出 WowDeltaPill、KpiWeeklyQuotaBar、KpiThirdPartyQuotaBar、KpiClaudeQuotaBar（展示合并 Claude 池 5h+7d 双窗口剩余进度与各账号重置倒计时/触顶状态）及 formatThirdPartyWindowLabel。
- * Pos: KpiCards 配套子视图层（src/components/KpiWeeklyQuotaBar.tsx），承载周期环比徽标与单行配额底栏，保持 KpiCards 布局紧凑齐平。
+ * Pos: KpiCards 配套子视图层（src/components/KpiWeeklyQuotaBar.tsx），承载周期环比徽标与单行配额底栏（含可选另端美元消耗补录），保持 KpiCards 布局紧凑齐平。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { AlertTriangle, RefreshCw } from "lucide-react";
@@ -55,33 +55,43 @@ export interface KpiWeeklyQuotaBarProps {
   calibrationSyncError: string;
   activeCalibration: WeeklyQuotaCalibration | null;
   draftPct: string;
+  draftExternalCost?: string;
   weeklyProjection: { fullCostUsd: number; fullTokens: number } | null;
   canRefreshQuota: boolean;
   refreshingQuota: boolean;
   quotaRefreshNotice: string;
   onRemainingPctChange: (val: string) => void;
   onDraftBlur: () => void;
+  onExternalCostChange?: (val: string) => void;
+  onExternalCostBlur?: () => void;
   onRefreshQuota: () => void;
 }
 
-/** 单池 7d 周剩余校准输入、官方刷新触发与周满额反算单行底栏 */
+/** 单池 7d 周剩余校准输入、另端美元补录、官方刷新触发与周满额反算单行底栏 */
 export function KpiWeeklyQuotaBar({
   canWriteWeeklyCalibration,
   isCalibrationReadOnly,
   calibrationSyncError,
   activeCalibration,
   draftPct,
+  draftExternalCost = "",
   weeklyProjection,
   canRefreshQuota,
   refreshingQuota,
   quotaRefreshNotice,
   onRemainingPctChange,
   onDraftBlur,
+  onExternalCostChange,
+  onExternalCostBlur,
   onRefreshQuota,
 }: KpiWeeklyQuotaBarProps) {
+  const extCost =
+    activeCalibration?.externalCostUsd && activeCalibration.externalCostUsd > 0
+      ? activeCalibration.externalCostUsd
+      : 0;
   return (
-    <div className="flex items-center justify-between gap-2 border-t border-[var(--theme-border)] bg-[var(--theme-surface)] px-3 py-2 text-[11px] tabular-nums sm:px-5">
-      <div className="inline-flex min-w-0 shrink-0 items-center gap-1.5 text-[var(--theme-text-muted)]">
+    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--theme-border)] bg-[var(--theme-surface)] px-3 py-2 text-[11px] tabular-nums sm:px-5">
+      <div className="inline-flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-[var(--theme-text-muted)]">
         <label className="inline-flex shrink-0 items-center gap-1.5">
           <span>周剩</span>
           <Input
@@ -119,6 +129,30 @@ export function KpiWeeklyQuotaBar({
             <RefreshCw className={`size-3 ${refreshingQuota ? "animate-spin" : ""}`} />
           </button>
         )}
+        {(canWriteWeeklyCalibration || extCost > 0) && (
+          <label className="inline-flex shrink-0 items-center gap-1 border-l border-[var(--theme-border)] pl-2">
+            <span>另端</span>
+            <span className="-mr-0.5 font-mono text-[10.5px] opacity-80">$</span>
+            <Input
+              type="text"
+              inputMode="decimal"
+              disabled={!canWriteWeeklyCalibration || !activeCalibration}
+              title={
+                !canWriteWeeklyCalibration
+                  ? "仅本机当前 7d 整池可修改另端消耗补录"
+                  : !activeCalibration
+                    ? "请先填入或同步官方周剩%后再补录另端消耗"
+                    : "手动补录本周期另一端消耗的美元金额，仅用于修正周满额反算（清空或填 0 取消）"
+              }
+              aria-label="输入本周期另一端消耗美元金额以修正周满额反算"
+              placeholder="0"
+              value={draftExternalCost}
+              onChange={(e) => onExternalCostChange?.(e.target.value)}
+              onBlur={onExternalCostBlur}
+              className="h-5.5 w-14 rounded px-1.5 text-center font-mono text-[11px] tabular-nums"
+            />
+          </label>
+        )}
         {quotaRefreshNotice && (
           <span title={quotaRefreshNotice} className="truncate text-[10.5px] text-amber-600 dark:text-amber-400">
             {quotaRefreshNotice}
@@ -130,8 +164,8 @@ export function KpiWeeklyQuotaBar({
         <Tooltip>
           <TooltipTrigger asChild>
             <span className="min-w-0 truncate font-mono text-[11px] font-medium text-amber-700 dark:text-amber-300">
-              满额 ≈ {formatUsd(weeklyProjection.fullCostUsd)} ·{" "}
-              {formatTokens(weeklyProjection.fullTokens)}
+              满额 ≈ {formatUsd(weeklyProjection.fullCostUsd)}
+              {weeklyProjection.fullTokens > 0 ? ` · ${formatTokens(weeklyProjection.fullTokens)}` : ""}
             </span>
           </TooltipTrigger>
           <TooltipContent className="max-w-xs space-y-1 p-2.5 text-[11px] tabular-nums">
@@ -139,10 +173,19 @@ export function KpiWeeklyQuotaBar({
               按官方周剩 {activeCalibration.remainingPct}% 反算（已用{" "}
               {Number((100 - activeCalibration.remainingPct).toFixed(1))}%）
             </div>
+            {extCost > 0 && (
+              <div className="font-mono text-[10.5px] opacity-90">
+                基准消耗：本机 {formatUsd(activeCalibration.calibratedCostUsd)} + 另端 {formatUsd(extCost)} ={" "}
+                {formatUsd(activeCalibration.calibratedCostUsd + extCost)}
+              </div>
+            )}
             <div>
-              100% 周满额：{formatUsd(weeklyProjection.fullCostUsd)} ·{" "}
-              {formatTokens(weeklyProjection.fullTokens)} tokens
+              100% 周满额：{formatUsd(weeklyProjection.fullCostUsd)}
+              {weeklyProjection.fullTokens > 0 ? ` · ${formatTokens(weeklyProjection.fullTokens)} tokens` : ""}
             </div>
+            {extCost > 0 && weeklyProjection.fullTokens > 0 && (
+              <div className="text-[10px] opacity-75">另端等效 Token 按本机同池均价折算</div>
+            )}
           </TooltipContent>
         </Tooltip>
       ) : calibrationSyncError ? (

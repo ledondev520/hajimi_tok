@@ -451,7 +451,16 @@ function normalizeCalibrationMap(raw: unknown): Record<string, WeeklyQuotaCalibr
     const rawAt = typeof obj.calibratedAt === "string" ? obj.calibratedAt.trim() : "";
     const atMs = Date.parse(rawAt);
     const calibratedAt = Number.isFinite(atMs) && atMs > 0 ? new Date(atMs).toISOString() : new Date().toISOString();
-    out[key] = { remainingPct, calibratedCostUsd, calibratedTokens, calibratedAt };
+    const rawExt = obj.externalCostUsd;
+    const externalCostUsd =
+      typeof rawExt === "number" && Number.isFinite(rawExt) && rawExt > 0 ? rawExt : undefined;
+    out[key] = {
+      remainingPct,
+      calibratedCostUsd,
+      calibratedTokens,
+      calibratedAt,
+      ...(externalCostUsd !== undefined ? { externalCostUsd } : {}),
+    };
   }
   return out;
 }
@@ -469,33 +478,25 @@ function validateCalibrationEntry(rawKey: string, item: unknown, contextLabel: s
     throw new Error(`${contextLabel}：校准条目格式非法 (${key})`);
   }
   const obj = item as Record<string, unknown>;
-  if (
-    typeof obj.remainingPct !== "number" ||
-    !Number.isFinite(obj.remainingPct) ||
-    obj.remainingPct < 0 ||
-    obj.remainingPct >= 100
-  ) {
+  if (typeof obj.remainingPct !== "number" || !Number.isFinite(obj.remainingPct) || obj.remainingPct < 0 || obj.remainingPct >= 100) {
     throw new Error(`${contextLabel}：周剩余百分比必须为 0 到 99.9 之间的数值 (${key})`);
   }
-  if (
-    typeof obj.calibratedCostUsd !== "number" ||
-    !Number.isFinite(obj.calibratedCostUsd) ||
-    obj.calibratedCostUsd < 0
-  ) {
+  if (typeof obj.calibratedCostUsd !== "number" || !Number.isFinite(obj.calibratedCostUsd) || obj.calibratedCostUsd < 0) {
     throw new Error(`${contextLabel}：校准基准成本必须为非负数值 (${key})`);
   }
-  if (
-    typeof obj.calibratedTokens !== "number" ||
-    !Number.isFinite(obj.calibratedTokens) ||
-    obj.calibratedTokens < 0
-  ) {
+  if (typeof obj.calibratedTokens !== "number" || !Number.isFinite(obj.calibratedTokens) || obj.calibratedTokens < 0) {
     throw new Error(`${contextLabel}：校准基准 Token 必须为非负数值 (${key})`);
+  }
+  let externalCostUsd: number | undefined;
+  if (obj.externalCostUsd !== undefined) {
+    if (typeof obj.externalCostUsd !== "number" || !Number.isFinite(obj.externalCostUsd) || obj.externalCostUsd < 0) {
+      throw new Error(`${contextLabel}：另端消耗美元必须为非负数值 (${key})`);
+    }
+    if (obj.externalCostUsd > 0) externalCostUsd = obj.externalCostUsd;
   }
   const rawAt = typeof obj.calibratedAt === "string" ? obj.calibratedAt.trim() : "";
   const atMs = rawAt ? Date.parse(rawAt) : Number.NaN;
-  if (!Number.isFinite(atMs) || atMs <= 0) {
-    throw new Error(`${contextLabel}：校准时间无效 (${key})`);
-  }
+  if (!Number.isFinite(atMs) || atMs <= 0) throw new Error(`${contextLabel}：校准时间无效 (${key})`);
   return {
     key,
     entry: {
@@ -503,6 +504,7 @@ function validateCalibrationEntry(rawKey: string, item: unknown, contextLabel: s
       calibratedCostUsd: obj.calibratedCostUsd,
       calibratedTokens: obj.calibratedTokens,
       calibratedAt: new Date(atMs).toISOString(),
+      ...(externalCostUsd !== undefined ? { externalCostUsd } : {}),
     },
   };
 }
@@ -617,7 +619,12 @@ export function createCalibrationStore(customPath?: string) {
         }
         delete deletedAt[cleanKey];
       }
-      return writeDoc({ ...entries, [cleanKey]: entry }, deletedAt);
+      // 自动采样写回时保留用户手工补录的另端美元偏移；手工保存/清空则以传入值为准
+      const nextEntry =
+        options?.source === "auto" && entry.externalCostUsd === undefined && existing?.externalCostUsd !== undefined
+          ? { ...entry, externalCostUsd: existing.externalCostUsd }
+          : entry;
+      return writeDoc({ ...entries, [cleanKey]: nextEntry }, deletedAt);
     },
     migrateBatch(entriesInput: Record<string, WeeklyQuotaCalibration>): {
       conflict: boolean;

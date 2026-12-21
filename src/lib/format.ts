@@ -222,21 +222,35 @@ export function computeWeeklyQuotaProjection(
   if (!calibration) return null;
   const rem = calibration.remainingPct;
   if (!Number.isFinite(rem) || rem < 0 || rem >= 100) return null;
-  const baseCost =
+  const baseLocalCost =
     Number.isFinite(calibration.calibratedCostUsd) && calibration.calibratedCostUsd > 0
       ? calibration.calibratedCostUsd
       : 0;
-  const baseTokens =
+  const baseLocalTokens =
     Number.isFinite(calibration.calibratedTokens) && calibration.calibratedTokens > 0
       ? calibration.calibratedTokens
       : 0;
+  const extCost =
+    typeof calibration.externalCostUsd === "number" &&
+    Number.isFinite(calibration.externalCostUsd) &&
+    calibration.externalCostUsd > 0
+      ? calibration.externalCostUsd
+      : 0;
+  const baseCost = baseLocalCost + extCost;
+  // 另端仅补录美元时按本机同池均价折算等效 Token，避免美元修正后 Token 满额仍停留在单机量级
+  const extTokensEst =
+    extCost > 0 && baseLocalCost > 0 && baseLocalTokens > 0
+      ? extCost * (baseLocalTokens / baseLocalCost)
+      : 0;
+  const baseTokens = baseLocalTokens + extTokensEst;
   if (baseCost <= 0 && baseTokens <= 0) return null;
 
   const usedRatio = (100 - rem) / 100;
   const fullCostUsd = baseCost > 0 ? baseCost / usedRatio : 0;
   const fullTokens = baseTokens > 0 ? baseTokens / usedRatio : 0;
-  const safeCurCost = Number.isFinite(currentCostUsd) && currentCostUsd > 0 ? currentCostUsd : 0;
-  const safeCurTokens = Number.isFinite(currentTokens) && currentTokens > 0 ? currentTokens : 0;
+  const safeCurCost = (Number.isFinite(currentCostUsd) && currentCostUsd > 0 ? currentCostUsd : 0) + extCost;
+  const safeCurTokens =
+    (Number.isFinite(currentTokens) && currentTokens > 0 ? currentTokens : 0) + extTokensEst;
   const liveUsedRatio =
     fullCostUsd > 0 ? safeCurCost / fullCostUsd : fullTokens > 0 ? safeCurTokens / fullTokens : 1;
 

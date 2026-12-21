@@ -190,9 +190,12 @@ export const KpiCards = memo(function KpiCards({
     calibrationSyncError,
     activeCalibration,
     draftPct,
+    draftExternalCost,
     weeklyProjection,
     handleRemainingPctChange,
+    handleExternalCostChange,
     onDraftBlur,
+    onExternalCostBlur,
   } = useWeeklyCalibration({
     activeSource,
     activePoolKey,
@@ -702,12 +705,15 @@ export const KpiCards = memo(function KpiCards({
           calibrationSyncError={calibrationSyncError}
           activeCalibration={activeCalibration}
           draftPct={draftPct}
+          draftExternalCost={draftExternalCost}
           weeklyProjection={weeklyProjection}
           canRefreshQuota={canRefreshQuota}
           refreshingQuota={refreshingQuota}
           quotaRefreshNotice={quotaRefreshNotice}
           onRemainingPctChange={handleRemainingPctChange}
           onDraftBlur={onDraftBlur}
+          onExternalCostChange={handleExternalCostChange}
+          onExternalCostBlur={onExternalCostBlur}
           onRefreshQuota={() => void handleRefreshQuota()}
         />
       )}
