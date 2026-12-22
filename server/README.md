@@ -17,7 +17,7 @@
 - `adapter.ts`｜面向开源多 CLI 扩展的极简只读遥测适配器契约（`TelemetryAdapter`）与注册表（`createAdapterRegistry`）
 - `quotaAlert.ts`｜默认静默的可选低配额阈值预警模块（支持 `MITOK_QUOTA_ALERT_PCT` / `MITOK_ALERT_WEBHOOK` / macOS 通知及 6h 冷却去重）
 - `quotaWake.ts`｜官方周配额刷新执行与按需唤醒控制器（优先直连 `agy usage --json` 免 statusLine 配置并原子落盘 `live-quota.json`，旧版无桥接时自动无侵入挂载 `statusLine` 并回退 `agy models`，绝不覆盖自定义配置；新消耗 5m 陈旧即补刷、浏览器打开 30m 陈旧即补刷、夜间无消耗零请求）
-- `aggregatorHelpers.ts`｜服务端聚合辅助层：`WeakMap` TTL 缓存、15 分钟日桶键缓存、轻量列表剥离、跨周期单步精确投影、紧邻上周期环比汇总与官方配额耗尽报错归零校准
+- `aggregatorHelpers.ts`｜服务端聚合辅助层：`WeakMap` TTL 缓存、15 分钟日桶键缓存、轻量列表剥离、跨周期单步精确投影、紧邻上周期环比汇总、官方配额耗尽报错归零校准及被本机官方实时配额证伪的共识重置过滤（`filterContradictedSharedResets`）
 - `aggregator.ts`｜KPI（含本机/远端同步 Token 拆解与 7d 周期环比 `prevCycleComparison`）、模型、项目、跨天会话 `activeDays`、TTL、自动同步本机与同账号副机 `live-quota` 重置日历与已初始化周校准落盘、15s~45s 详情 stale-while-refresh 非阻塞直返及严格 `nodeLimit` 调用时间线聚合
 - `multiSourceHelpers.ts`｜多源编排辅助层：跨目录/跨源扫描器去重合并、按源类型分派 Antigravity / Pi 扫描器（`createSourceScanner`）、状态文件非破坏兼容继承与单账号 7d 周剩余配额徽章计算（Pi 源不计入 Antigravity 周配额）
 - `multiSource.ts`｜多账号共享扫描与 T3 索引、跨源 `conversationId` 去重、Pi/omp/OpenCode `google-ai-ultra` 独立拆源隔离（不绑定 `live-quota.json`/重置/校准，跨三方源共享核算 $200 上限与 429 触顶状态 `thirdPartyQuota`；仅 1 个 Antigravity + Pi 时 `all` 视图对齐唯一 `quotaWindow` 并在无 Pi 混入时透传 `liveQuota`）、同账号多目录与副机脱敏账本及副机实时配额/健康状态（`peerStatuses`）合并、单源 `accountKey` 身份透出防云端副机误拆、融合已停用历史源与副机全历史总额的成就累计拆解、多源组合响应缓存、单账号周剩余配额直出与分账号状态隔离编排

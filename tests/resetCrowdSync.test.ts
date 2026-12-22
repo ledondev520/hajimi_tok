@@ -17,6 +17,7 @@ import {
   reportOfficialResetsToSupabase,
 } from "../server/sharedResetSync";
 import { buildResetCalendarItems, classifyResetOrigin, filterCalendarGridItems, resolveResetCalendarItemMeta } from "../src/lib/format";
+import { filterContradictedSharedResets } from "../server/aggregatorHelpers";
 
 const tmpDirs: string[] = [];
 function mkTmp(): string {
@@ -492,5 +493,92 @@ describe("Layer 2: Supabase crowd-sourced reset sync", () => {
     expect(keys).not.toContain("natural-cla-1202");
     // 12-03 的 +7d（12-10）完整到期且无同日重复 -> 保留为自然重置
     expect(keys).toContain("natural-cla-1203");
+  });
+
+  it("ignores foreign crowd resets >18h after official cycle start when contradicted by active live-quota", () => {
+    const dir = mkTmp();
+    const nowMs = Date.parse("2026-12-22T03:08:00.000Z");
+    const officialStart = "2026-12-20T00:46:14.000Z";
+    const officialEnd = "2026-12-27T00:46:14.000Z";
+    const crowdIso = "2026-12-20T23:00:06.000Z"; // 晚于官方起点 22.2h，超出 18h 容差窗口
+    const sharedPath = path.join(dir, "shared.json");
+    const resetsPath = path.join(dir, "resets.json");
+    const calPath = path.join(dir, "calibrations.json");
+    const livePath = path.join(dir, "live-quota.json");
+
+    fs.writeFileSync(sharedPath, JSON.stringify([
+      { id: "crowd:gemini:2026-12-20T23:00:06Z", timestamp: crowdIso, pool: "gemini", note: "全网共识重置（4 人同步）" },
+    ]));
+    fs.writeFileSync(calPath, JSON.stringify({
+      [`pool:gemini:${officialStart}`]: {
+        remainingPct: 78.1,
+        calibratedCostUsd: 59.98,
+        calibratedTokens: 128_275_633,
+        calibratedAt: "2026-12-21T06:39:13.713Z",
+        externalCostUsd: 495,
+      },
+    }));
+    fs.writeFileSync(livePath, JSON.stringify({
+      updatedAt: "2026-12-22T03:07:52.000Z",
+      pools: {
+        "pool:gemini": { remainingPct: 56, resetTime: officialEnd, updatedAt: "2026-12-22T03:07:52.000Z" },
+      },
+    }));
+    const callTs = "2026-12-21T02:00:00.000Z";
+    const conv: ConversationDetail = {
+      conversationId: "c-repro", title: "t", firstPromptPreview: "hi", workspaceUri: "file:///tmp/w",
+      workspaceName: "w", workspacePath: "/tmp/w", parentConversationId: "", nestingDepth: 0,
+      agentName: "", archived: false, status: "completed", createdAt: callTs, lastModifiedAt: callTs,
+      models: ["Gemini 4 Neon (XHigh)"], primaryModel: "Gemini 4 Neon (XHigh)", callCount: 1, stepCount: 1,
+      inputTokens: 1000, cacheReadTokens: 0, outputTokens: 500, thinkingTokens: 0, responseTokens: 500,
+      totalTokens: 1500, cacheHitRate: 0, peakContextUsed: 1000, contextLimit: 1000000, totalLatencyMs: 100,
+      estimatedCostUsd: 158.5, cacheSavedUsd: 0, subagentCount: 0, toolUsageCounts: {},
+      steps: [{
+        callIndex: 0, stepIndex: 0, timestamp: callTs, modelName: "Gemini 4 Neon (XHigh)", modelId: "gemini-4-neon",
+        inputTokens: 1000, cacheReadTokens: 0, outputTokens: 500, thinkingTokens: 0, responseTokens: 500,
+        totalTokens: 1500, contextUsed: 1000, contextLimit: 1000000, latencyMs: 100, ttftMs: 10,
+        toolNames: [], estimatedCostUsd: 158.5, cacheSavedUsd: 0, dataSource: "db",
+      }],
+    };
+    const health = {
+      dataDir: dir, exists: true, summaryDbAvailable: true, conversationDbCount: 1, transcriptCount: 0,
+      sqliteReadMode: "wal-readonly" as const, scanDurationMs: 1, scannedAt: new Date(nowMs).toISOString(), warnings: [],
+    };
+    const svc = createTelemetryService(undefined, undefined, {
+      isolated: true, resetsPath, sharedResetsPath: sharedPath, calibrationsPath: calPath, liveQuotaPath: livePath,
+      scanner: { scan: () => ({ conversations: [conv], health, version: 1 }) },
+    });
+    const summary = svc.getSummary({ cycle: "7d", model: "pool:gemini", nowMs });
+    expect(summary.quotaWindow?.windowStart).toBe(officialStart);
+    expect(summary.liveQuota?.["pool:gemini"]?.remainingPct).toBe(56);
+    const updatedCal = svc.getCalibrations?.()[`pool:gemini:${officialStart}`];
+    expect(updatedCal?.remainingPct).toBe(56);
+    expect(updatedCal?.externalCostUsd).toBe(495);
+    const savedResets = JSON.parse(fs.readFileSync(resetsPath, "utf8")) as Array<{ id: string }>;
+    expect(savedResets.some((r) => r.id === `auto-live:gemini:${officialStart}`)).toBe(true);
+    expect(svc.getResets?.().some((r) => r.id === "crowd:gemini:2026-12-20T23:00:06Z")).toBe(false);
+  });
+
+  it("filterContradictedSharedResets keeps fresh post-sample shared resets, local resets, and idle 100% pools", () => {
+    const nowMs = Date.parse("2026-12-22T03:08:00.000Z");
+    const sampledAt = "2026-12-22T03:00:00.000Z";
+    const resets = [
+      { id: "shared-old", timestamp: "2026-12-20T23:00:06.000Z", pool: "gemini" as const, note: "", source: "shared" as const },
+      { id: "shared-fresh", timestamp: "2026-12-22T03:05:00.000Z", pool: "gemini" as const, note: "", source: "shared" as const },
+      { id: "local-manual", timestamp: "2026-12-20T23:00:06.000Z", pool: "gemini" as const, note: "", source: "local" as const },
+    ];
+    const filtered = filterContradictedSharedResets(
+      resets,
+      { "pool:gemini": { remainingPct: 56, resetTime: "2026-12-27T00:46:14.000Z", updatedAt: sampledAt } },
+      nowMs
+    );
+    expect(filtered.map((r) => r.id)).toEqual(["shared-fresh", "local-manual"]);
+
+    const idleKept = filterContradictedSharedResets(
+      resets,
+      { "pool:gemini": { remainingPct: 100, resetTime: "2026-12-27T00:46:14.000Z", updatedAt: sampledAt } },
+      nowMs
+    );
+    expect(idleKept.map((r) => r.id)).toEqual(["shared-old", "shared-fresh", "local-manual"]);
   });
 });

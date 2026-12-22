@@ -385,10 +385,12 @@ export function createResetStore(
         if (matchingShared) {
           note = "官方重置（本机校准）";
         } else {
+          const sampledMs = Date.parse(snap.updatedAt);
           let latestActiveMs = 0;
           for (const r of merged) {
             if (r.pool !== pool && r.pool !== "all") continue;
             const t = Date.parse(r.timestamp);
+            if (r.source === "shared" && Number.isFinite(sampledMs) && t > cycleStartMs + AUTO_RESET_JITTER_MS && t <= sampledMs) continue;
             if (t <= nowMs + 60_000 && t > latestActiveMs) latestActiveMs = t;
           }
           const effectiveAnchorMs = verifiedPrevMs > latestActiveMs ? verifiedPrevMs : latestActiveMs;

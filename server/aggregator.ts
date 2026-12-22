@@ -6,18 +6,10 @@
  */
 import type {
   CallNodePoint, ConversationDetail, ConversationUsageSummary, DashboardSummaryPayload,
-  GlobalKpiTotals, LivePoolQuotaSnapshot, ModelPriceRate, ModelUsageBreakdown, QuotaCycleMode,
+  GlobalKpiTotals, LivePoolQuotaSnapshot, ModelPriceRate, ModelUsageBreakdown, QuotaCycleMode, QuotaResetEvent,
   StepUsageRecord, TelemetryFilterOptions, TelemetryProvider, UsageTimeBucket, WorkspaceUsageBreakdown,
 } from "../src/types/telemetry";
-import {
-  applyQuotaExhaustionToLiveQuota,
-  computePrevCycleComparison,
-  getLiveQuotaFileSig,
-  projectConversationSteps,
-  RAW_TTL_CACHE,
-  stripSteps,
-  toLocalBucketKeys,
-} from "./aggregatorHelpers";
+import { applyQuotaExhaustionToLiveQuota, computePrevCycleComparison, filterContradictedSharedResets, getLiveQuotaFileSig, projectConversationSteps, RAW_TTL_CACHE, stripSteps, toLocalBucketKeys } from "./aggregatorHelpers";
 import { DEFAULT_MODEL_PRICING } from "./pricing";
 import { computeQuotaCycleWindow, getStepsTimestampMs, matchesModelQuery, resolveQuotaCycleBlocks, type PoolWindowsOverride } from "./quotaCycle";
 import { createTelemetryScanner, TEMP_CHAT_WORKSPACE } from "./scanner";
@@ -104,6 +96,8 @@ export function createTelemetryService(
       : {};
     return mergeLiveQuotaSnapshots(local, serviceOpts.peerLiveQuota?.read(nowMs));
   };
+  const getEffectiveResets = (nowMs: number): QuotaResetEvent[] =>
+    resetStore ? filterContradictedSharedResets(resetStore.list(), readMergedLiveQuota(nowMs), nowMs) : [];
   const syncLiveResets = (nowMs: number, allDetails?: ConversationDetail[]): string => {
     const localSig = !isolated || serviceOpts.liveQuotaPath ? getLiveQuotaFileSig(serviceOpts.liveQuotaPath) : "";
     const peerSig = serviceOpts.peerLiveQuota?.sig() ?? "";
@@ -169,7 +163,7 @@ export function createTelemetryService(
       const modelQuery = options.model?.trim() || "";
       const peerFilter = options.peer?.trim() || "";
       const liveQuotaSig = syncLiveResets(nowMs, allDetails);
-      const registeredResets = resetStore ? resetStore.list() : [];
+      const registeredResets = getEffectiveResets(nowMs);
       const resetsSig = registeredResets.map((r) => `${r.timestamp}:${r.pool}`).join(",");
       const cacheKey = JSON.stringify([
         cycleMode, options.days ?? 0, options.workspace ?? "", modelQuery, peerFilter, q, includeArchived,
@@ -745,10 +739,11 @@ export function createTelemetryService(
       return scanner.scan(false).health;
     },
 
-    /** 职责：读取全部已登记的配额重置时间记录（同步检查 live-quota 自动落盘的新周期）。 */
+    /** 职责：读取全部已登记的配额重置时间记录（同步检查 live-quota 自动落盘的新周期并过滤被官方采样证伪的共识重置）。 */
     getResets() {
-      syncLiveResets(Date.now());
-      return resetStore ? resetStore.list() : [];
+      const nowMs = Date.now();
+      syncLiveResets(nowMs);
+      return getEffectiveResets(nowMs);
     },
 
     /** 职责：新增一条配额重置时间记录并立即失效聚合缓存。 */
