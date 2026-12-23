@@ -627,7 +627,7 @@ describe("Generic Supabase/PostgREST family cloud sync bridge", () => {
     ];
     const weekBoard = computeArenaBoard(entries, "7d", "tokens", "u2", "2026-12-07");
     expect(weekBoard.rows[0].userUid).toBe("u1");
-    expect(weekBoard.rows[0].primaryModel).toBe("Gemini 4 Neon");
+    expect(weekBoard.rows[0].primaryModel).toBe("Gemini Neon");
     expect(weekBoard.availableModels.some((m) => m.modelName === "Orchestrator")).toBe(false);
     expect(weekBoard.rows[0].primaryModelShare).toBeCloseTo(0.9, 3);
     expect(weekBoard.selfRow?.rank).toBe(2);
@@ -784,7 +784,7 @@ describe("Generic Supabase/PostgREST family cloud sync bridge", () => {
       expect(rpcPayloads[0].p_device_id).toBe("mac-office");
       expect(rpcPayloads[0].p_upsert_entry).toBe(false);
       // 校验去推理档位后缀归并后的分模型明细上报
-      expect(rpcPayloads[0].p_week_models).toEqual([{ m: "Gemini 4 Neon", t: 700_000, c: 10, n: 5, h: 0.88, tps: 69 }, { m: "Claude Opus 5.5", t: 50_000, c: 5, n: 2, h: 0.5, tps: 40 }]);
+      expect(rpcPayloads[0].p_week_models).toEqual([{ m: "Gemini Neon", t: 700_000, c: 10, n: 5, h: 0.88, tps: 69 }, { m: "Claude Opus 5.5", t: 50_000, c: 5, n: 2, h: 0.5, tps: 40 }]);
       // 本周总量 = Claude 池周期 + Gemini 池周期（各自独立窗口）
       expect([rpcPayloads[0].p_week_tokens, rpcPayloads[0].p_week_cost_usd, rpcPayloads[0].p_week_call_count]).toEqual([750_000, 15, 7]);
       expect(JSON.parse(fs.readFileSync(cfgPath, "utf8")).arenaAlias).toBe("双机侠");

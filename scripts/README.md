@@ -11,7 +11,7 @@
 - `compact-hook-config.mjs`｜上下文压缩提醒阈值解析/原子保存（环境变量 `MITOK_COMPACT_THRESHOLD_K` 读写统一校验防原值回显 > `~/.hamiji-sta/compact-hook-config.json` > 默认 400K、动态周期重置线）与原生/T3 分端防符号链接覆盖 `last-ok` 心跳工具模块
 - `compact-hook-logs.mjs`｜Antigravity 与 T3 Code 多活跃 ACP 运行日志采集与聚合模块（单实例最多并发扫描最新 8 份日志、兼容有/无引号 `failed`/`panicked` 日志格式并按报错进程最晚启动时刻判定 `needsRestart`）
 - `compact-hook-lifecycle.mjs`｜上下文压缩提醒 Hook 多端生命周期管理与健康体检（自动发现原生 `~/.gemini` 与全部活跃 T3 Code 隔离 `providers/antigravity/*/config/hooks.json`、软链保护与真实路径去重、遗留旧脚本自迁移、拒绝覆盖自定义与含 shell 串接符命令、分端心跳隔离与多日志联合体检 `--status`）
-- `family-budget-hook.mjs`｜本地家庭拼车 / 个人预算分级软提醒护栏模块（读取 `~/.config/mitok/family-budget.json`，支持 80% 周期单次预警、100% 红线冷却提醒、车主暂停提醒与重置前宽限静默）
+- `family-budget-hook.mjs`｜本地家庭拼车 / 个人预算分级软提醒护栏模块（读取 `~/.config/mitok/family-budget.json`，`warn` / `over` / `paused` 按周期每级别各最多提醒 1 次且免疫 `resetTime` 抖动，重置前宽限静默）
 - `remote-push.mjs`｜通用脱敏本机双向增量同步守护脚本（串行 `setTimeout` 轮询防重入、`POLL_MS` 有限数校验、单源去重仅推 `all`、按三池各自 `available7dCycles` 全量补齐历史窗口、上传前剔除死字段与子代理/空 `cacheTtl`、忽略 `resetsInMs` 时钟抖动防空推、视图删除字段显式置 `null`、按会话 Delta Pull 增量拉回副机账本至 `~/.hamiji-sta/peers`，并响应云端捎带的远程配额刷新指令触发本机刷新后回执）
 - `peer-push.mjs`｜副机与家庭拼车成员一键匿名接入（`npm run family:join -- --url ... --token ...`）、AntiGravity/T3/Pi/omp/OpenCode 脱敏账本真增量同步（第三方 Google AI Ultra 源严格拆源带 `kind: "pi"` 且不传 `accountKey`/`targetSourceId`/`liveQuota`）、本人预算回写/心跳与定时安装 CLI（默认 14 天窗口并按步裁剪超期旧步、参数有限数校验、配额清空增量置 `null`、保留 `PEER_TARGET_SOURCE` 等自定义键、`--no-warnings` + XML 转义 plist 与卸载轮询）
 - `claude-peer-push.mjs`｜独立 Claude 订阅 VPS（A / B 机）零依赖增量采集与上报脚本（兼容 Node 20+ 与 22，按 `mtime+size` 缓存增量扫描 `~/.claude/projects/**/*.jsonl`、去重并核算等效成本与缓存省钱、附带官方 5h+7d 限额快照脱敏 gzip 增量推送至 MiTok Cloud Run `/api/peer-ledger` 独立归入各自 `claude:<host>` 账号）

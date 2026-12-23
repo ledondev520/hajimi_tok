@@ -1,12 +1,12 @@
 /**
- * Input: Node 22 内置 crypto 模块、./peerStore.mjs 的 sanitizePeerId、./modelPools.mjs 的 matchesModelQuery、./claudePool.mjs 隔离守卫、主快照与副机/成员账本。
+ * Input: Node 22 内置 crypto 模块、./peerStore.mjs 的 sanitizePeerId、./modelPools.mjs 的 matchesModelQuery/isClaudeOnlyUsage/pickPrimaryPoolQuota、./claudePool.mjs 隔离守卫、主快照与副机/成员账本。
  * Output: 导出 generateMemberToken、sanitizeMemberId、defaultFamilyConfig、normalizeFamilyConfig、redactFamilyConfig、sanitizeMemberPeerPayload、resolvePeerMemberId、computeFamilyDashboard、buildMemberBudgetStatus 与 safeEqual/clampNum/toBjDayKey 辅助原语。
- * Pos: 家庭拼车共享配额池纯百分比平分与配置校验核心层（deploy/remote-board/familyCore.mjs），由远程与本地看板共享为唯一事实源；自动隔离独立 Claude 订阅池。
+ * Pos: 家庭拼车共享配额池纯百分比平分与配置校验核心层（deploy/remote-board/familyCore.mjs），由远程与本地看板共享为唯一事实源；自动隔离独立 Claude 订阅池并在未指定池时优先主配额池 Gemini。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import crypto from "node:crypto";
 import { isClaudeOnlyPeer, isClaudePeerAcc } from "./claudePool.mjs";
-import { matchesModelQuery } from "./modelPools.mjs";
+import { isClaudeOnlyUsage, matchesModelQuery, pickPrimaryPoolQuota } from "./modelPools.mjs";
 import { sanitizePeerId } from "./peerStore.mjs";
 
 const SEVEN_DAYS_MS = 7 * 86_400_000;
@@ -202,7 +202,7 @@ export function resolvePeerMemberId(peerId, members) {
   return best;
 }
 
-function resolveOfficialLiveQuota(snap, peerState, modelQuery, nowMs) {
+function resolveOfficialLiveQuota(snap, peerState, modelQuery, nowMs, ownerFallbackSummary = null) {
   const cutoff = nowMs - SEVEN_DAYS_MS;
   const q = String(modelQuery || "").trim().toLowerCase();
   const wantKeys = q === "pool:gemini" ? ["pool:gemini"] : q === "pool:claude" ? ["pool:claude"] : ["pool:gemini", "pool:claude"];
@@ -230,13 +230,17 @@ function resolveOfficialLiveQuota(snap, peerState, modelQuery, nowMs) {
     }
   }
 
-  const picked = Object.values(bestByPool);
-  if (picked.length === 0) return { remainingPct: null, resetTime: "", resetInHours: null };
-  picked.sort((a, b) => a.remainingPct - b.remainingPct || b.updMs - a.updMs);
-  const top = picked[0];
+  const byModel =
+    ownerFallbackSummary?.byModel ||
+    snap?.summaries?.["all|7d|"]?.byModel ||
+    snap?.summaries?.[`all|7d|${modelQuery}`]?.byModel ||
+    [];
+  const chosen = pickPrimaryPoolQuota(bestByPool, isClaudeOnlyUsage(byModel));
+  if (!chosen) return { remainingPct: null, resetTime: "", resetInHours: null, poolKey: "" };
+  const top = chosen.item;
   const resetMs = Date.parse(top.resetTime || "");
   const resetInHours = Number.isFinite(resetMs) && resetMs > nowMs ? Math.round(((resetMs - nowMs) / 3600_000) * 10) / 10 : null;
-  return { remainingPct: top.remainingPct, resetTime: top.resetTime, resetInHours };
+  return { remainingPct: top.remainingPct, resetTime: top.resetTime, resetInHours, poolKey: chosen.poolKey };
 }
 
 function resolveWindowBounds(snap, cycle, modelQuery, officialResetTime, nowMs) {
@@ -268,19 +272,27 @@ function resolveWindowBounds(snap, cycle, modelQuery, officialResetTime, nowMs) 
   return { startMs: nowMs - SEVEN_DAYS_MS, endMs: nowMs + 60_000 };
 }
 
-function resolveCalibratedCapUsd(snap, modelQuery) {
+function resolveCalibratedCapUsd(snap, modelQuery, preferredPool = "") {
   const calMap = snap?.calibrations?.all?.calibrations || {};
   const q = String(modelQuery || "").trim().toLowerCase();
+  const pref = String(preferredPool || "pool:gemini").trim().toLowerCase();
+  const matchesPoolKey = (k, p) => {
+    const lower = k.toLowerCase();
+    return lower.startsWith(`${p}|`) || lower.startsWith(`${p}:`);
+  };
   let best = null;
   for (const [k, item] of Object.entries(calMap)) {
     if (!item || typeof item !== "object") continue;
-    if (q && !k.startsWith(`${q}|`)) continue;
+    if (q && !matchesPoolKey(k, q)) continue;
     const rem = Number(item.remainingPct);
     const cost = Number(item.calibratedCostUsd);
     const atMs = Date.parse(item.calibratedAt || "") || 0;
     if (!Number.isFinite(rem) || rem < 0 || rem >= 95 || !Number.isFinite(cost) || cost <= 0) continue;
     const cap = cost / ((100 - rem) / 100);
-    if (!best || atMs > best.atMs) best = { cap: Math.round(cap * 100) / 100, atMs };
+    const rank = q ? 1 : matchesPoolKey(k, pref) ? 1 : 0;
+    if (!best || rank > best.rank || (rank === best.rank && atMs > best.atMs)) {
+      best = { cap: Math.round(cap * 100) / 100, atMs, rank };
+    }
   }
   return best ? best.cap : null;
 }
@@ -304,7 +316,7 @@ export function computeFamilyDashboard({
   const rules = safeCfg.rules || defaultFamilyConfig().rules;
   const members = Array.isArray(safeCfg.members) ? safeCfg.members : [];
   const todayKey = toBjDayKey(nowMs);
-  const official = resolveOfficialLiveQuota(snap, peerState, model, nowMs);
+  const official = resolveOfficialLiveQuota(snap, peerState, model, nowMs, ownerFallbackSummary);
   const { startMs, endMs } = resolveWindowBounds(snap, cycle, model, official.resetTime, nowMs);
 
   const memberBuckets = new Map();
@@ -455,7 +467,7 @@ export function computeFamilyDashboard({
 
   let estimatedPoolCapUsd = null;
   let capSource = "none";
-  const calCap = resolveCalibratedCapUsd(snap, model);
+  const calCap = resolveCalibratedCapUsd(snap, model, official.poolKey);
   if (calCap && calCap > 0) {
     estimatedPoolCapUsd = calCap;
     capSource = "calibrated";

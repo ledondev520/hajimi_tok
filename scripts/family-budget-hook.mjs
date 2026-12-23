@@ -1,6 +1,6 @@
 /**
  * Input: 本地 ~/.config/mitok/family-budget.json（由 peer-push 或本地单人预算控制器原子写入）与 ~/.hamiji-sta/family-hook-state.json 提醒冷却记录。
- * Output: 导出 writeFamilyBudgetSnapshot、readFamilyBudgetSnapshot 与 evaluateFamilyBudgetReminder，供 PreInvocation Hook 零侵入追加家庭拼车/个人预算软提醒。
+ * Output: 导出 writeFamilyBudgetSnapshot、readFamilyBudgetSnapshot 与 evaluateFamilyBudgetReminder，供 PreInvocation Hook 按周期每级别最多提醒一次（免疫 resetTime 抖动）。
  * Pos: 本地 Antigravity 家庭拼车与个人预算分级软提醒护栏模块（scripts/family-budget-hook.mjs）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -14,8 +14,8 @@ export const DEFAULT_FAMILY_HOOK_STATE_PATH = path.join(os.homedir(), ".hamiji-s
 export const FAMILY_BUDGET_MARKER = "[MITOK_FAMILY_BUDGET]";
 
 const BUDGET_STALE_MS = 12 * 3600_000; // 超过 12 小时未同步视为陈旧，静默放行避免误报
-const OVER_COOLDOWN_MS = 30 * 60_000; // 超红线每 30 分钟温和提醒一次，避免每轮刷屏
-const PAUSE_COOLDOWN_MS = 10 * 60_000; // 车主手动标记暂停每 10 分钟强提醒一次
+const SEVEN_DAYS_MS = 7 * 86_400_000; // 无 resetTime 或跨周期判定的 7 天周期窗
+const RESET_JITTER_MS = 12 * 3600_000; // 容忍 resetTime 秒级/时区格式微抖动，避免同周期重复触发
 
 function writeJsonAtomic(filePath, data, mode = 0o600) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
@@ -64,7 +64,7 @@ function formatResetHint(resetInHours) {
 
 /**
  * 职责：根据本地缓存的家庭车预算状态决定是否返回一条非阻断软提醒 systemMessage。
- * 规则：1) 重置前余量宽限期或正常态静默放行；2) 80% 预警每周期仅提醒 1 次；3) 100% 超额每 30 分钟提醒 1 次；4) 车主暂停每 10 分钟提醒 1 次。
+ * 规则：1) 重置前余量宽限期或正常态静默放行；2) warn / over / paused 每周期每级别各最多提醒 1 次，并容忍 resetTime 秒级/时区微抖动。
  */
 export function evaluateFamilyBudgetReminder(options = {}) {
   const nowMs = Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
@@ -83,19 +83,29 @@ export function evaluateFamilyBudgetReminder(options = {}) {
         : "";
   if (!level) return null;
 
-  const cycleKey = String(snap.resetTime || snap.updatedAt.slice(0, 10));
-  const dedupeKey = `${snap.memberId || "self"}|${cycleKey}|${level}`;
+  const resetMs = Date.parse(snap.resetTime || "");
+  const validResetMs = Number.isFinite(resetMs) && resetMs > 0 ? resetMs : 0;
+  const stateKey = `${snap.memberId || "self"}|${level}`;
+  const legacyKey = `${snap.memberId || "self"}|${String(snap.resetTime || snap.updatedAt.slice(0, 10))}|${level}`;
   const state = readHookState(statePath);
-  const lastAt = Number(state[dedupeKey] || 0);
+  const rawPrev = state[stateKey] ?? state[legacyKey];
+  const prevAt = typeof rawPrev === "number" ? rawPrev : Number(rawPrev?.at || 0);
+  const prevResetMs = typeof rawPrev === "object" && rawPrev ? Number(rawPrev.resetMs || 0) : 0;
 
-  if (level === "warn" && lastAt > 0) return null;
-  if (level === "over" && nowMs - lastAt < OVER_COOLDOWN_MS) return null;
-  if (level === "paused" && nowMs - lastAt < PAUSE_COOLDOWN_MS) return null;
+  if (prevAt > 0) {
+    const sameCycle =
+      validResetMs > 0
+        ? (prevResetMs > 0 && Math.abs(validResetMs - prevResetMs) < RESET_JITTER_MS) ||
+          prevAt >= validResetMs - SEVEN_DAYS_MS
+        : nowMs - prevAt < SEVEN_DAYS_MS;
+    if (sameCycle) return null;
+  }
 
-  const nextState = { ...state, [dedupeKey]: nowMs };
+  const nextState = { ...state, [stateKey]: { at: nowMs, ...(validResetMs > 0 ? { resetMs: validResetMs } : {}) } };
   // 清理超过 14 天的陈旧去重键，保持文件极小
-  for (const [k, ts] of Object.entries(nextState)) {
-    if (nowMs - Number(ts) > 14 * 86_400_000) delete nextState[k];
+  for (const [k, v] of Object.entries(nextState)) {
+    const ts = typeof v === "number" ? v : Number(v?.at || 0);
+    if (nowMs - ts > 14 * 86_400_000) delete nextState[k];
   }
   try {
     writeJsonAtomic(statePath, nextState, 0o600);

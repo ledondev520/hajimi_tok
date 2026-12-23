@@ -1,6 +1,6 @@
 /**
  * Input: 原始模型名称、模型 ID 与 deploy/remote-board/modelPools.mjs 单一模型池真源。
- * Output: 导出统一模型池判定（resolveModelPool / matchesModelQuery），并导出模型名归并（canonicalizeModelName）、紧凑短名、顶栏配额池快捷项生成器 buildModelShortcuts 与顶栏优先切池时的源联动函数 resolveSourceAfterModelChange。
+ * Output: 导出统一模型池判定（resolveModelPool / matchesModelQuery / isClaudeOnlyUsage / pickPrimaryPoolQuota），并导出模型名归并（canonicalizeModelName）、紧凑短名、顶栏配额池快捷项生成器 buildModelShortcuts 与顶栏优先切池时的源联动函数 resolveSourceAfterModelChange。
  * Pos: 前后端共用的模型家族与配额池适配层（src/lib/models.ts），复用 deploy/remote-board/modelPools.mjs 消除本地与云端漂移风险。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -8,10 +8,12 @@
 import {
   resolveModelPool,
   matchesModelQuery,
+  isClaudeOnlyUsage,
+  pickPrimaryPoolQuota,
   type ModelPoolKind,
 } from "../../deploy/remote-board/modelPools.mjs";
 
-export { resolveModelPool, matchesModelQuery, type ModelPoolKind };
+export { resolveModelPool, matchesModelQuery, isClaudeOnlyUsage, pickPrimaryPoolQuota, type ModelPoolKind };
 
 /** 顶栏配额池快捷切换项结构 */
 export interface ModelShortcutItem {

@@ -20,6 +20,7 @@
 - `perfAndFeatures.test.ts`｜远程静态资源 brotli/gzip 压缩与 `HEAD`、GCS `ifGenerationNotMatch` 304 轻校验、`POST /api/push` 热视图预热后首个 `GET /api/summary` 直命中 200+ETag 与 `If-None-Match` 304、首屏秒开快照无损 ETag 持久化与早启动 fetch 一次性复用、本地 `/api/summary` SWR 与写失效、副机 `.json.gz` 压缩存储与同步状态、周期环比、配额燃尽预测、可选低配额预警冷却、CSV/JSON 导出及 `TelemetryAdapter` 注册表回归测试
 - `historyPerf.test.ts`｜按池全量历史周期推送提取、单视图独立指纹防 60s delta 误杀缓存与 304 复用、严格 `nodeLimit` 裁剪、出网与推送死字段瘦身、`/api/family` ETag/304、副机步时间戳 WeakMap 预索引 O(1) 剪枝、本机与远端单副机独立视角过滤（`?peer=`），以及前端环回源判定、CacheStorage 持久历史缓存与下拉预热在途合并回归测试
 - `familyPool.test.ts`｜家庭拼车纯 7d 总池百分比平分、校准黑洞反推、重置前余量宽限期、远程看板成员令牌越权拦截与强制匿名、Token 轮换及本地 PreInvocation 百分比提醒去重集成测试
+- `familyPoolQuota.test.ts`｜家庭车 Hook 按周期每级别单次提醒（`resetTime` 抖动/缺失免疫、旧键兼容、跨周期重置）与主配额池优先 Gemini / 纯 Claude 回退及校准键 `:`/`|` 兼容回归单测
 - `fastBoot.test.ts`｜远程看板轻量高速首屏（剥离同源 `crossorigin` 消除 Safari 双 TLS 握手、保持外链 CSS 不膨胀 HTML、轻量 Brotli `GET /`、单源 ETag 规范去重、远程 `GET /api/calibrations` 实时 `liveQuota` 叠加、本地 aggregator 自动刷盘更新周校准与早启动 fetch 不匹配自动中止）回归测试
 - `incrementalScan.test.ts`｜`transcript.jsonl` 增量尾部/半行/截断解析、SQLite `gen_metadata` 主键尾部增量扫描、主/Pi 扫描器闭包态磁盘种子防重复同步 `gzipSync`、`conversation_summaries.db` 瞬态失败保缓存防雪崩、`getConversationDetail` 15s~45s 后台异步刷新、`GET /api/sources?lite=1` 与根静态 PNG `ETag`/304 缓存回归测试
 - `resetCrowdSync.test.ts`｜本机官方 `live-quota` 锚点优先覆盖 18h 公共偏移、过滤被未过期官方采样证伪的超窗共识重置（保留采样后新共识/本地手动/100% 满血）、跨端自然到期漂移 >1h 自动补齐官方锚点（保持单机 3s 抖动不落盘且不上报提前重置）、远端/共建重置表 12h 择早归并、Supabase 全网共建重置日历匿名拉取与已登录脱敏上报，以及重置类型二分类（自然重置 / 提前重置）与四态元数据单测

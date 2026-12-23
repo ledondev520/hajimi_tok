@@ -1,6 +1,6 @@
 /**
  * Input: node:crypto、node:fs、node:os、node:path、node:http、../src/types/telemetry 与标准 Supabase/PostgREST HTTP 接口。
- * Output: 导出 createSupabaseFamilyBridge，提供标准 GoTrue OAuth/邮箱登录、Token 自动续期、安全 RPC 建组/凭邀请码入组/换码/车主停手、本机脱敏用量定时上报及 7d 纯总池百分比平分视图。
+ * Output: 导出 createSupabaseFamilyBridge，提供标准 GoTrue OAuth/邮箱登录、Token 自动续期、安全 RPC 建组/凭邀请码入组/换码/车主停手、本机脱敏用量定时上报（优先主配额池 Gemini，仅纯 Claude 账号回退）及 7d 纯总池百分比平分视图。
  * Pos: 零依赖通用 Supabase/PostgREST 家庭拼车云同步引擎（server/supabaseFamily.ts），可直连公域 Supabase 或任意兼容 BaaS 实例。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -10,7 +10,7 @@ import type http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import type { FamilyCloudState, FamilyDashboardPayload, FamilyMemberAction, FamilyMemberSummary, ModelUsageBreakdown, QuotaCycleMode, TelemetryProvider } from "../src/types/telemetry";
-import { canonicalizeModelName, resolveModelPool } from "../src/lib/models";
+import { canonicalizeModelName, isClaudeOnlyUsage, pickPrimaryPoolQuota, resolveModelPool } from "../src/lib/models";
 
 export interface SupabaseFamilyLocalConfig {
   url: string;
@@ -190,28 +190,31 @@ export function createSupabaseFamilyBridge(
 
   async function syncSelfUsage(cfg: SupabaseFamilyLocalConfig, groupId: string, force = false): Promise<void> {
     if (!cfg.userUid || (!force && Date.now() - lastSyncedAtMs < SYNC_THROTTLE_MS)) return;
-    const selectedIds = getFamilySourceIds(cfg);
-    const targetKey = selectedIds.length ? selectedIds.join(",") : "all";
-    const queryIds = selectedIds.length ? selectedIds : ["all"];
+    const selectedIds = getFamilySourceIds(cfg), queryIds = selectedIds.length ? selectedIds : ["all"];
     let costSum = 0, todaySum = 0, tokSum = 0, callSum = 0, hitWeighted = 0;
-    const highCtxIds = new Set<string>();
-    const lqEntries: Array<{ remainingPct: number; resetTime?: string }> = [];
+    const highCtxIds = new Set<string>(), allModels: ModelUsageBreakdown[] = [];
+    const lqByPool: Record<string, { remainingPct: number; resetTime?: string; updMs: number }> = {};
     for (let i = 0; i < queryIds.length; i++) {
       const s = provider.getSummary({ source: queryIds[i], cycle: "7d" as QuotaCycleMode, nodeLimit: 0 });
       const tok = Number(s.totals.totalTokens) || 0;
       costSum += Number(s.totals.estimatedCostUsd) || 0; todaySum += Number(s.totals.todayEstimatedCostUsd) || 0;
       tokSum += tok; callSum += Number(s.totals.callCount) || 0;
       hitWeighted += Math.max(0, Math.min(1, Number(s.totals.cacheHitRate) || 0)) * tok;
+      if (s.byModel?.length) allModels.push(...s.byModel);
       for (const c of s.conversations || []) if ((Number(c.peakContextUsed) || 0) >= HIGH_CONTEXT_THRESHOLD) highCtxIds.add(c.conversationId || `${i}:${highCtxIds.size}`);
-      for (const q of Object.values(s.liveQuota || {})) if (q && Number.isFinite(q.remainingPct)) lqEntries.push(q);
+      for (const [pk, q] of Object.entries(s.liveQuota || {})) {
+        if (!q || !Number.isFinite(q.remainingPct)) continue;
+        const updMs = Date.parse(q.updatedAt || "") || 0, prev = lqByPool[pk];
+        if (!prev || updMs > prev.updMs || (updMs === prev.updMs && q.remainingPct < prev.remainingPct)) lqByPool[pk] = { remainingPct: q.remainingPct, resetTime: q.resetTime, updMs };
+      }
     }
-    lqEntries.sort((a, b) => a.remainingPct - b.remainingPct);
-    const live = lqEntries[0];
-    // 无 agy 实时快照时，兜底读取所选源近 7 天内手工校准的剩余百分比，让全车自动推演总池额度
-    const calEntries = !live ? queryIds.flatMap((src) => Object.values(provider.getCalibrations?.(src === "all" ? undefined : src) || {}))
-      .filter((c) => c && Number.isFinite(c.remainingPct) && Date.now() - Date.parse(c.calibratedAt || "") < 7 * 86_400_000)
-      .sort((a, b) => Date.parse(b.calibratedAt || "") - Date.parse(a.calibratedAt || "")) : [];
-    const livePct = live ? Math.round(live.remainingPct * 10) / 10 : calEntries[0] ? Math.round(calEntries[0].remainingPct * 10) / 10 : null;
+    const claudeOnly = isClaudeOnlyUsage(allModels), live = pickPrimaryPoolQuota(lqByPool, claudeOnly)?.item;
+    // 无 agy 实时快照时，兜底读取所选源近 7 天内手工校准的剩余百分比（优先当前活跃池），让全车自动推演总池额度
+    const calPref = claudeOnly ? "pool:claude" : "pool:gemini";
+    const calEntries = !live ? queryIds.flatMap((src) => Object.entries(provider.getCalibrations?.(src === "all" ? undefined : src) || {}))
+      .filter(([, c]) => c && Number.isFinite(c.remainingPct) && Date.now() - Date.parse(c.calibratedAt || "") < 7 * 86_400_000)
+      .sort(([ka, a], [kb, b]) => Number(kb.toLowerCase().startsWith(calPref)) - Number(ka.toLowerCase().startsWith(calPref)) || Date.parse(b.calibratedAt || "") - Date.parse(a.calibratedAt || "")) : [];
+    const livePct = live ? Math.round(live.remainingPct * 10) / 10 : calEntries[0] ? Math.round(calEntries[0][1].remainingPct * 10) / 10 : null;
     const row = {
       group_id: groupId, user_uid: cfg.userUid, device_id: cfg.deviceId || sanitizeDeviceId(), cycle_key: "7d", pool_key: "all",
       cost_usd: Math.round(costSum * 10000) / 10000, today_cost_usd: Math.round(todaySum * 10000) / 10000,
@@ -219,7 +222,7 @@ export function createSupabaseFamilyBridge(
       cache_hit_rate: Math.round((tokSum > 0 ? hitWeighted / tokSum : 0) * 10000) / 10000, high_context_calls: highCtxIds.size,
       official_remaining_pct: livePct, official_reset_time: live?.resetTime || null, synced_at: new Date().toISOString(),
     };
-    const sig = `${groupId}|${targetKey}|${row.cost_usd}|${row.today_cost_usd}|${row.total_tokens}|${row.call_count}|${row.cache_hit_rate}|${row.high_context_calls}|${row.official_remaining_pct}|${row.official_reset_time}`;
+    const sig = `${groupId}|${queryIds.join(",")}|${row.cost_usd}|${row.today_cost_usd}|${row.total_tokens}|${row.call_count}|${row.cache_hit_rate}|${row.high_context_calls}|${row.official_remaining_pct}|${row.official_reset_time}`;
     if (!force && sig === lastUsageSig) { lastSyncedAtMs = Date.now(); return; }
     const r = await pgFetch(cfg, "mitok_family_usage?on_conflict=group_id,user_uid,device_id,cycle_key,pool_key", {
       method: "POST", prefer: "resolution=merge-duplicates,return=minimal", body: row,
@@ -426,10 +429,7 @@ export function createSupabaseFamilyBridge(
       return { active: false, cloud: buildCloudMeta(cfg, { groups: groupRefs }) };
     }
     lastEmptyGroupsAt = 0;
-    if (cfg.activeGroupId !== activeGroup.id) {
-      cfg.activeGroupId = activeGroup.id;
-      saveCfg(cfg);
-    }
+    if (cfg.activeGroupId !== activeGroup.id) { cfg.activeGroupId = activeGroup.id; saveCfg(cfg); }
 
     await syncSelfUsage(cfg, activeGroup.id, Boolean(opts.forceSync));
 
