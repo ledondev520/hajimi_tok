@@ -40,6 +40,7 @@ import {
   hashAccountEmail, readPeerLifetimeExtraTokens, readPeerLiveQuotaSnapshots, readPeerSyncStatuses, resolvePeersDir, type PeerAccountMatch,
 } from "./peerLedger";
 import { computePerPoolQuotaRanges } from "./quotaCycle";
+import { syncNativeAccountTimeline } from "./nativeAccountTimeline";
 import { resolveSharedResetsPath } from "./resetStore";
 import { openSqliteSafe } from "./scanner";
 import { createT3ThreadIndex } from "./t3Threads";
@@ -76,19 +77,16 @@ export function createMultiSourceTelemetryService(
   options: MultiSourceServiceOptions = {}
 ): TelemetryProvider {
   const pricing = customRates && customRates.length > 0 ? customRates : DEFAULT_MODEL_PRICING;
-  const discovered =
-    options.sources && options.sources.length > 0
-      ? options.sources
-      : discoverLocalDataSources({
-          customDataDir,
-          homeDir: options.homeDir,
-          t3UserdataDir: options.t3UserdataDir || undefined,
-          stateRootDir: options.stateRootDir,
-          piSessionsDir: options.piSessionsDir,
-          ompSessionsDir: options.ompSessionsDir,
-          opencodeDbPath: options.opencodeDbPath,
-        });
-
+  const discoverOpts: DiscoverSourcesOptions = {
+    customDataDir,
+    homeDir: options.homeDir,
+    t3UserdataDir: options.t3UserdataDir || undefined,
+    stateRootDir: options.stateRootDir,
+    piSessionsDir: options.piSessionsDir,
+    ompSessionsDir: options.ompSessionsDir,
+    opencodeDbPath: options.opencodeDbPath,
+    appStoragePath: options.appStoragePath,
+  };
   const isolatedState = Boolean(options.isolated);
   const resolvedStateRoot =
     options.stateRootDir ||
@@ -103,10 +101,82 @@ export function createMultiSourceTelemetryService(
     options.t3UserdataDir !== undefined ? options.t3UserdataDir : options.isolated ? null : undefined;
   const sharedT3ThreadIndex =
     t3DirForScanner === null ? undefined : createT3ThreadIndex(openSqliteSafe, t3DirForScanner);
-
   const sharedResetsPath =
     options.sharedResetsPath ?? (!isolatedState ? (resolveSharedResetsPath() ?? undefined) : undefined);
+  const innerCtx = { isolatedState, resolvedStateRoot, scanCacheRootDir, peersDir, t3DirForScanner, sharedT3ThreadIndex, sharedResetsPath };
+  const initialDiscovered =
+    options.sources && options.sources.length > 0 ? options.sources : discoverLocalDataSources(discoverOpts);
+  let activeProvider = buildMultiSourceProvider(initialDiscovered, customDataDir, pricing, options, innerCtx);
+  if (options.sources || customDataDir || isolatedState || Boolean(process.env.AGY_DATA_DIR?.trim())) {
+    return activeProvider;
+  }
+  let currentSig = buildNativeTimelineSig(initialDiscovered);
+  let currentEmailsKey = initialDiscovered.filter((s) => s.nativeSliceEmail || s.kind === "native").map((s) => s.nativeSliceEmail ?? s.accountEmail ?? "").filter(Boolean).sort().join(",");
+  let currentSwLen = initialDiscovered.find((s) => s.nativeTimelineSwitches?.length)?.nativeTimelineSwitches?.length ?? 0;
+  let currentSwAt = initialDiscovered.find((s) => s.nativeTimelineSwitches?.length)?.nativeTimelineSwitches?.slice(-1)[0]?.at ?? "";
+  let lastCheckMs = Date.now();
+  const maybeRebind = (force = false): TelemetryProvider => {
+    const now = Date.now();
+    if (!force && now - lastCheckMs < 5_000) return activeProvider;
+    lastCheckMs = now;
+    const synced = syncNativeAccountTimeline({ stateRoot: resolvedStateRoot, homeDir: options.homeDir, appStoragePath: options.appStoragePath });
+    const nextEmailsKey = synced.distinctEmails.join(",");
+    const nextSwLen = synced.timeline.switches.length;
+    const nextSwAt = synced.timeline.switches[nextSwLen - 1]?.at ?? "";
+    if (nextEmailsKey === currentEmailsKey && nextSwLen === currentSwLen && nextSwAt === currentSwAt) return activeProvider;
+    const nextDiscovered = discoverLocalDataSources(discoverOpts);
+    const nextSig = buildNativeTimelineSig(nextDiscovered);
+    currentEmailsKey = nextEmailsKey; currentSwLen = nextSwLen; currentSwAt = nextSwAt;
+    if (nextSig !== currentSig) {
+      currentSig = nextSig;
+      activeProvider = buildMultiSourceProvider(nextDiscovered, customDataDir, pricing, options, innerCtx);
+    }
+    return activeProvider;
+  };
+  return {
+    getSourceMetas: () => maybeRebind().getSourceMetas?.() ?? [],
+    getSources: () => maybeRebind().getSources?.() ?? [],
+    getSummary: (filterOpts) => maybeRebind(Boolean(filterOpts?.forceRefresh)).getSummary(filterOpts),
+    getConversationDetail: (id, source, includeGroup) => maybeRebind().getConversationDetail(id, source, includeGroup),
+    getHealth: (source) => maybeRebind().getHealth(source),
+    getResets: (source) => maybeRebind().getResets?.(source) ?? [],
+    addReset: (input, source) => maybeRebind().addReset!(input, source),
+    deleteReset: (id, source) => maybeRebind().deleteReset!(id, source),
+    getCalibrations: (source) => maybeRebind().getCalibrations?.(source) ?? {},
+    getCalibrationsState: (source) => maybeRebind().getCalibrationsState?.(source) ?? { ok: true, calibrations: {}, initialized: false },
+    isCalibrationsInitialized: (source) => maybeRebind().isCalibrationsInitialized?.(source) ?? false,
+    setCalibration: (k, v, opts, sourceId) => maybeRebind().setCalibration!(k, v, opts, sourceId),
+    migrateCalibrationsBatch: (m, sourceId) => maybeRebind().migrateCalibrationsBatch!(m, sourceId),
+    deleteCalibration: (k, d, sourceId) => maybeRebind().deleteCalibration!(k, d, sourceId),
+  };
+}
 
+function buildNativeTimelineSig(sources: DiscoveredDataSource[]): string {
+  const split = sources
+    .filter((s) => s.nativeSliceEmail || s.kind === "native")
+    .map((s) => `${s.id}:${s.nativeSliceEmail ?? s.accountEmail ?? ""}`)
+    .sort()
+    .join(",");
+  const sw = sources.find((s) => s.nativeTimelineSwitches?.length)?.nativeTimelineSwitches ?? [];
+  return `${split}|${sw.length}|${sw[sw.length - 1]?.at ?? ""}`;
+}
+
+function buildMultiSourceProvider(
+  discovered: DiscoveredDataSource[],
+  customDataDir: string | undefined,
+  pricing: ModelPriceRate[],
+  options: MultiSourceServiceOptions,
+  ctx: {
+    isolatedState: boolean;
+    resolvedStateRoot: string;
+    scanCacheRootDir: string | null;
+    peersDir: string | null;
+    t3DirForScanner: string | null | undefined;
+    sharedT3ThreadIndex: ReturnType<typeof createT3ThreadIndex> | undefined;
+    sharedResetsPath: string | undefined;
+  }
+): TelemetryProvider {
+  const { isolatedState, resolvedStateRoot, scanCacheRootDir, peersDir, t3DirForScanner, sharedT3ThreadIndex, sharedResetsPath } = ctx;
   const makePeerLiveQuota = (match: PeerAccountMatch | null): TelemetryServiceOptions["peerLiveQuota"] =>
     peersDir && match
       ? { sig: () => getPeerFilesSignature(peersDir), read: (ms: number) => readPeerLiveQuotaSnapshots(peersDir, match, ms) }
@@ -270,6 +340,15 @@ export function createMultiSourceTelemetryService(
       primaryOwnerByAccountKey.set(acctKey, meta.id);
     }
   }
+  const sliceMeta = discovered.find((m) => m.nativeSliceEmail && m.nativeTimelineSwitches && m.nativeTimelineSwitches.length > 1);
+  const sharedNativeDirs = sliceMeta
+    ? sliceMeta.nativeExtraDirs?.length
+      ? sliceMeta.nativeExtraDirs
+      : [sliceMeta.dataDir, ...(sliceMeta.extraDataDirs ?? [])]
+    : [];
+  const sharedNativeScanner = sharedNativeDirs.length > 0
+    ? createAccountDirScanner(sharedNativeDirs, pricing, t3DirForScanner, sharedT3ThreadIndex, scanCacheRootDir)
+    : null;
   const entries: SourceEntry[] = discovered.map((meta) => {
     if (meta.stateDir && !isolatedState && meta.legacyStateDir) {
       for (const f of ["resets.json", "calibrations.json", "live-quota.json"]) {
@@ -284,7 +363,7 @@ export function createMultiSourceTelemetryService(
       : (peersDir ? { accountKey: isPrimaryOwner ? acctKey : "", sourceId: meta.id, excludePi: true } : null);
     const peerScanner = peersDir && peerMatch ? createPeerLedgerScanner(peersDir, peerMatch) : null;
     const peerLiveQuota = isPi ? undefined : makePeerLiveQuota(peerMatch);
-    const rawScanner = createSourceScanner(meta, pricing, t3DirForScanner, sharedT3ThreadIndex, scanCacheRootDir, peerScanner);
+    const rawScanner = createSourceScanner(meta, pricing, t3DirForScanner, sharedT3ThreadIndex, scanCacheRootDir, peerScanner, sharedNativeScanner);
     const taggedScanner = createTaggedScanner(rawScanner, meta);
     const resolvedLiveQuotaPath = isPi
       ? undefined
@@ -342,8 +421,17 @@ export function createMultiSourceTelemetryService(
       const hit = entryById.get(trimmed);
       if (hit) return hit;
     }
-    // 无参重置/校准绝不落到 Pi 源：优先 native，其次首个非 Pi 源
-    return entryById.get("native") ?? entries.find((e) => e.meta.kind !== "pi") ?? entries[0];
+    // 无参重置/校准绝不落到 Pi 源：优先 native，其次最新切号原生账号，再其次首个非 Pi 源
+    const nativeHit = entryById.get("native");
+    if (nativeHit) return nativeHit;
+    const sw = entries.find((e) => e.meta.nativeTimelineSwitches?.length)?.meta.nativeTimelineSwitches;
+    const latestEmail = sw && sw.length > 0 ? sw[sw.length - 1].email : "";
+    if (latestEmail) {
+      const activeNative = entries.find((e) => e.meta.kind === "native" && e.meta.nativeSliceEmail === latestEmail)
+        ?? entries.find((e) => e.meta.kind !== "pi" && e.meta.accountEmail === latestEmail);
+      if (activeNative) return activeNative;
+    }
+    return entries.find((e) => e.meta.kind !== "pi") ?? entries[0];
   };
 
   // 多源组合响应缓存：数据版本、重置/校准代际与 live-quota 文件指纹均未变时直接复用同一对象引用（让 HTTP 层 ETag/gzip 零序列化命中）

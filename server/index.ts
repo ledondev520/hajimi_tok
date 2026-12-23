@@ -447,17 +447,15 @@ export function resolveAgyQuotaSyncTargets(
         (Boolean(wantedQuotaPath) && canonicalPath(t.liveQuotaPath) === wantedQuotaPath)
     );
     if (direct.length > 0) return direct;
+    const nativeTarget = targets.find((t) => !t.sourceId);
+    if (matchedSource?.kind === "native" && matchedSource.id.startsWith("native:") && matchedSource.accountEmail && matchedSource.stateDir && nativeTarget) {
+      return [{ ...nativeTarget, sourceId: matchedSource.id, mirrorOnEmailMatch: { accountEmail: matchedSource.accountEmail, liveQuotaPath: path.join(matchedSource.stateDir, "live-quota.json") } }];
+    }
     // 破局：T3 账号尚未建立 root live-quota 绑定且原生 agy 邮箱未知或同号时，先探测原生并在邮箱严格匹配后镜像
     if (matchedSource?.kind === "t3" && matchedSource.accountEmail) {
-      const nativeTarget = targets.find((t) => !t.sourceId);
       const knownNativeEmail = readLiveQuotaEmailFast(rootLiveQuotaPath) || detectAccountEmailFromLogs([nativeCliDir]);
       if (nativeTarget && (!knownNativeEmail || knownNativeEmail === matchedSource.accountEmail)) {
-        return [{
-          ...nativeTarget,
-          ...(matchedSource.stateDir
-            ? { mirrorOnEmailMatch: { accountEmail: matchedSource.accountEmail, liveQuotaPath: path.join(matchedSource.stateDir, "live-quota.json") } }
-            : {}),
-        }];
+        return [{ ...nativeTarget, ...(matchedSource.stateDir ? { mirrorOnEmailMatch: { accountEmail: matchedSource.accountEmail, liveQuotaPath: path.join(matchedSource.stateDir, "live-quota.json") } } : {}) }];
       }
     }
     return [];

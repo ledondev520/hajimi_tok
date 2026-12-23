@@ -5,7 +5,8 @@
 - `dev.mjs`｜开发期并行拉起后端 API（`:4318`）与 Vite 热更新（`:5173`）
 - `service.mjs`｜macOS `launchd` 常驻服务管理（`install / restart / stop / status`，优先运行预编译 `build/server.mjs` 并自动迁移旧 `tsx` plist，含 PATH/HOME 与守护策略退订开关持久写入 plist 及可选 `statusLine` / 原生与 T3 Code 400K 压缩 Hook 注册）
 - `update.mjs`｜手动与常驻后台共用自更新脚本（进程锁、干净工作区校验、`git fetch` + `pull --ff-only`、`.git/mitok-last-build-head` 陈旧构建兜底补编、按需 `npm ci` + `build` 失败自动回滚 `reset --hard` 与依赖、XML 反转义 plist 识别、重启常驻与可选仓库外 `~/.config/mitok/post-update.sh` 远程同步钩子）
-- `statusline-bridge.mjs`｜可选 `agy` CLI 官方 `statusLine` 配额桥接（支持 `--install` 无侵入升级旧 Node 路径并拒绝覆盖自定义包装命令，及 `--login` 多账号隔离周剩同步与退出码校验）
+- `statusline-bridge.mjs`｜可选 `agy` CLI 官方 `statusLine` 配额桥接（支持 `--install` 无侵入升级旧 Node 路径并拒绝覆盖自定义包装命令、`--login` 多账号隔离周剩同步与退出码校验，以及根 `live-quota.json` 换号前旧号归档与新号镜像）
+- `native-account-probe.mjs`｜零依赖纯 Node 22 原生 Antigravity 账号切号嗅探与快照归档辅助（读取 `app_storage.json` 与 `cli-*.log`、原子写入 `native-account-timeline.json`、供压缩 Hook 与 `statusLine` 桥接即时落盘）
 - `compact-reminder-hook.mjs`｜Antigravity 与 T3 Code 全局上下文 `/compact`（默认 400K，支持 150K~480K 可配置与动态周期回落重置）与家庭拼车预算联合轻量软提醒 Hook 运行时入口（`PreInvocation` + `Stop` 单次兜底、分端 `last-ok` 心跳写入、`--set-threshold <K>`，并重导出多端生命周期与健康体检接口）
 - `compact-hook-config.mjs`｜上下文压缩提醒阈值解析/原子保存（环境变量 `MITOK_COMPACT_THRESHOLD_K` 读写统一校验防原值回显 > `~/.hamiji-sta/compact-hook-config.json` > 默认 400K、动态周期重置线）与原生/T3 分端防符号链接覆盖 `last-ok` 心跳工具模块
 - `compact-hook-logs.mjs`｜Antigravity 与 T3 Code 多活跃 ACP 运行日志采集与聚合模块（单实例最多并发扫描最新 8 份日志、兼容有/无引号 `failed`/`panicked` 日志格式并按报错进程最晚启动时刻判定 `needsRestart`）

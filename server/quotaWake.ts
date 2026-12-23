@@ -10,6 +10,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { LiveQuotaRefreshOutcome } from "./app";
+import { archiveAndMirrorRootLiveQuota } from "./nativeAccountTimeline";
 import { detectAccountEmailFromLogs } from "./sources";
 
 const SIMPLE_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -165,6 +166,9 @@ export function writeLiveQuotaFileAtomic(
   const tmp = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString("hex")}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(doc, null, 2), "utf8");
   fs.renameSync(tmp, filePath);
+  try {
+    archiveAndMirrorRootLiveQuota(filePath, prevEmail, prevPools, doc);
+  } catch { /* ignore */ }
 }
 
 const OWNED_SL_KEYS = new Set(["type", "command", "enabled", "stack_with_default"]);
@@ -250,7 +254,12 @@ export async function executeAgyQuotaTarget(
           writeLiveQuotaFileAtomic(target.mirrorOnEmailMatch.liveQuotaPath, pools, logEmail);
           return { ok: true };
         }
-        return { ok: false, error: "当前 agy 登录账号与该 T3 账号不一致，请运行 npm run statusline:login" };
+        return {
+          ok: false,
+          error: target.sourceId?.startsWith("native:")
+            ? "当前原生 agy 登录账号与该账号不一致，切回该账号后再点刷新即可更新"
+            : "当前 agy 登录账号与该 T3 账号不一致，请运行 npm run statusline:login",
+        };
       }
       return { ok: true };
     }
@@ -288,7 +297,12 @@ export async function executeAgyQuotaTarget(
             return { ok: true };
           }
         } catch { /* 邮箱无法核验时拒绝镜像防串号 */ }
-        return { ok: false, error: "当前 agy 登录账号与该 T3 账号不一致，请运行 npm run statusline:login" };
+        return {
+          ok: false,
+          error: target.sourceId?.startsWith("native:")
+            ? "当前原生 agy 登录账号与该账号不一致，切回该账号后再点刷新即可更新"
+            : "当前 agy 登录账号与该 T3 账号不一致，请运行 npm run statusline:login",
+        };
       }
       return { ok: true };
     }

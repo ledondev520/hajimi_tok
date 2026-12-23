@@ -14,6 +14,7 @@ import zlib from "node:zlib";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { DEFAULT_MODEL_PRICING } from "../server/pricing";
 import { hashAccountEmail, sanitizeConversationForPeer, sanitizePeerId } from "../server/peerLedger";
+import { filterConversationsByNativeAccount } from "../server/nativeAccountTimeline";
 import { readLiveQuotaSnapshots } from "../server/resetStore";
 import { createPiTelemetryScanner } from "../server/piScanner";
 import { createOpenCodeTelemetryScanner, OPENCODE_GOOGLE_AI_PLAN_SOURCE_ID } from "../server/opencodeScanner";
@@ -108,17 +109,19 @@ export function buildPeerLedgerPayload(cfg, discoverOpts = {}) {
     piSessionsDir: discoverOpts.piSessionsDir,
     ompSessionsDir: discoverOpts.ompSessionsDir,
     opencodeDbPath: discoverOpts.opencodeDbPath,
+    appStoragePath: discoverOpts.appStoragePath,
   };
   const sources = discoverLocalDataSources(discoverArgs);
   const disabledDirs = discoverDisabledLocalDataDirs(discoverArgs);
   const sharedT3 = createT3ThreadIndex(openSqliteSafe, discoverOpts.t3UserdataDir);
+  const dirScannerCache = new Map();
   const accounts = [];
   const allActiveConvIds = new Set();
 
   for (const src of sources) {
     const isPi = src.kind === "pi";
     const dirs = [...new Set([src.dataDir, ...(src.extraDataDirs ?? [])].filter(Boolean))];
-    const byConvId = new Map();
+    let byConvId = new Map();
     if (isPi) {
       const scanner =
         src.id === OPENCODE_GOOGLE_AI_PLAN_SOURCE_ID
@@ -135,14 +138,39 @@ export function buildPeerLedgerPayload(cfg, discoverOpts = {}) {
       }
     } else {
       for (const dir of dirs) {
-        const cachePath = resolveScanCachePath(stateRoot, dir);
-        const scanner = createTelemetryScanner(dir, DEFAULT_MODEL_PRICING, undefined, sharedT3, cachePath);
+        let scanner = dirScannerCache.get(dir);
+        if (!scanner) {
+          const cachePath = resolveScanCachePath(stateRoot, dir);
+          scanner = createTelemetryScanner(dir, DEFAULT_MODEL_PRICING, undefined, sharedT3, cachePath);
+          dirScannerCache.set(dir, scanner);
+        }
         const snap = scanner.scan(false);
         for (const c of snap.conversations) {
           const prev = byConvId.get(c.conversationId);
           if (!prev || c.steps.length > prev.steps.length || c.totalTokens > prev.totalTokens) {
             byConvId.set(c.conversationId, c);
           }
+        }
+      }
+      if (src.kind === "native" && src.nativeSliceEmail && Array.isArray(src.nativeTimelineSwitches) && src.nativeTimelineSwitches.length > 1) {
+        const sliced = filterConversationsByNativeAccount([...byConvId.values()], src.nativeTimelineSwitches, src.nativeSliceEmail);
+        byConvId = new Map(sliced.map((c) => [c.conversationId, c]));
+      } else if (src.kind === "t3" && Array.isArray(src.nativeExtraDirs) && src.nativeExtraDirs.length > 0 && src.nativeSliceEmail && Array.isArray(src.nativeTimelineSwitches) && src.nativeTimelineSwitches.length > 1) {
+        const nativeConvs = new Map();
+        for (const dir of [...new Set(src.nativeExtraDirs.filter(Boolean))]) {
+          let scanner = dirScannerCache.get(dir);
+          if (!scanner) {
+            scanner = createTelemetryScanner(dir, DEFAULT_MODEL_PRICING, undefined, sharedT3, resolveScanCachePath(stateRoot, dir));
+            dirScannerCache.set(dir, scanner);
+          }
+          for (const c of scanner.scan(false).conversations) {
+            const prev = nativeConvs.get(c.conversationId);
+            if (!prev || c.steps.length > prev.steps.length || c.totalTokens > prev.totalTokens) nativeConvs.set(c.conversationId, c);
+          }
+        }
+        for (const c of filterConversationsByNativeAccount([...nativeConvs.values()], src.nativeTimelineSwitches, src.nativeSliceEmail)) {
+          const prev = byConvId.get(c.conversationId);
+          if (!prev || c.steps.length > prev.steps.length || c.totalTokens > prev.totalTokens) byConvId.set(c.conversationId, c);
         }
       }
     }

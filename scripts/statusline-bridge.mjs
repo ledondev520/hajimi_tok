@@ -10,6 +10,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { archiveAndMirrorNativeLiveQuota } from "./native-account-probe.mjs";
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const AGY_CLI_DIR = path.join(os.homedir(), ".gemini", "antigravity-cli");
@@ -369,6 +370,9 @@ export function mergeLiveQuotaFile(filePath, incomingPools, accountEmail = "") {
       pools: merged,
     };
     writeJsonAtomic(filePath, doc);
+    try {
+      archiveAndMirrorNativeLiveQuota(filePath, prevEmail, prevPools, doc);
+    } catch { /* ignore */ }
     return doc;
   });
 }

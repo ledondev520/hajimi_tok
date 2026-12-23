@@ -19,6 +19,16 @@ import {
   resolveDefaultPiSessionsDir,
 } from "./piScanner";
 import {
+  formatNativeSplitLabel,
+  mirrorRootLiveQuotaToSplitAccountIfNewer,
+  nativeAccountSourceId,
+  nativeAccountStateDir,
+  readAppStorageAccountInfo,
+  resolveAntigravityAppStoragePath,
+  syncNativeAccountTimeline,
+  type NativeAccountSwitch,
+} from "./nativeAccountTimeline";
+import {
   OPENCODE_GOOGLE_AI_PLAN_LABEL,
   OPENCODE_GOOGLE_AI_PLAN_SOURCE_ID,
   hasOpenCodeGoogleAiPlanSessions,
@@ -38,6 +48,9 @@ export interface DiscoveredDataSource {
   liveQuotaPath?: string; // 明确绑定的官方 live-quota.json 路径（仅绑给与 agy 钥匙串同账号的源，绝不串号）
   accountEmail?: string; // 本机归并与本地看板展示用的小写账号邮箱（推送远端镜像与跨机账本前自动剥离）
   mergedKinds?: DataSourceKind[]; // 归并包含的客户端类型列表（如 ["t3", "native"]）
+  nativeSliceEmail?: string; // 原生多账号切号分账模式下该源对应的切片归属邮箱
+  nativeExtraDirs?: string[]; // 唯一匹配 T3 账号时附带的原生目录（按 nativeSliceEmail 切片合并，不混入 T3 原目录）
+  nativeTimelineSwitches?: NativeAccountSwitch[]; // 原生切号时间线快照（供共享扫描器按步切分）
 }
 
 /** 自动发现可选覆盖参数（主要供单元测试隔离宿主机路径） */
@@ -49,6 +62,7 @@ export interface DiscoverSourcesOptions {
   piSessionsDir?: string; // 覆盖 ~/.pi/agent/sessions（Pi Google AI Ultra 会话账本根目录，供单测隔离宿主机路径）
   ompSessionsDir?: string; // 覆盖 ~/.omp/agent/sessions（omp Google AI Ultra 会话账本根目录，供单测隔离宿主机路径）
   opencodeDbPath?: string; // 覆盖 ~/.local/share/opencode/opencode.db（OpenCode SQLite 路径，供单测隔离宿主机路径）
+  appStoragePath?: string; // 覆盖 Antigravity 桌面端 app_storage.json（供单测隔离宿主机路径）
 }
 
 const LOG_FAST_READ_BYTES = 16 * 1024; // 实测 applyAuthResult 位于前 10KB，优先读 16KB 减少一半 I/O，未命中再补读至 32KB
@@ -403,12 +417,16 @@ export function discoverLocalDataSources(
     }
   }
 
-  // 2. 扫描原生 ~/.gemini/antigravity 与 ~/.gemini/antigravity-cli，仅在唯一匹配某个 T3 账号邮箱时自动合并
+  // 2. 扫描原生 ~/.gemini/antigravity 与 ~/.gemini/antigravity-cli，检测多账号切号并按邮箱拆源或唯一合并进 T3
   const nativeAppDir = path.join(homeDir, ".gemini", "antigravity");
   const nativeCliDir = path.join(homeDir, ".gemini", "antigravity-cli");
   const liveQuotaEmail =
     readLiveQuotaAccountEmail(rootLiveQuotaPath) ?? detectAccountEmailFromLogs([nativeCliDir]);
-  const nativeEmail = detectAccountEmailFromLogs([nativeCliDir, nativeAppDir]) ?? liveQuotaEmail;
+  const appStorageEmail = readAppStorageAccountInfo(
+    resolveAntigravityAppStoragePath(options.homeDir, options.appStoragePath)
+  )?.email;
+  const nativeEmail =
+    detectAccountEmailFromLogs([nativeCliDir, nativeAppDir]) ?? liveQuotaEmail ?? appStorageEmail;
 
   const nativeDirs: string[] = [];
   if ((results.length === 0 && !hasThirdPartyUltraSource) || hasTelemetryArtifacts(nativeAppDir)) {
@@ -419,28 +437,68 @@ export function discoverLocalDataSources(
   }
 
   if (nativeDirs.length > 0) {
-    const matchedT3List = nativeEmail
-      ? results.filter((r) => r.kind === "t3" && r.accountEmail === nativeEmail)
-      : [];
-    if (matchedT3List.length === 1) {
-      mergeIntoSource(matchedT3List[0], nativeDirs, "native");
+    const nativeTimeline = syncNativeAccountTimeline({
+      stateRoot,
+      homeDir,
+      cliLogDir: path.join(nativeCliDir, "log"),
+      appStoragePath: options.appStoragePath,
+      rootLiveQuotaPath,
+    });
+    if (nativeTimeline.distinctEmails.length >= 2) {
+      for (const email of nativeTimeline.distinctEmails) {
+        mirrorRootLiveQuotaToSplitAccountIfNewer(rootLiveQuotaPath, stateRoot, email);
+        const matchedT3List = results.filter((r) => r.kind === "t3" && r.accountEmail === email);
+        if (matchedT3List.length === 1) {
+          const target = matchedT3List[0];
+          target.nativeExtraDirs = nativeDirs;
+          target.nativeSliceEmail = email;
+          target.nativeTimelineSwitches = nativeTimeline.timeline.switches;
+          const kinds = new Set<DataSourceKind>(target.mergedKinds ?? [target.kind]);
+          kinds.add("native");
+          if (kinds.size > 1) target.mergedKinds = [...kinds];
+        } else {
+          const stateDir = nativeAccountStateDir(stateRoot, email);
+          const legacyStateDir =
+            nativeTimeline.timeline.legacyStateOwnerEmail === email ? stateRoot : undefined;
+          results.push({
+            id: nativeAccountSourceId(email),
+            label: formatNativeSplitLabel(email, nativeTimeline.distinctEmails),
+            kind: "native",
+            dataDir: nativeDirs[0],
+            ...(nativeDirs.length > 1 ? { extraDataDirs: nativeDirs.slice(1) } : {}),
+            stateDir,
+            ...(legacyStateDir ? { legacyStateDir } : {}),
+            liveQuotaPath: path.join(stateDir, "live-quota.json"),
+            accountEmail: email,
+            nativeSliceEmail: email,
+            nativeTimelineSwitches: nativeTimeline.timeline.switches,
+          });
+        }
+      }
     } else {
-      results.push({
-        id: "native",
-        label: "原生 Antigravity",
-        kind: "native",
-        dataDir: nativeDirs[0],
-        ...(nativeDirs.length > 1 ? { extraDataDirs: nativeDirs.slice(1) } : {}),
-        ...(options.stateRootDir ? { stateDir: stateRoot } : {}),
-        ...(nativeEmail ? { accountEmail: nativeEmail } : {}),
-      });
+      const matchedT3List = nativeEmail
+        ? results.filter((r) => r.kind === "t3" && r.accountEmail === nativeEmail)
+        : [];
+      if (matchedT3List.length === 1) {
+        mergeIntoSource(matchedT3List[0], nativeDirs, "native");
+      } else {
+        results.push({
+          id: "native",
+          label: "原生 Antigravity",
+          kind: "native",
+          dataDir: nativeDirs[0],
+          ...(nativeDirs.length > 1 ? { extraDataDirs: nativeDirs.slice(1) } : {}),
+          ...(options.stateRootDir ? { stateDir: stateRoot } : {}),
+          ...(nativeEmail ? { accountEmail: nativeEmail } : {}),
+        });
+      }
     }
   }
 
-  // 3. 精准绑定官方 agy live-quota.json：仅在唯一匹配到归属账号时绑定，多实例歧义或异号绝不串号
+  // 3. 精准绑定官方 agy live-quota.json：仅在唯一匹配到归属账号且未绑定分账快照时绑定，多实例歧义或异号绝不串号
   if (liveQuotaEmail) {
     const owners = results.filter((r) => r.kind !== "pi" && r.accountEmail === liveQuotaEmail);
-    if (owners.length === 1) {
+    if (owners.length === 1 && !owners[0].liveQuotaPath) {
       owners[0].liveQuotaPath = rootLiveQuotaPath;
     }
   } else {

@@ -18,6 +18,12 @@ import type {
 import type { PoolQuotaExhaustedEvent, RateLimit429Event, TelemetryScanSnapshot } from "./adapter";
 import type { InternalTelemetryProvider, TelemetryServiceOptions } from "./aggregator";
 import { hashAccountEmail } from "./peerLedger";
+import {
+  filterConversationsByNativeAccount,
+  filterQuotaExhaustedByNativeAccount,
+  isNativeSplitSourceId,
+  type NativeAccountSwitch,
+} from "./nativeAccountTimeline";
 import { createOpenCodeTelemetryScanner, OPENCODE_GOOGLE_AI_PLAN_SOURCE_ID } from "./opencodeScanner";
 import { createPiTelemetryScanner } from "./piScanner";
 import { mergeLiveQuotaSnapshots, readLiveQuotaSnapshots } from "./resetStore";
@@ -68,6 +74,90 @@ function isBetterConversationRecord(next: ConversationDetail, prev: Conversation
   const prevKnown = Boolean(prev.status && prev.status !== "unknown");
   if (nextKnown !== prevKnown) return nextKnown;
   return next.lastModifiedAt > prev.lastModifiedAt;
+}
+
+/** 合并同一会话因中途换号被拆成两段的不重叠步骤切片，保留唯一 conversationId 与准确总计 */
+function mergeDisjointConversationSlices(prev: ConversationDetail, next: ConversationDetail): ConversationDetail {
+  const seen = new Set<string>();
+  const steps = [...prev.steps, ...next.steps]
+    .filter((s) => {
+      const k = `${s.callIndex}:${s.stepIndex}:${s.timestamp}`;
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    })
+    .sort((a, b) => a.callIndex - b.callIndex || a.timestamp.localeCompare(b.timestamp));
+  const modelMap = new Map<string, number>();
+  const toolUsageCounts: Record<string, number> = {};
+  let inputTokens = 0, cacheReadTokens = 0, outputTokens = 0, thinkingTokens = 0, responseTokens = 0;
+  let peakContextUsed = 0, contextLimit = 0, totalLatencyMs = 0, estimatedCostUsd = 0, cacheSavedUsd = 0;
+  for (const s of steps) {
+    inputTokens += s.inputTokens; cacheReadTokens += s.cacheReadTokens; outputTokens += s.outputTokens;
+    thinkingTokens += s.thinkingTokens; responseTokens += s.responseTokens;
+    if (s.contextUsed > peakContextUsed) peakContextUsed = s.contextUsed;
+    if (s.contextLimit > contextLimit) contextLimit = s.contextLimit;
+    totalLatencyMs += s.latencyMs; estimatedCostUsd += s.estimatedCostUsd; cacheSavedUsd += s.cacheSavedUsd;
+    modelMap.set(s.modelName, (modelMap.get(s.modelName) ?? 0) + s.totalTokens);
+    for (const t of s.toolNames) toolUsageCounts[t] = (toolUsageCounts[t] ?? 0) + 1;
+  }
+  const models = [...modelMap.entries()].sort((a, b) => b[1] - a[1]).map(([m]) => m);
+  const totalTokens = inputTokens + cacheReadTokens + outputTokens;
+  const promptSum = inputTokens + cacheReadTokens;
+  const lastStep = steps[steps.length - 1];
+  const latestOwner = next.lastModifiedAt >= prev.lastModifiedAt ? next : prev;
+  const createdAt = prev.createdAt && next.createdAt ? (prev.createdAt <= next.createdAt ? prev.createdAt : next.createdAt) : prev.createdAt || next.createdAt;
+  const lastModifiedAt = lastStep?.timestamp || latestOwner.lastModifiedAt;
+  const sourceUpdatedAt =
+    prev.sourceUpdatedAt && next.sourceUpdatedAt
+      ? prev.sourceUpdatedAt >= next.sourceUpdatedAt ? prev.sourceUpdatedAt : next.sourceUpdatedAt
+      : prev.sourceUpdatedAt || next.sourceUpdatedAt;
+  return {
+    ...latestOwner,
+    createdAt,
+    lastModifiedAt,
+    ...(sourceUpdatedAt ? { sourceUpdatedAt } : {}),
+    models: models.length > 0 ? models : latestOwner.models,
+    primaryModel: models[0] || latestOwner.primaryModel,
+    callCount: steps.length,
+    stepCount: Math.max(prev.stepCount, next.stepCount),
+    inputTokens, cacheReadTokens, outputTokens, thinkingTokens, responseTokens, totalTokens,
+    cacheHitRate: promptSum > 0 ? cacheReadTokens / promptSum : 0,
+    peakContextUsed,
+    latestContextUsed: lastStep ? (lastStep.contextUsed > 0 ? lastStep.contextUsed : lastStep.inputTokens + lastStep.cacheReadTokens) : 0,
+    contextLimit, totalLatencyMs, estimatedCostUsd, cacheSavedUsd, steps, toolUsageCounts,
+  };
+}
+
+/** 按原生切号时间线包装共享扫描器，输出单邮箱切片（按源扫描版本记忆化避免重复切片） */
+export function createNativeAccountSliceScanner(
+  sharedNativeScanner: TelemetryScannerInstance,
+  switches: readonly NativeAccountSwitch[],
+  email: string
+): TelemetryScannerInstance {
+  let lastSourceVer = -1;
+  let sliceVersion = 0;
+  let cached: TelemetryScanSnapshot | null = null;
+  return {
+    peek(maxAgeMs = 15_000) {
+      const snap = sharedNativeScanner.peek?.(maxAgeMs);
+      return cached && snap && snap.version === lastSourceVer ? cached : null;
+    },
+    scan(forceRefresh = false) {
+      const snap = sharedNativeScanner.scan(forceRefresh);
+      if (cached && !forceRefresh && snap.version === lastSourceVer) return cached;
+      lastSourceVer = snap.version;
+      sliceVersion += 1;
+      const conversations = filterConversationsByNativeAccount(snap.conversations, switches, email);
+      const quotaExhaustedEvents = filterQuotaExhaustedByNativeAccount(snap.quotaExhaustedEvents, switches, email);
+      cached = {
+        conversations,
+        health: snap.health,
+        version: sliceVersion,
+        ...(quotaExhaustedEvents ? { quotaExhaustedEvents } : {}),
+      };
+      return cached;
+    },
+  };
 }
 
 /** 通用组合扫描器：复用各子扫描器增量缓存，按 conversationId 去重择优，并汇总健康状态与告警。 */
@@ -137,7 +227,16 @@ export function combineScanners(
             ? { ...c, sourceId: item.tag.id, sourceLabel: item.tag.label }
             : c;
           const prev = byConvId.get(rec.conversationId);
-          if (!prev || isBetterConversationRecord(rec, prev)) {
+          if (!prev) {
+            byConvId.set(rec.conversationId, rec);
+          } else if (
+            isNativeSplitSourceId(prev.sourceId) &&
+            isNativeSplitSourceId(rec.sourceId) &&
+            prev.sourceId !== rec.sourceId
+          ) {
+            // shortcut: 跨账号中途换号的同一对话在 "all" 7d 视图按末步所属账号的窗口归属，拆源视图按步精确切分
+            byConvId.set(rec.conversationId, mergeDisjointConversationSlices(prev, rec));
+          } else if (isBetterConversationRecord(rec, prev)) {
             byConvId.set(rec.conversationId, rec);
           }
         }
@@ -204,7 +303,8 @@ export function createSourceScanner(
   t3UserdataDir?: string | null,
   sharedT3ThreadIndex?: T3ThreadIndex,
   scanCacheRootDir?: string | null,
-  peerScanner?: TelemetryScannerInstance | null
+  peerScanner?: TelemetryScannerInstance | null,
+  sharedNativeScanner?: TelemetryScannerInstance | null
 ): TelemetryScannerInstance {
   if (meta.kind === "pi") {
     const ultraScanner =
@@ -223,6 +323,37 @@ export function createSourceScanner(
       );
     }
     return ultraScanner;
+  }
+  const hasNativeSlice = Boolean(
+    meta.nativeSliceEmail && meta.nativeTimelineSwitches && meta.nativeTimelineSwitches.length > 1
+  );
+  if (hasNativeSlice && meta.kind === "native") {
+    const baseNative =
+      sharedNativeScanner ??
+      createAccountDirScanner([meta.dataDir, ...(meta.extraDataDirs ?? [])], pricing, t3UserdataDir, sharedT3ThreadIndex, scanCacheRootDir);
+    const sliced = createNativeAccountSliceScanner(baseNative, meta.nativeTimelineSwitches!, meta.nativeSliceEmail!);
+    return peerScanner
+      ? combineScanners([{ key: "__native_slice__", scanner: sliced }, { key: "__peers__", scanner: peerScanner }], meta.dataDir)
+      : sliced;
+  }
+  if (hasNativeSlice && meta.kind === "t3" && meta.nativeExtraDirs?.length) {
+    const t3Scanner = createAccountDirScanner(
+      [meta.dataDir, ...(meta.extraDataDirs ?? [])],
+      pricing,
+      t3UserdataDir,
+      sharedT3ThreadIndex,
+      scanCacheRootDir
+    );
+    const baseNative =
+      sharedNativeScanner ??
+      createAccountDirScanner(meta.nativeExtraDirs, pricing, t3UserdataDir, sharedT3ThreadIndex, scanCacheRootDir);
+    const sliced = createNativeAccountSliceScanner(baseNative, meta.nativeTimelineSwitches!, meta.nativeSliceEmail!);
+    const parts: Array<{ key: string; scanner: TelemetryScannerInstance }> = [
+      { key: meta.dataDir, scanner: t3Scanner },
+      { key: "__native_slice__", scanner: sliced },
+    ];
+    if (peerScanner) parts.push({ key: "__peers__", scanner: peerScanner });
+    return combineScanners(parts, meta.dataDir);
   }
   return createAccountDirScanner(
     [meta.dataDir, ...(meta.extraDataDirs ?? [])],
