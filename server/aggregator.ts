@@ -107,9 +107,11 @@ export function createTelemetryService(
       lastLiveSyncedSig = syncSig;
       const liveSnapshots = readMergedLiveQuota(nowMs);
       let activePoolWindowStarts: Partial<Record<"gemini" | "claude", number>> | undefined;
+      let naturalDriftPools: Set<"gemini" | "claude"> | undefined;
       if (allDetails && allDetails.length > 0 && Object.keys(liveSnapshots).length > 0) {
-        const curResets = resetStore.list();
+        const curResets = filterContradictedSharedResets(resetStore.list(), liveSnapshots, nowMs);
         activePoolWindowStarts = {};
+        naturalDriftPools = new Set();
         const hasPoolStepInRange = (poolKey: string, startMs: number, endMs: number): boolean => {
           for (const conv of allDetails) {
             const tsList = getStepsTimestampMs(conv.steps);
@@ -127,6 +129,10 @@ export function createTelemetryService(
           if (!snap?.resetTime || snap.remainingPct >= 100) continue;
           const cycleStartMs = Date.parse(snap.resetTime) - 7 * 86_400_000;
           if (!Number.isFinite(cycleStartMs) || cycleStartMs <= 1000) continue;
+          // 跨机先用导致本机首调窗口晚于官方起点 >1h 或处于闲置态时，允许自然到期锚点落盘对齐
+          const curWin = computeQuotaCycleWindow(allDetails, poolKey, "7d", undefined, nowMs, useEnvAnchors, curResets).quotaWindow;
+          const curWinStartMs = !curWin.isIdleReset && curWin.windowStart ? Date.parse(curWin.windowStart) : 0;
+          if (curWin.isIdleReset || (curWinStartMs > 0 && curWinStartMs - cycleStartMs > 3_600_000)) naturalDriftPools.add(poolName);
           // 站在本次周期起点前一刻（排除本波 ±18h 重置）回溯旧周期，且必须存在该池真实调用，彻底隔离新用户并支持历史波次补报
           const priorResets = curResets.filter((r) => Date.parse(r.timestamp) < cycleStartMs - 18 * 3_600_000);
           const win = computeQuotaCycleWindow(allDetails, poolKey, "7d", undefined, cycleStartMs - 1000, useEnvAnchors, priorResets).quotaWindow;
@@ -138,7 +144,7 @@ export function createTelemetryService(
           }
         }
       }
-      resetStore.syncFromLiveQuota(liveSnapshots, nowMs, activePoolWindowStarts);
+      resetStore.syncFromLiveQuota(liveSnapshots, nowMs, activePoolWindowStarts, naturalDriftPools);
     }
     return baseSig;
   };

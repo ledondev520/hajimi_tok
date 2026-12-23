@@ -22,7 +22,7 @@
 - `familyPool.test.ts`｜家庭拼车纯 7d 总池百分比平分、校准黑洞反推、重置前余量宽限期、远程看板成员令牌越权拦截与强制匿名、Token 轮换及本地 PreInvocation 百分比提醒去重集成测试
 - `fastBoot.test.ts`｜远程看板轻量高速首屏（剥离同源 `crossorigin` 消除 Safari 双 TLS 握手、保持外链 CSS 不膨胀 HTML、轻量 Brotli `GET /`、单源 ETag 规范去重、远程 `GET /api/calibrations` 实时 `liveQuota` 叠加、本地 aggregator 自动刷盘更新周校准与早启动 fetch 不匹配自动中止）回归测试
 - `incrementalScan.test.ts`｜`transcript.jsonl` 增量尾部/半行/截断解析、SQLite `gen_metadata` 主键尾部增量扫描、主/Pi 扫描器闭包态磁盘种子防重复同步 `gzipSync`、`conversation_summaries.db` 瞬态失败保缓存防雪崩、`getConversationDetail` 15s~45s 后台异步刷新、`GET /api/sources?lite=1` 与根静态 PNG `ETag`/304 缓存回归测试
-- `resetCrowdSync.test.ts`｜本机官方 `live-quota` 锚点优先覆盖 18h 公共偏移、过滤被未过期官方采样证伪的超窗共识重置（保留采样后新共识/本地手动/100% 满血）、远端/共建重置表 12h 择早归并、Supabase 全网共建重置日历匿名拉取与已登录脱敏上报，以及重置类型二分类（自然重置 / 提前重置）与四态元数据单测
+- `resetCrowdSync.test.ts`｜本机官方 `live-quota` 锚点优先覆盖 18h 公共偏移、过滤被未过期官方采样证伪的超窗共识重置（保留采样后新共识/本地手动/100% 满血）、跨端自然到期漂移 >1h 自动补齐官方锚点（保持单机 3s 抖动不落盘且不上报提前重置）、远端/共建重置表 12h 择早归并、Supabase 全网共建重置日历匿名拉取与已登录脱敏上报，以及重置类型二分类（自然重置 / 提前重置）与四态元数据单测
 - `piSource.test.ts`｜Pi / omp（`google-ai-ultra`）只读 JSONL 采集与 `inheritedThroughEntryId` 防复算（标记缺失 fail-open、旧版 `tan-fork-boundary`）、OpenCode（`opencode.db` `providerID=google-ai-plan`）只读 SQLite 采集与 fork 去重/推理输出拆分、Gemini 4 官方牌价估算、零凭证读取、严格拆源不并入 Antigravity 周池及脱敏 `peer-push` 载荷单测
 - `thirdPartyQuota.test.ts`｜第三方 Google AI Ultra 独立池（Pi / omp / OpenCode）固定周期（2026-12-10 ~ 2027-01-09）、官方周满额反算 20x/5x 上限、429 报错捕获与触顶/恢复逻辑，以及官方 Antigravity 配额耗尽报错精确归零（0.1% → 0%）与自动恢复单测
 - `familyMemberMatch.test.ts`｜家庭拼车 `resolvePeerMemberId` 最长成员 id 前缀归属，避免短 id 抢走 `${id}__` 子成员用量

@@ -325,7 +325,8 @@ export function createResetStore(
     syncFromLiveQuota(
       liveSnapshots: Record<string, LivePoolQuotaSnapshot>,
       nowMs = Date.now(),
-      activePoolWindowStarts?: Partial<Record<"gemini" | "claude", number>>
+      activePoolWindowStarts?: Partial<Record<"gemini" | "claude", number>>,
+      naturalDriftPools?: ReadonlySet<"gemini" | "claude">
     ): QuotaResetEvent[] {
       if (!filePath || !liveSnapshots || Object.keys(liveSnapshots).length === 0) {
         return mergeAll(readLocalSafe());
@@ -396,8 +397,8 @@ export function createResetStore(
           const effectiveAnchorMs = verifiedPrevMs > latestActiveMs ? verifiedPrevMs : latestActiveMs;
           if (effectiveAnchorMs > 0 && cycleStartMs <= effectiveAnchorMs + AUTO_RESET_JITTER_MS) continue;
           const isEarly = effectiveAnchorMs > 0 && cycleStartMs < effectiveAnchorMs + SEVEN_DAYS_MS - AUTO_RESET_JITTER_MS;
-          // 已有旧重置且已自然到期超过 7 天（且非活跃自然周期中途提前重置）时无需补写冗余锚点
-          if (effectiveAnchorMs > 0 && !isEarly) continue;
+          // 已有旧重置且已自然到期超过 7 天时通常跳过冗余锚点；若跨端先触发导致本机窗口晚于官方起点 >1h 则补写对齐
+          if (effectiveAnchorMs > 0 && !isEarly && !naturalDriftPools?.has(pool)) continue;
           note = isEarly ? "官方提前重置（自动检测）" : "官方周周期重置（自动检测）";
         }
         const entry: StoredLocalResetEvent = {

@@ -12,7 +12,7 @@
 - `scanner.ts`｜主扫描编排器 + 闭包态持久化磁盘索引（仅首次冷建档同步落盘、日常增量异步防抖）+ `peek()` 快照直返（含 `conversation_summaries.db` 指纹复用与瞬态读失败回退旧索引/前缀命中冷缓存防雪崩、`/btw` 与分叉会话继承旧步剥离、工作区归并、T3 线程关联与归档继承、空壳过滤）
 - `sources.ts`｜本机原生 Antigravity（含 `antigravity-cli`）、T3 Code 多账号与第三方 Google AI Ultra 独立月度池（Pi `~/.pi/agent/sessions`、omp `~/.omp/agent/sessions`、OpenCode `~/.local/share/opencode/opencode.db`）自动发现（16KB 头部快读、跳过 T3 已禁用 `enabled=false` 实例并单独导出 `discoverDisabledLocalDataDirs` 保留成就累计、优先采纳最新隔离登录邮箱支持无感换号、第三方 Ultra 源零凭证读取且严格拆源隔离）、同 Google 账号无侵入归并与 `live-quota.json` 精准绑定
 - `quotaCycle.ts`｜按配额池切分 5h / 7d 周期与倒计时（含 `WeakMap` 预解析时间戳与分池升序时间线索引）
-- `resetStore.ts`｜合并仓库与远端缓存 `shared-resets.json`、本机重置/校准/实时配额读写与择新合并，支持本机 `live-quota.json` 官方锚点优先覆盖 18h 内同池公共偏移时间、自动落盘新周期重置及 ETag + 共建源合并拉取
+- `resetStore.ts`｜合并仓库与远端缓存 `shared-resets.json`、本机重置/校准/实时配额读写与择新合并，支持本机 `live-quota.json` 官方锚点优先覆盖 18h 内同池公共偏移时间、自动落盘新周期重置（含跨端先用导致自然周期漂移 >1h 的锚点补齐）及 ETag + 共建源合并拉取
 - `sharedResetSync.ts`｜Supabase 全网共建公共重置日历客户端（匿名只读拉取 `mitok_public_shared_resets` 共识表 + 已登录用户零隐私脱敏上报本机官方周期起点）
 - `adapter.ts`｜面向开源多 CLI 扩展的极简只读遥测适配器契约（`TelemetryAdapter`）与注册表（`createAdapterRegistry`）
 - `quotaAlert.ts`｜默认静默的可选低配额阈值预警模块（支持 `MITOK_QUOTA_ALERT_PCT` / `MITOK_ALERT_WEBHOOK` / macOS 通知及 6h 冷却去重）

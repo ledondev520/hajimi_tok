@@ -581,4 +581,73 @@ describe("Layer 2: Supabase crowd-sourced reset sync", () => {
     );
     expect(idleKept.map((r) => r.id)).toEqual(["shared-old", "shared-fresh", "local-manual"]);
   });
+
+  it("persists natural rollover anchor on cross-device >1h drift without reporting early reset, while skipping 3s local jitter", () => {
+    const nowMs = Date.parse("2026-12-23T02:18:18.000Z");
+    const priorReset = "2026-12-03T09:34:08.000Z";
+    const officialStart = "2026-12-17T11:15:09.000Z";
+    const officialEnd = "2026-12-24T11:15:09.000Z";
+    const makeConv = (callTs: string, cost: number, tokens: number): ConversationDetail => ({
+      conversationId: `c-${callTs}`, title: "t", firstPromptPreview: "hi", workspaceUri: "file:///tmp/w",
+      workspaceName: "w", workspacePath: "/tmp/w", parentConversationId: "", nestingDepth: 0,
+      agentName: "", archived: false, status: "completed", createdAt: callTs, lastModifiedAt: callTs,
+      models: ["Claude Opus 5.5"], primaryModel: "Claude Opus 5.5", callCount: 1, stepCount: 1,
+      inputTokens: tokens, cacheReadTokens: 0, outputTokens: 0, thinkingTokens: 0, responseTokens: 0,
+      totalTokens: tokens, cacheHitRate: 0, peakContextUsed: tokens, contextLimit: 200000, totalLatencyMs: 100,
+      estimatedCostUsd: cost, cacheSavedUsd: 0, subagentCount: 0, toolUsageCounts: {},
+      steps: [{
+        callIndex: 0, stepIndex: 0, timestamp: callTs, modelName: "Claude Opus 5.5", modelId: "claude-opus-5-5",
+        inputTokens: tokens, cacheReadTokens: 0, outputTokens: 0, thinkingTokens: 0, responseTokens: 0,
+        totalTokens: tokens, contextUsed: tokens, contextLimit: 200000, latencyMs: 100, ttftMs: 10,
+        toolNames: [], estimatedCostUsd: cost, cacheSavedUsd: 0, dataSource: "db",
+      }],
+    });
+    const health = (dir: string) => ({
+      dataDir: dir, exists: true, summaryDbAvailable: true, conversationDbCount: 1, transcriptCount: 0,
+      sqliteReadMode: "wal-readonly" as const, scanDurationMs: 1, scannedAt: new Date(nowMs).toISOString(), warnings: [],
+    });
+
+    // 1. 跨机先用场景：官方 12-17 11:15 开启，本机 12-22 10:05 才有首调（晚 ~5 天 > 1h）
+    const d1 = mkTmp();
+    const resets1 = path.join(d1, "resets.json");
+    const cals1 = path.join(d1, "calibrations.json");
+    const live1 = path.join(d1, "live-quota.json");
+    fs.writeFileSync(resets1, JSON.stringify([{ id: "old-claude", timestamp: priorReset, pool: "claude", note: "old" }]));
+    fs.writeFileSync(cals1, JSON.stringify({}));
+    fs.writeFileSync(live1, JSON.stringify({
+      updatedAt: new Date(nowMs).toISOString(),
+      pools: { "pool:claude": { remainingPct: 53.9, resetTime: officialEnd, updatedAt: new Date(nowMs).toISOString() } },
+    }));
+    const svc1 = createTelemetryService(undefined, undefined, {
+      isolated: true, resetsPath: resets1, calibrationsPath: cals1, liveQuotaPath: live1,
+      scanner: { scan: () => ({ conversations: [makeConv("2026-12-22T10:05:23.000Z", 23.54, 35_244_063)], health: health(d1), version: 1 }) },
+    });
+    const sum1 = svc1.getSummary({ cycle: "7d", model: "pool:claude", nowMs });
+    expect(sum1.quotaWindow?.windowStart).toBe(officialStart);
+    expect(sum1.quotaWindow?.windowEnd).toBe(officialEnd);
+    expect(sum1.liveQuota?.["pool:claude"]?.remainingPct).toBe(53.9);
+    expect(svc1.getCalibrations?.()[`pool:claude:${officialStart}`]?.remainingPct).toBe(53.9);
+    const saved1 = JSON.parse(fs.readFileSync(resets1, "utf8")) as Array<{ id: string; prevTimestamp?: string }>;
+    const added1 = saved1.find((r) => r.id === `auto-live:claude:${officialStart}`);
+    expect(added1).toBeTruthy();
+    expect(added1?.prevTimestamp).toBeUndefined();
+    expect(extractVerifiedEarlyResetReports(saved1, nowMs)).toEqual([]);
+
+    // 2. 单机自然到期微抖动（本地首调早于官方起点仅 3s <= 1h）-> 保持不落盘冗余锚点
+    const d2 = mkTmp();
+    const resets2 = path.join(d2, "resets.json");
+    const live2 = path.join(d2, "live-quota.json");
+    fs.writeFileSync(resets2, JSON.stringify([{ id: "old-claude", timestamp: priorReset, pool: "claude", note: "old" }]));
+    fs.writeFileSync(live2, JSON.stringify({
+      updatedAt: new Date(nowMs).toISOString(),
+      pools: { "pool:claude": { remainingPct: 53.9, resetTime: officialEnd, updatedAt: new Date(nowMs).toISOString() } },
+    }));
+    const svc2 = createTelemetryService(undefined, undefined, {
+      isolated: true, resetsPath: resets2, liveQuotaPath: live2,
+      scanner: { scan: () => ({ conversations: [makeConv("2026-12-17T11:15:06.000Z", 23.54, 35_244_063)], health: health(d2), version: 1 }) },
+    });
+    svc2.getSummary({ cycle: "7d", model: "pool:claude", nowMs });
+    const saved2 = JSON.parse(fs.readFileSync(resets2, "utf8")) as Array<{ id: string }>;
+    expect(saved2.some((r) => r.id === `auto-live:claude:${officialStart}`)).toBe(false);
+  });
 });
