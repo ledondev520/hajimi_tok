@@ -1,6 +1,6 @@
 /**
  * Input: 原始模型名称、模型 ID 与 deploy/remote-board/modelPools.mjs 单一模型池真源。
- * Output: 透传导出统一模型池判定（resolveModelPool / matchesModelQuery），并导出紧凑短名、顶栏配额池快捷项生成器 buildModelShortcuts 与顶栏优先切池时的源联动函数 resolveSourceAfterModelChange。
+ * Output: 导出统一模型池判定（resolveModelPool / matchesModelQuery），并导出模型名归并（canonicalizeModelName）、紧凑短名、顶栏配额池快捷项生成器 buildModelShortcuts 与顶栏优先切池时的源联动函数 resolveSourceAfterModelChange。
  * Pos: 前后端共用的模型家族与配额池适配层（src/lib/models.ts），复用 deploy/remote-board/modelPools.mjs 消除本地与云端漂移风险。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -27,9 +27,22 @@ export function stripModelReasoningSuffix(modelName: string): string {
   return (modelName || "Unknown").replace(/\s*\([^)]*\)\s*$/g, "").trim();
 }
 
-/** 剥离模型前缀（如 "Claude " / "Gemini 4 "），保留档位后缀供紧凑表格/明细展示 */
+/** 将同一 Gemini 元素系的不同代际/前缀写法归并到统一规范名（如 Gemini 4 Neon / Gemini Neon -> Gemini Neon） */
+export function canonicalizeModelName(modelName: string): string {
+  const base = stripModelReasoningSuffix(modelName).replace(/^group\/auto-/i, "").trim();
+  const match = base.match(
+    /^(?:gemini[\s-]+(?:\d+(?:\.\d+)?[\s-]+)?)?(neon|helium|carbon|hydrogen|argon|lithium)(?:[\s_-]+(.+))?$/i
+  );
+  if (!match) return base;
+  const element = match[1][0].toUpperCase() + match[1].slice(1).toLowerCase();
+  const suffix = (match[2] || "").replace(/[-_]+/g, " ").trim();
+  if (!suffix || /^(?:x?high|medium|low)$/i.test(suffix)) return `Gemini ${element}`;
+  return `Gemini ${element} ${suffix.replace(/\b([a-z])/g, (c) => c.toUpperCase())}`;
+}
+
+/** 剥离模型前缀（如 "Claude " / "Gemini 4 " / "Gemini "），保留档位后缀供紧凑表格/明细展示 */
 export function stripModelBrandPrefix(modelName: string): string {
-  return (modelName || "Unknown").replace(/^Claude\s+|^Gemini\s+\d+(?:\.\d+)?\s+/i, "").trim() || "Unknown";
+  return (modelName || "Unknown").replace(/^Claude\s+|^Gemini\s+(?:\d+(?:\.\d+)?\s+)?/i, "").trim() || "Unknown";
 }
 
 /** 提取紧凑模型短名（去代际前缀与推理档位后缀，连字符 ID 与展示名对齐） */
@@ -48,7 +61,7 @@ export function formatCompactModelName(modelName: string): string {
     return lower.includes("flash")
       ? "Flash"
       : base
-          .replace(/^gemini[\s-]+\d+(?:\.\d+)?[\s-]+/i, "")
+          .replace(/^(?:group\/auto-)?gemini[\s-]+(?:\d+(?:\.\d+)?[\s-]+)?/i, "")
           .replace(/[-_]+/g, " ")
           .replace(/\b([a-z])/g, (m) => m.toUpperCase())
           .trim() || base;

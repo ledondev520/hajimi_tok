@@ -88,7 +88,7 @@ export function resolveModelStyle(modelName: string, fallbackIndex: number): Mod
     const stripped = lower.includes("flash")
       ? "Flash"
       : base
-          .replace(/^gemini[\s-]+\d+(?:\.\d+)?[\s-]+/i, "")
+          .replace(/^(?:group\/auto-)?gemini[\s-]+(?:\d+(?:\.\d+)?[\s-]+)?/i, "")
           .replace(/[-_]+/g, " ")
           .replace(/\b([a-z])/g, (m) => m.toUpperCase())
           .trim() || base;

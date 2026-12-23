@@ -3,7 +3,7 @@
 - `utils.ts`｜`cn()` Tailwind 类名合并
 - `avatarMilestones.ts`｜18 档全机累计 Token 解锁头像体系（默认 / 500M / 1B / 3B / 5B / 7B / 10B / 12B / 15B / 17B / 20B / 25B / 28B / 30B / 33B / 36B / 40B / 45B 日夜双套素材、本机/同步/停用历史拆解持久化、不受周期与筛选影响、自动跟随最高档与本地偏好钩子）
 - `brandBlessings.ts`｜MiTok Logo 三连击隐藏彩蛋的 30 句吉祥话文案与无重复洗牌抽签状态机
-- `models.ts`｜复用 `deploy/remote-board/modelPools.mjs` 单一真源的模型池判定、过滤匹配、紧凑短名、顶栏配额池快捷项生成器与顶栏优先切池时的源联动函数（`resolveSourceAfterModelChange`）
+- `models.ts`｜复用 `deploy/remote-board/modelPools.mjs` 单一真源的模型池判定、过滤匹配、元素系规范名归并（`canonicalizeModelName`）、紧凑短名、顶栏配额池快捷项生成器与顶栏优先切池时的源联动函数（`resolveSourceAfterModelChange`）
 - `callChartModel.ts`｜单次调用节点曲线图纯数据建模层（多模型防撞色图例、TTL 缓存归因、断线分段路径与坐标刻度计算）
 - `format.ts`｜数值/时间格式化、今日摘要提取、周满额反算、重置类型判定（自然重置 / 提前重置）与双轨重置日历生成
 - `quotaForecast.ts`｜周配额燃尽速率预测（可撑至重置 / 预计触顶时长与日均预算）、副机同步滞后与周期环比格式化纯计算层

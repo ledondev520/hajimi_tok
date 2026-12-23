@@ -28,6 +28,6 @@
 - `familyMemberMatch.test.ts`｜家庭拼车 `resolvePeerMemberId` 最长成员 id 前缀归属，避免短 id 抢走 `${id}__` 子成员用量
 - `peerLabelOverrides.test.ts`｜远程看板服务端 `PEER_LABEL_OVERRIDES` 别名映射解析、`upsert`/`applyDelta` 覆写与 `rawRevision` 兼容、映射变更触发 `epoch`/`revision`/`ETag` 更新防 304 漏拉，以及云端直合引擎 Pi 源隔离单测
 - `claudePool.test.ts`｜独立 Claude 账号（A/B 分拆为 `claude:a` / `claude:b` 并兼容旧 `claude:pool` 回退）与 Antigravity / Gemini 池及“全部”总账严格隔离、逐账号 5h+7d 双窗口限额与官方周期对齐、`GET /api/peer-ledger` 默认屏蔽防旧推手污染、增量 JSONL 扫描去重与单行横滑账号条 / 单账号配额底栏 SSR 渲染单测
-- `arenaFreshness.test.ts`｜竞技台 `本周 7d` / `今日` 榜单过期快照清零（含缓存率/TPS 排序防抢榜、历史累计保留、7d 精确边界）与 `schema.sql` 多机周汇总 7 天窗口回归单测
+- `arenaFreshness.test.ts`｜竞技台 `本周 7d` / `今日` 榜单过期快照清零（含缓存率/TPS 排序防抢榜、历史累计保留、7d 精确边界）、`Gemini 4 X` / `Gemini X` / `group/auto-` 模型规范名合并与 `schema.sql` 多机周汇总 7 天窗口回归单测
 - `externalCalibration.test.tsx`｜另端消耗美元（`externalCostUsd`）周满额反算（含本机为 0 纯美元模式）、服务端校验与 `source: "auto"` 采样保值、实时配额叠加与 `KpiWeeklyQuotaBar` 输入/展示回归单测
 - `nativeMultiAccount.test.ts`｜原生 Antigravity 单目录多账号自动分账集成测试（单号零变化、CLI 日志增量与 >120 份二分回填、`app_storage.json` 仲裁、跨会话与中途换号按步切片合并及耗尽事件隔离、`legacyStateOwnerEmail` 锁定与 `live-quota.json` 归档镜像、5s 热重绑、Hook 探针、`native:<hash>` 官方配额刷新、`peer-push` 脱敏拆源与 T3+原生混合归并）

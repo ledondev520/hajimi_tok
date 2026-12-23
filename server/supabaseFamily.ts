@@ -10,7 +10,7 @@ import type http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import type { FamilyCloudState, FamilyDashboardPayload, FamilyMemberAction, FamilyMemberSummary, ModelUsageBreakdown, QuotaCycleMode, TelemetryProvider } from "../src/types/telemetry";
-import { resolveModelPool } from "../src/lib/models";
+import { canonicalizeModelName, resolveModelPool } from "../src/lib/models";
 
 export interface SupabaseFamilyLocalConfig {
   url: string;
@@ -250,7 +250,7 @@ export function createSupabaseFamilyBridge(
     const map = new Map<string, { t: number; c: number; n: number; hw: number; tpsW: number; tpsDen: number }>();
     for (const row of byModel || []) {
       const t = Math.round(Number(row.totalTokens) || 0);
-      const m = String(row.modelName || "").replace(/\s*\([^)]*\)\s*$/g, "").trim().slice(0, 64);
+      const m = canonicalizeModelName(String(row.modelName || "")).slice(0, 64);
       if (!m || t <= 0 || m.toLowerCase() === "orchestrator") continue;
       const cur = map.get(m) || { t: 0, c: 0, n: 0, hw: 0, tpsW: 0, tpsDen: 0 };
       const tps = clampNum(row.avgOutputTps, 1000, 2);

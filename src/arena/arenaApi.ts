@@ -1,10 +1,11 @@
 /**
- * Input: 浏览器原生 fetch、localStorage、标准 Supabase GoTrue/PostgREST HTTP 协议及 VITE_SUPABASE_* 环境变量。
+ * Input: 浏览器原生 fetch、localStorage、标准 Supabase GoTrue/PostgREST HTTP 协议、../lib/models 的 canonicalizeModelName 及 VITE_SUPABASE_* 环境变量。
  * Output: 导出线上竞技台与家庭车共用配置读取、URL 标签定位辅助、本机一键直连协议（encodeConnectArenaHash/decodeConnectArenaHash/buildJoinCommandFromConfig/buildShortJoinCommand）、OAuth/SSO/邮箱会话管理、榜单聚合与私密家庭车读写接口。
  * Pos: 独立线上「Token 竞技台 & 家庭车」前端数据与鉴权核心层（src/arena/arenaApi.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 
+import { canonicalizeModelName } from "../lib/models";
 export type ArenaTab = "arena" | "family";
 
 export interface ArenaConnectPayload {
@@ -503,7 +504,7 @@ function normalizeArenaModels(raw: unknown): ArenaModelStat[] {
   for (const item of raw) {
     if (!item || typeof item !== "object") continue;
     const obj = item as Partial<ArenaModelStat>;
-    const m = String(obj.m || "").replace(/\s*\([^)]*\)\s*$/g, "").trim();
+    const m = canonicalizeModelName(String(obj.m || ""));
     const t = Math.max(0, Number(obj.t) || 0);
     if (!m || t <= 0 || m.toLowerCase() === "orchestrator" || m.toLowerCase() === "unknown model") continue;
     const cur = merged.get(m) || { t: 0, c: 0, n: 0, hw: 0, tpsW: 0, tpsDen: 0 };
@@ -533,7 +534,7 @@ export function computeArenaBoard(
   modelFilter = ""
 ): ArenaBoardModel {
   const opted = entries.filter((e) => e.opted_in !== false);
-  const activeModel = modelFilter.trim();
+  const activeModel = modelFilter.trim() ? canonicalizeModelName(modelFilter) : "";
   const modelTotals = new Map<string, { totalTokens: number; userCount: number }>();
   const refNowMs = todayDate === localTodayDateKey() ? Date.now() : Date.parse(`${todayDate}T23:59:59.999Z`);
 

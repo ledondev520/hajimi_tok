@@ -8,6 +8,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { computeArenaBoard, type ArenaRawEntry } from "../src/arena/arenaApi";
+import { formatCompactModelName } from "../src/lib/models";
+import { resolveModelStyle } from "../src/lib/modelStyle";
 
 const TODAY = "2026-06-21";
 
@@ -71,7 +73,7 @@ describe("computeArenaBoard 7d/today freshness", () => {
     expect(weekBoard.benchmarks.totalCostUsd).toBe(5);
     expect(weekBoard.benchmarks.avgCacheHitRate).toBeCloseTo(0.8, 4);
     expect(weekBoard.benchmarks.avgTps).toBe(50);
-    expect(weekBoard.availableModels.map((m) => m.modelName)).toEqual(["Gemini 4 Helium"]);
+    expect(weekBoard.availableModels.map((m) => m.modelName)).toEqual(["Gemini Helium"]);
 
     const neonBoard = computeArenaBoard([stale, active], "7d", "tokens", "active", TODAY, "Gemini 4 Neon");
     expect(neonBoard.rows).toHaveLength(0);
@@ -81,7 +83,7 @@ describe("computeArenaBoard 7d/today freshness", () => {
     const staleAll = allBoard.rows[0];
     expect(staleAll.userUid).toBe("TTT");
     expect([staleAll.tokens, staleAll.cacheHitRate, staleAll.avgTps]).toEqual([900_000_000, 0.94, 56.5]);
-    expect(staleAll.primaryModel).toBe("Gemini 4 Neon");
+    expect(staleAll.primaryModel).toBe("Gemini Neon");
   });
 
   it("prevents stale 7d and today entries from topping cache or tps sorts", () => {
@@ -138,5 +140,46 @@ describe("computeArenaBoard 7d/today freshness", () => {
     const fnBody = sql.slice(fnStart, fnEnd);
     expect(fnBody).not.toContain("interval '14 days'");
     expect(fnBody.match(/interval '7 days'/g)?.length).toBe(8);
+  });
+
+  it("merges Gemini 4 / unversioned / group-auto variants into a single canonical model across Arena and charts", () => {
+    const u1 = mkEntry({
+      user_uid: "u1",
+      synced_at: "2026-06-21T02:00:00Z",
+      week_tokens: 1_000,
+      week_models: [
+        { m: "Gemini 4 Neon", t: 600, c: 2, n: 6, h: 0.9, tps: 50 },
+        { m: "Gemini Neon", t: 400, c: 1, n: 4, h: 0.65, tps: 100 },
+        { m: "group/auto-gemini-4-carbon", t: 200, c: 0.5, n: 2, h: 0.8, tps: 40 },
+      ],
+    });
+    const u2 = mkEntry({
+      user_uid: "u2",
+      synced_at: "2026-06-21T02:00:00Z",
+      week_tokens: 500,
+      week_models: [{ m: "Gemini Carbon", t: 500, c: 1.5, n: 5, h: 0.9, tps: 60 }],
+    });
+
+    const board = computeArenaBoard([u1, u2], "7d", "tokens", "u1", TODAY);
+    expect(board.availableModels.map((m) => m.modelName)).toEqual(["Gemini Neon", "Gemini Carbon"]);
+    expect(board.availableModels[1].totalTokens).toBe(700);
+    expect(board.availableModels[1].userCount).toBe(2);
+
+    const byLegacyFilter = computeArenaBoard([u1, u2], "7d", "tokens", "u1", TODAY, "Gemini 4 Neon");
+    expect(byLegacyFilter.rows).toHaveLength(1);
+    expect(byLegacyFilter.rows[0].tokens).toBe(1000);
+    expect(byLegacyFilter.rows[0].costUsd).toBe(3);
+    expect(byLegacyFilter.rows[0].callCount).toBe(10);
+    expect(byLegacyFilter.rows[0].cacheHitRate).toBeCloseTo(0.8, 4);
+    expect(byLegacyFilter.rows[0].avgTps).toBeCloseTo(70, 2);
+
+    expect(formatCompactModelName("Gemini Neon")).toBe("Neon");
+    expect(formatCompactModelName("Gemini 4 Neon")).toBe("Neon");
+    const s1 = resolveModelStyle("Gemini Neon (High)", 0);
+    const s2 = resolveModelStyle("Gemini 4 Neon (XHigh)", 0);
+    expect(s1.familyKey).toBe("neon");
+    expect(s1.shortLabel).toBe("Neon");
+    expect(s1.familyKey).toBe(s2.familyKey);
+    expect(s1.color).toBe(s2.color);
   });
 });
