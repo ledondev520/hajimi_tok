@@ -4,12 +4,12 @@
 - `pricing.ts`｜Google / Anthropic 官方标准 API 模型单价预设与成本计算
 - `workspaceNormalize.ts`｜git/T3/Swarm 工作树项目归并、未绑定与临时目录合为「临时对话」及无调用空壳会话过滤
 - `t3Threads.ts`｜`~/.t3/userdata/statev2.sqlite` 零拷贝优先只读索引（共享实例 + 短窗复用），关联同 T3 线程多次 `fresh_session` 运行与 T3 `/btw`（`sideChat`）/委派子线程父级归属、还原正式标题并同步 T3 侧归档/删除状态
-- `scanCache.ts`｜扫描结果持久化磁盘索引（`~/.hamiji-sta/scan-cache/*.json.gz`，自动跟踪源码（含 `piScanner.ts`）与费率指纹免手工维护，异步线程池 gzip 压缩防阻塞 HTTP 主线程与 8s 防抖落盘）
+- `scanCache.ts`｜扫描结果持久化磁盘索引（`~/.hamiji-sta/scan-cache/*.json.gz`，自动跟踪源码（含 `piScanner.ts`）与费率指纹免手工维护，异步线程池 gzip 压缩防阻塞 HTTP 主线程与 8s 防抖落盘）及已删会话永久紧凑历史账本（`*.archive.json.gz`，不随代码/费率指纹失效）
 - `scannerParsers.ts`｜底层只读解析辅助层：零拷贝优先 SQLite 打开器（`openSqliteSafe`，活跃 WAL 直读 `busy_timeout=1000ms` 减少大库无效拷贝回退）、`pbtxt` 标注解码、`transcript.jsonl` 非推理大行快扫（含 Antigravity 配额耗尽报错捕获）与双源步骤 $O(N)$ 配对融合
 - `piScanner.ts`｜Pi 与 omp（Oh My Pi）独立会话数据源采集模块（递归只读扫描 `~/.pi/agent/sessions/**/*.jsonl` 与 `~/.omp/agent/sessions/**/*.jsonl`，仅采集 `provider=google-ai-ultra` 的 assistant 消息与 429 限流报错事件，支持 omp 标题、`inheritedThroughEntryId` 与旧版 `tan-fork-boundary` 继承防复算，标记条目缺失时 fail-open 保留新用量，排除其他 provider 与凭证文件，4s TTL + 文件指纹增量缓存 + 闭包态磁盘种子防重复同步落盘）
 - `opencodeScanner.ts`｜OpenCode Google AI Ultra 独立会话数据源只读 SQLite 采集模块（零拷贝只读 `~/.local/share/opencode/opencode.db` 的 `session_v2` / `session_message` 表，仅采集 `providerID=google-ai-plan` 且过滤 fork 继承消息并捕获 429 报错事件，严禁读取凭证表，4s TTL + DB/WAL 指纹缓存）
 - `thirdPartyQuota.ts`｜第三方 Google AI Ultra 独立池（Pi / omp / OpenCode）固定周期（默认 `2026-12-10 ~ 2027-01-09`）上限核算（由官方 7d 周满额反算直判 20x `$200` / 5x `$60`，支持环境变量覆写）与 429 限流触顶判定纯函数模块
-- `scanner.ts`｜主扫描编排器 + 闭包态持久化磁盘索引（仅首次冷建档同步落盘、日常增量异步防抖）+ `peek()` 快照直返（含 `conversation_summaries.db` 指纹复用与瞬态读失败回退旧索引/前缀命中冷缓存防雪崩、`/btw` 与分叉会话继承旧步剥离、工作区归并、T3 线程关联与归档继承、空壳过滤）
+- `scanner.ts`｜主扫描编排器 + 闭包态持久化磁盘索引（仅首次冷建档同步落盘、日常增量异步防抖）+ 已删会话自动转存永久历史账本防清盘掉统计 + `peek()` 快照直返（含 `conversation_summaries.db` 指纹复用与瞬态读失败回退旧索引/前缀命中冷缓存防雪崩、`/btw` 与分叉会话继承旧步剥离、工作区归并、T3 线程关联与归档继承、空壳过滤）
 - `sources.ts`｜本机原生 Antigravity（含 `antigravity-cli` 与多账号切号自动拆源 `native:<hash>`）、T3 Code 多账号与第三方 Google AI Ultra 独立月度池（Pi `~/.pi/agent/sessions`、omp `~/.omp/agent/sessions`、OpenCode `~/.local/share/opencode/opencode.db`）自动发现（16KB 头部快读、跳过 T3 已禁用 `enabled=false` 实例并单独导出 `discoverDisabledLocalDataDirs` 保留成就累计、优先采纳最新隔离登录邮箱支持无感换号、第三方 Ultra 源零凭证读取且严格拆源隔离）、同 Google 账号无侵入归并与 `live-quota.json` 精准绑定
 - `nativeAccountTimeline.ts`｜原生 Antigravity 单目录多账号自动分账核心（`native-account-timeline.json` 原子读写、`app_storage.json` 与 `cli-*.log` 增量/二分回填、按步时间戳切片归属、配额耗尽事件隔离、`live-quota.json` 换号前旧号归档与新号镜像、脱敏展示名消歧与 `legacyStateOwnerEmail` 锁定）
 - `quotaCycle.ts`｜按配额池切分 5h / 7d 周期与倒计时（含 `WeakMap` 预解析时间戳与分池升序时间线索引）

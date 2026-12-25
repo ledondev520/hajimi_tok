@@ -1,6 +1,6 @@
 /**
  * Input: vitest、node:fs/os/path/sqlite/http/zlib，以及 ../server/{aggregator,scannerParsers,scanner,piScanner,protobuf,app,multiSource}。
- * Output: 验证 transcript.jsonl 增量追加/半行/截断回退、SQLite gen_metadata 主键尾部增量扫描、主/Pi 扫描器闭包态磁盘种子防重复同步 gzipSync、conversation_summaries.db 瞬态失败保缓存防雪崩、getConversationDetail 15s~45s 后台异步刷新、GET /api/sources?lite=1 与静态 PNG ETag/304 缓存。
+ * Output: 验证 transcript.jsonl 增量追加/半行/截断回退、SQLite gen_metadata 主键尾部增量扫描、主/Pi 扫描器闭包态磁盘种子防重复同步 gzipSync、已删会话自动转存永久历史账本保统计、conversation_summaries.db 瞬态失败保缓存防雪崩、getConversationDetail 15s~45s 后台异步刷新、GET /api/sources?lite=1 与静态 PNG ETag/304 缓存。
  * Pos: 活跃长会话增量解析与静态/元数据快路径单元测试套件（tests/incrementalScan.test.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -339,5 +339,32 @@ describe("扫描缓存防同步阻塞、summaryDb 容错与详情 stale-while-re
     vi.advanceTimersByTime(50_000);
     expect(svc.getConversationDetail(convId, undefined, true)?.inputTokens).toBe(5000);
     expect(scanCalls).toBe(3);
+  });
+
+  it("清理磁盘删除旧会话后自动转存永久历史账本，重启且无 scan-cache 时仍保留累计 token", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "mitok-archive-keep-"));
+    tempDirs.push(root);
+    const cachePath = path.join(root, "state", "scan-cache", "demo.json.gz");
+    writeJsonlConv(root, "conv-del-1", 4000);
+    writeJsonlConv(root, "conv-keep-1", 1000);
+
+    const scanner1 = createTelemetryScanner(root, undefined, null, undefined, cachePath);
+    const s1 = scanner1.scan(true);
+    expect(s1.conversations).toHaveLength(2);
+    const delTokens = s1.conversations.find((c) => c.conversationId === "conv-del-1")!.totalTokens;
+    expect(delTokens).toBeGreaterThan(0);
+
+    // 模拟用户清理磁盘删除 conv-del-1，再次扫描应自动转存到 .archive.json.gz
+    fs.rmSync(path.join(root, "brain", "conv-del-1"), { recursive: true, force: true });
+    const s2 = scanner1.scan(true);
+    expect(s2.conversations.map((c) => c.conversationId).sort()).toEqual(["conv-del-1", "conv-keep-1"]);
+    expect(s2.conversations.find((c) => c.conversationId === "conv-del-1")?.archived).toBe(true);
+
+    // 删除常规 scan-cache 模拟重启/代码升级，新扫描器仍从永久历史账本恢复已删会话统计
+    if (fs.existsSync(cachePath)) fs.rmSync(cachePath, { force: true });
+    const scanner2 = createTelemetryScanner(root, undefined, null, undefined, cachePath);
+    const s3 = scanner2.scan(true);
+    expect(s3.conversations.find((c) => c.conversationId === "conv-del-1")?.totalTokens).toBe(delTokens);
+    expect(s3.conversations.find((c) => c.conversationId === "conv-keep-1")?.totalTokens).toBeGreaterThan(0);
   });
 });

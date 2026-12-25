@@ -13,7 +13,13 @@ import type { PoolQuotaExhaustedEvent, TelemetryScanSnapshot } from "./adapter";
 import { calculateStepCost, DEFAULT_MODEL_PRICING, matchModelRate } from "./pricing";
 import { matchesModelQuery } from "./quotaCycle";
 import { decodeGenMetadata, type ParsedGenMetadata } from "./protobuf";
-import { createPersistentScanCache, internStepRecords } from "./scanCache";
+import {
+  createPersistentScanCache,
+  internStepRecords,
+  loadArchiveHistory,
+  resolveArchiveHistoryPath,
+  saveArchiveHistory,
+} from "./scanCache";
 import {
   getFileMtimeMs,
   getFileSig,
@@ -94,7 +100,9 @@ export function createTelemetryScanner(
   const rates = customRates && customRates.length > 0 ? customRates : DEFAULT_MODEL_PRICING; // 生效单价表
   const t3ThreadIndex = sharedT3ThreadIndex ?? createT3ThreadIndex(openSqliteSafe, t3UserdataDir); // T3 线程与正式标题只读索引器（多源模式共享单例）
   const diskCache = scanCachePath ? createPersistentScanCache(scanCachePath, dataDir, rates) : null; // 可选落盘扫描索引（加速重启冷启动与 CLI）
+  const archivePath = scanCachePath ? resolveArchiveHistoryPath(scanCachePath) : null; // 已删会话的永久历史账本路径
   const cache = new Map<string, CachedConversationEntry>(); // 会话级增量缓存
+  const archivedHistory = new Map<string, ConversationDetail>(); // 已删会话永久历史（避免清理磁盘后 token 统计掉数）
   let diskCacheLoaded = false; // 是否已从磁盘加载冷启动快照
   let hasDiskCacheSeed = false; // 是否已存在可用的磁盘缓存种子（决定首次建档后走异步防抖落盘）
   const SCAN_TTL_MS = 4000; // 短时扫描结果复用窗口（4s），避免单次多源汇总或切池期间重复 stat/SQLite 阻塞
@@ -137,6 +145,9 @@ export function createTelemetryScanner(
         const loaded = diskCache.load();
         hasDiskCacheSeed = loaded.size > 0;
         for (const [k, v] of loaded.entries()) cache.set(k, v);
+        if (archivePath) {
+          for (const [k, v] of loadArchiveHistory(archivePath).entries()) archivedHistory.set(k, v);
+        }
       }
       let changed = forceRefresh || lastSnapshot === null;
       let parsedCount = 0;
@@ -431,9 +442,31 @@ export function createTelemetryScanner(
         conversations.push(detail);
       }
 
-      // 4. 清理过期缓存；若本轮零文件变更且零淘汰，直接复用既有快照跳过重排与二次标注解析
+      // 4. 清理过期缓存（已删会话有 token 消耗时先转入永久历史账本，避免清硬盘掉统计）；若本轮零变更零淘汰则复用既有快照
       let evicted = false;
-      for (const k of cache.keys()) if (!allIds.has(k)) { cache.delete(k); activeTailCache.delete(k); changed = true; evicted = true; }
+      let archiveDirty = false;
+      for (const k of cache.keys()) {
+        if (!allIds.has(k)) {
+          const prev = cache.get(k);
+          if (archivePath && prev && prev.detail.totalTokens > 0) {
+            const old = archivedHistory.get(k);
+            if (!old || prev.detail.totalTokens >= old.totalTokens) {
+              archivedHistory.set(k, { ...prev.detail, archived: true });
+              archiveDirty = true;
+            }
+          }
+          cache.delete(k);
+          activeTailCache.delete(k);
+          changed = true;
+          evicted = true;
+        }
+      }
+      if (archiveDirty && archivePath) {
+        saveArchiveHistory(archivePath, dataDir, archivedHistory);
+      }
+      for (const [id, detail] of archivedHistory.entries()) {
+        if (!allIds.has(id)) conversations.push(detail);
+      }
       if (!changed && !evicted && !hadAnyReadError && !summaryReadFailed && lastSnapshot && lastSnapshot.health.warnings.length === 0) {
         lastScanAt = Date.now();
         return lastSnapshot;

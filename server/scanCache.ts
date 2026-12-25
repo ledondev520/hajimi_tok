@@ -1,6 +1,6 @@
 /**
  * Input: node:crypto、node:fs、node:path、node:zlib 与 ../src/types/telemetry 类型契约。
- * Output: 导出 resolveScanCachePath、computePricingSig、internStepRecords 与 createPersistentScanCache，提供带 schema/费率指纹校验、字符串驻留瘦身与流式紧凑 NDJSON 落盘的扫描缓存持久化能力。
+ * Output: 导出 resolveScanCachePath、resolveArchiveHistoryPath、loadArchiveHistory、saveArchiveHistory、computePricingSig、internStepRecords 与 createPersistentScanCache，提供带 schema/费率指纹校验、字符串驻留瘦身、已删会话永久历史归档与流式紧凑 NDJSON 落盘的扫描缓存持久化能力。
  * Pos: 服务端本地扫描索引持久化层，将 150+ 会话库与轨迹解析结果以紧凑元组 NDJSON+gzip 缓存至 ~/.hamiji-sta/scan-cache/*.json.gz，显著压低常驻 RSS 内存并消除大对象序列化主线程抖动。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -130,6 +130,57 @@ export function computePricingSig(rates: ModelPriceRate[]): string {
 export function resolveScanCachePath(stateRootDir: string, dataDir: string): string {
   const hash = crypto.createHash("sha1").update(path.resolve(dataDir)).digest("hex").slice(0, 12);
   return path.join(stateRootDir, "scan-cache", `${hash}.json.gz`);
+}
+
+/** 伴随扫描缓存的永久已删会话历史账本路径（不受 codeSig/pricingSig 升级失效影响） */
+export function resolveArchiveHistoryPath(cachePath: string): string {
+  return cachePath.endsWith(".json.gz") ? `${cachePath.slice(0, -8)}.archive.json.gz` : `${cachePath}.archive.json.gz`;
+}
+
+/** 读取已删会话的永久紧凑历史账本（缺失或损坏时静默返回空 Map） */
+export function loadArchiveHistory(archivePath: string): Map<string, ConversationDetail> {
+  const out = new Map<string, ConversationDetail>();
+  if (!archivePath || !fs.existsSync(archivePath)) return out;
+  try {
+    const raw = fs.readFileSync(archivePath);
+    const buf = raw[0] === 0x1f && raw[1] === 0x8b ? zlib.gunzipSync(raw) : raw;
+    let pos = 0;
+    let nl = buf.indexOf(10, pos);
+    if (nl < 0) nl = buf.length;
+    const header = JSON.parse(buf.toString("utf8", pos, nl)) as { v?: number; strs?: string[] };
+    pos = nl + 1;
+    if (header.v !== 2 || !Array.isArray(header.strs)) return out;
+    const strs = header.strs.map(internStr);
+    while (pos < buf.length) {
+      nl = buf.indexOf(10, pos);
+      if (nl < 0) nl = buf.length;
+      if (nl > pos) {
+        const tuple = JSON.parse(buf.toString("utf8", pos, nl)) as [string, string, string, Omit<ConversationDetail, "steps">, CompactStepTuple[]];
+        if (Array.isArray(tuple) && typeof tuple[0] === "string" && tuple[3] && Array.isArray(tuple[4])) {
+          const detail: ConversationDetail = { ...tuple[3], archived: true, steps: internStepRecords(decodeCompactSteps(tuple[4], strs)) };
+          out.set(tuple[0], detail);
+        }
+      }
+      pos = nl + 1;
+    }
+  } catch {
+    out.clear();
+  }
+  return out;
+}
+
+/** 将已删会话历史账本以紧凑 NDJSON+gzip 原子落盘（保留历史累计，不受后续磁盘清理影响） */
+export function saveArchiveHistory(archivePath: string, dataDir: string, entries: Map<string, ConversationDetail>): void {
+  if (!archivePath || entries.size === 0) return;
+  try {
+    const wrapped = new Map<string, PersistedScanEntry>();
+    for (const [id, detail] of entries.entries()) {
+      wrapped.set(id, { fingerprint: "archived", readMode: "none", detail });
+    }
+    writeAtomicSync(archivePath, serializeCompactSync(path.resolve(dataDir), "archive", "archive", wrapped));
+  } catch {
+    /* 磁盘不可写时静默忽略 */
+  }
 }
 
 function buildStringTable(entries: Map<string, PersistedScanEntry>): { strs: string[]; idOf: (s: string) => number } {
