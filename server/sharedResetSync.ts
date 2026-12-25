@@ -27,6 +27,7 @@ export interface VerifiedEarlyResetSignal {
   pool: "gemini" | "claude";
   cycleStartIso: string;
   prevCycleStartIso: string;
+  keepCycleEnd?: boolean;
 }
 
 /** 校验 Supabase URL 仅允许 https（或本地环回测试地址） */
@@ -84,6 +85,7 @@ export function extractVerifiedEarlyResetReports(
       pool,
       cycleStartIso: new Date(startMs).toISOString(),
       prevCycleStartIso: new Date(prevMs).toISOString(),
+      ...(obj.keepCycleEnd === true ? { keepCycleEnd: true } : {}),
     });
   }
   return out;
@@ -183,6 +185,7 @@ export async function reportOfficialResetsToSupabase(options?: {
           p_pool: sig.pool,
           p_cycle_start_at: sig.cycleStartIso,
           p_prev_cycle_start_at: sig.prevCycleStartIso,
+          ...(sig.keepCycleEnd ? { p_keep_cycle_end: true } : {}),
         }),
         signal: AbortSignal.timeout(options?.timeoutMs ?? 8_000),
       });

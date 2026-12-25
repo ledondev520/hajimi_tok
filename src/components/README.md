@@ -19,7 +19,7 @@
 - `ConversationDetailDialog.tsx`｜单会话响应式明细弹窗（移动端 76svh 底部安全抽屉与固定顶栏关闭、一键复制完整 UUID 与键盘/按钮上下切换相邻会话、主会话+子代理「全部汇总」与成员切换条、2×2 汇总格、Swarm/Orchestrator 标、Top6 可展开工具条并集成 `ConversationCacheRateChart`）
 - `ConversationStepList.tsx`｜会话单步明细响应式列表（移动端单层滚动 15 轮首屏卡片流、桌面端零横滑精简表、汇总视图归属成员标、多模型色点、缓存失效/工具快筛与分页加载）
 - `ResetCalendarPage.tsx`｜`/calendar` 配额重置月历页（免手工登记纯浏览视图，全池直出，以 Google / Claude 品牌 Logo 替代池色块，隐藏已作废 `+7d` 幽灵并合并同日实测自然重置，仅保留绿/黄两态区分自然与提前重置，提供下轮倒计时速览与隐私脱敏账号切换，支持 SPA 无缝切回主面板）
-- `ResetCalendarList.tsx`｜重置日历配套子组件（`PoolBrandMark` 品牌图标、`cleanDisplayResetNote` 系统冗余备注降噪、极简二项图例、选中日详情面板、带自然/提前类型标注、Gemini/Claude 快捷筛选、点击定位月历与 5 秒两步确认删记录的精简清单）
+- `ResetCalendarList.tsx`｜重置日历配套子组件（`PoolBrandMark` 品牌图标、`cleanDisplayResetNote` 系统冗余备注降噪、极简二项图例、选中日详情面板、带自然/提前/`keepCycleEnd` 中途重置类型标注、Gemini/Claude 快捷筛选、点击定位月历与 5 秒两步确认删记录的精简清单）
 - `CompactHookIndicator.tsx`｜顶栏右上角极简上下文提醒绿/红状态灯按钮（动态展示当前阈值如 `400K`/`300K`，无弹窗，悬浮看状态、点击切换关闭/一键修复或复检，非本机环回来源零请求静默跳过）
 - `ThemeSwitcher.tsx`｜顶栏主题配色弹窗（明暗切换、按是否含远端同步动态区分「全机累计 / 本机累计」的 18 档 3×6 日夜头像装扮解锁栏与本机/同步/停用历史极简图标拆解、经典原版 + 7 套风格主题 2×4 缩略卡实时预览、移动端视口安全定位）与一键明暗切换控件
 - `GithubRepoButton.tsx`｜顶栏右上角极简 GitHub 仓库跳转图标按钮（新标签页直达本项目 GitHub 仓库）

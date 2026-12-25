@@ -1,7 +1,7 @@
 /**
  * Input: node:fs、node:os、node:path、./adapter、./quotaCycle、../src/lib/cacheTtl 与 ../src/types/telemetry 类型契约。
- * Output: 导出 CachedRawTtl、RAW_TTL_CACHE、getLiveQuotaFileSig、toLocalBucketKeys、stripSteps、projectConversationSteps、computePrevCycleComparison、applyQuotaExhaustionToLiveQuota 与 filterContradictedSharedResets。
- * Pos: 服务端聚合计算辅助层，提供 TTL 缓存引用表、15 分钟日桶键缓存、轻量列表剥离、跨周期单步精确投影、紧邻上周期环比汇总、官方配额耗尽报错归零校准及被实时配额证伪的共识重置过滤（server/aggregatorHelpers.ts）。
+ * Output: 导出 CachedRawTtl、RAW_TTL_CACHE、getLiveQuotaFileSig、toLocalBucketKeys、stripSteps、projectConversationSteps、computePrevCycleComparison、applyQuotaExhaustionToLiveQuota、filterContradictedSharedResets 与 detectMidCycleRefills。
+ * Pos: 服务端聚合计算辅助层，提供 TTL 缓存引用表、15 分钟日桶键缓存、轻量列表剥离、跨周期单步精确投影、紧邻上周期环比汇总、官方配额耗尽报错归零校准、被实时配额证伪的共识重置过滤及同到期中途补满检测（server/aggregatorHelpers.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import fs from "node:fs";
@@ -14,6 +14,7 @@ import type {
   LivePoolQuotaSnapshot,
   QuotaResetEvent,
   StepUsageRecord,
+  WeeklyQuotaCalibration,
 } from "../src/types/telemetry";
 import type { PoolQuotaExhaustedEvent } from "./adapter";
 import { analyzeStepCacheTtl } from "../src/lib/cacheTtl";
@@ -300,10 +301,74 @@ export function filterContradictedSharedResets(
   }
   if (!bounds.gemini && !bounds.claude) return resets;
   return resets.filter((r) => {
-    if (r.source !== "shared" || (r.pool !== "gemini" && r.pool !== "claude")) return true;
+    if (r.source !== "shared" || r.keepCycleEnd || (r.pool !== "gemini" && r.pool !== "claude")) return true;
     const bound = bounds[r.pool];
     if (!bound) return true;
     const tsMs = Date.parse(r.timestamp);
     return !(Number.isFinite(tsMs) && tsMs > bound.startMs + SHARED_RESET_JITTER_MS && tsMs <= bound.sampledMs);
   });
+}
+
+const REFILL_MIN_JUMP_PP = 15; // 同到期时刻剩余%跳升 >=15pp 判定为官方中途补满/重置
+const REFILL_BURST_GAP_MS = 2 * 3_600_000; // 倒扫新调用突发起点时的停顿切分间隔（2 小时）
+
+/** 自动检测“到期时间未变但剩余%大幅跳升（含回到 100%）”的官方中途重置，反推重置发生时刻与原窗口起点 */
+export function detectMidCycleRefills(
+  liveSnapshots: Record<string, LivePoolQuotaSnapshot>,
+  allDetails: ConversationDetail[],
+  curResets: QuotaResetEvent[],
+  calibrations: Record<string, WeeklyQuotaCalibration>,
+  nowMs: number,
+  useEnvAnchors: boolean
+): Partial<Record<"gemini" | "claude", { refillAtMs: number; prevWindowStartMs: number }>> {
+  const out: Partial<Record<"gemini" | "claude", { refillAtMs: number; prevWindowStartMs: number }>> = {};
+  for (const [poolKey, poolName] of [["pool:gemini", "gemini"], ["pool:claude", "claude"]] as const) {
+    const snap = liveSnapshots[poolKey];
+    if (!snap?.resetTime || !Number.isFinite(snap.remainingPct)) continue;
+    const resetMs = Date.parse(snap.resetTime);
+    const sampledMs = Date.parse(snap.updatedAt);
+    if (!Number.isFinite(resetMs) || !Number.isFinite(sampledMs)) continue;
+    if (resetMs <= nowMs || resetMs - nowMs > SEVEN_DAYS_MS + 600_000) continue;
+
+    const curWin = computeQuotaCycleWindow(allDetails, poolKey, "7d", undefined, nowMs, useEnvAnchors, curResets).quotaWindow;
+    if (curWin.isIdleReset || !curWin.windowStart || !curWin.windowEnd) continue;
+    const curWinStartMs = Date.parse(curWin.windowStart);
+    const curWinEndMs = Date.parse(curWin.windowEnd);
+    if (!Number.isFinite(curWinStartMs) || !Number.isFinite(curWinEndMs)) continue;
+    if (Math.abs(resetMs - curWinEndMs) > 3_600_000) continue;
+
+    const prevCal = calibrations[`${poolKey}:${curWin.windowStart}`];
+    if (!prevCal || prevCal.calibratedTokens <= 0) continue;
+    const prevCalAtMs = Date.parse(prevCal.calibratedAt);
+    if (!Number.isFinite(prevCalAtMs) || sampledMs <= prevCalAtMs) continue;
+    if (snap.remainingPct - prevCal.remainingPct < REFILL_MIN_JUMP_PP) continue;
+
+    let refillAtMs = sampledMs;
+    if (snap.remainingPct < 99.5) {
+      const stepTimes: number[] = [];
+      for (const conv of allDetails) {
+        const tsList = getStepsTimestampMs(conv.steps);
+        for (let i = 0; i < conv.steps.length; i++) {
+          const t = tsList[i];
+          if (t > prevCalAtMs && t <= sampledMs && matchesModelQuery(conv.steps[i].modelName, conv.steps[i].modelId, poolKey)) {
+            stepTimes.push(t);
+          }
+        }
+      }
+      if (stepTimes.length > 0) {
+        stepTimes.sort((a, b) => a - b);
+        let burstStart = stepTimes[stepTimes.length - 1];
+        for (let i = stepTimes.length - 2; i >= 0; i--) {
+          if (burstStart - stepTimes[i] >= REFILL_BURST_GAP_MS) break;
+          burstStart = stepTimes[i];
+        }
+        refillAtMs = burstStart;
+      }
+    }
+
+    if (refillAtMs > curWinStartMs + 3_600_000 && refillAtMs < curWinEndMs - 60_000) {
+      out[poolName] = { refillAtMs, prevWindowStartMs: curWinStartMs };
+    }
+  }
+  return out;
 }

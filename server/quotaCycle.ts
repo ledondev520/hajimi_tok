@@ -162,30 +162,36 @@ export function resolveQuotaCycleBlocks(
   entries: Array<{ tsMs: number; totalTokens: number }>,
   durationMs: number,
   nowMs: number,
-  seedAnchorMs?: number | number[]
+  seedAnchorMs?: number | Array<number | { tsMs: number; keepCycleEnd?: boolean }>
 ): { active: CycleBlock; prev: CycleBlock | null; blocks: CycleBlock[] } {
-  // 0. 归一化并排序所有已生效的重置锚点（<= nowMs），过滤重复点
+  // 0. 归一化并排序所有已生效的重置锚点（<= nowMs），过滤重复点（同时间戳任一带 keepCycleEnd 则保留）
   const rawAnchors = Array.isArray(seedAnchorMs)
     ? seedAnchorMs
     : seedAnchorMs !== undefined
       ? [seedAnchorMs]
       : [];
-  const anchors = [
-    ...new Set(rawAnchors.filter((a) => Number.isFinite(a) && a > 0 && a <= nowMs)),
-  ].sort((a, b) => a - b);
+  const anchorMap = new Map<number, boolean>();
+  for (const item of rawAnchors) {
+    const tsMs = typeof item === "number" ? item : item?.tsMs;
+    const keepCycleEnd = typeof item === "number" ? false : Boolean(item?.keepCycleEnd);
+    if (!Number.isFinite(tsMs) || tsMs <= 0 || tsMs > nowMs) continue;
+    anchorMap.set(tsMs, Boolean(anchorMap.get(tsMs) || keepCycleEnd));
+  }
+  const anchors = [...anchorMap.entries()]
+    .map(([tsMs, keepCycleEnd]) => ({ tsMs, keepCycleEnd }))
+    .sort((a, b) => a.tsMs - b.tsMs);
   let anchorCursor = 0;
 
   const blocks: Array<{ startMs: number; endMs: number; totalTokens: number }> = [];
 
-  // 将所有 <= upToMs 的锚点依次落盘为新周期起点，并截断前序未到期周期
+  // 将所有 <= upToMs 的锚点依次落盘为新周期起点；keepCycleEnd=true 沿用前序未到期周期终点
   const flushAnchorsUpTo = (upToMs: number) => {
-    while (anchorCursor < anchors.length && anchors[anchorCursor] <= upToMs) {
-      const a = anchors[anchorCursor++];
+    while (anchorCursor < anchors.length && anchors[anchorCursor].tsMs <= upToMs) {
+      const { tsMs: a, keepCycleEnd } = anchors[anchorCursor++];
       const prev = blocks[blocks.length - 1];
-      if (prev && prev.endMs > a) {
-        prev.endMs = a;
-      }
-      blocks.push({ startMs: a, endMs: a + durationMs, totalTokens: 0 });
+      const inheritedEndMs = keepCycleEnd && prev && prev.endMs > a ? prev.endMs : 0;
+      if (prev && prev.endMs > a) prev.endMs = a;
+      blocks.push({ startMs: a, endMs: inheritedEndMs > a ? inheritedEndMs : a + durationMs, totalTokens: 0 });
     }
   };
 
@@ -195,7 +201,10 @@ export function resolveQuotaCycleBlocks(
     const last = blocks[blocks.length - 1];
     if (!last || item.tsMs >= last.endMs) {
       const rawEnd = item.tsMs + durationMs;
-      const cappedEnd = nextAnchor !== undefined && item.tsMs < nextAnchor ? Math.min(rawEnd, nextAnchor) : rawEnd;
+      const cappedEnd =
+        nextAnchor !== undefined && !nextAnchor.keepCycleEnd && item.tsMs < nextAnchor.tsMs
+          ? Math.min(rawEnd, nextAnchor.tsMs)
+          : rawEnd;
       blocks.push({
         startMs: item.tsMs,
         endMs: cappedEnd,
@@ -303,18 +312,18 @@ export function computeQuotaCycleWindow(
 
   // 1.1. 分池推算各自的 5h 与 7d 周期块（融合可选环境变量锚点与用户登记的历史重置时间）
   const anchors = useCalibration ? getCalibratedAnchors() : {};
-  const collect7dAnchors = (pool: "claude" | "gemini" | "all"): number[] => {
-    const list: number[] = [];
-    if (pool === "claude" && anchors.claude7dMs) list.push(anchors.claude7dMs);
-    if (pool === "gemini" && anchors.gemini7dMs) list.push(anchors.gemini7dMs);
+  const collect7dAnchors = (pool: "claude" | "gemini" | "all"): Array<{ tsMs: number; keepCycleEnd?: boolean }> => {
+    const list: Array<{ tsMs: number; keepCycleEnd?: boolean }> = [];
+    if (pool === "claude" && anchors.claude7dMs) list.push({ tsMs: anchors.claude7dMs });
+    if (pool === "gemini" && anchors.gemini7dMs) list.push({ tsMs: anchors.gemini7dMs });
     if (pool === "all") {
-      if (anchors.gemini7dMs) list.push(anchors.gemini7dMs);
-      if (anchors.claude7dMs) list.push(anchors.claude7dMs);
+      if (anchors.gemini7dMs) list.push({ tsMs: anchors.gemini7dMs });
+      if (anchors.claude7dMs) list.push({ tsMs: anchors.claude7dMs });
     }
     for (const r of registeredResets) {
       if (pool === "all" || r.pool === "all" || r.pool === pool) {
         const ms = Date.parse(r.timestamp);
-        if (Number.isFinite(ms) && ms > 0) list.push(ms);
+        if (Number.isFinite(ms) && ms > 0) list.push({ tsMs: ms, keepCycleEnd: r.keepCycleEnd === true });
       }
     }
     return list;

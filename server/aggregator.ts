@@ -9,7 +9,7 @@ import type {
   GlobalKpiTotals, LivePoolQuotaSnapshot, ModelPriceRate, ModelUsageBreakdown, QuotaCycleMode, QuotaResetEvent,
   StepUsageRecord, TelemetryFilterOptions, TelemetryProvider, UsageTimeBucket, WorkspaceUsageBreakdown,
 } from "../src/types/telemetry";
-import { applyQuotaExhaustionToLiveQuota, computePrevCycleComparison, filterContradictedSharedResets, getLiveQuotaFileSig, projectConversationSteps, RAW_TTL_CACHE, stripSteps, toLocalBucketKeys } from "./aggregatorHelpers";
+import { applyQuotaExhaustionToLiveQuota, computePrevCycleComparison, detectMidCycleRefills, filterContradictedSharedResets, getLiveQuotaFileSig, projectConversationSteps, RAW_TTL_CACHE, stripSteps, toLocalBucketKeys } from "./aggregatorHelpers";
 import { DEFAULT_MODEL_PRICING } from "./pricing";
 import { computeQuotaCycleWindow, getStepsTimestampMs, matchesModelQuery, resolveQuotaCycleBlocks, type PoolWindowsOverride } from "./quotaCycle";
 import { createTelemetryScanner, TEMP_CHAT_WORKSPACE } from "./scanner";
@@ -106,33 +106,28 @@ export function createTelemetryService(
     if (resetStore && ((localSig && localSig !== "0") || peerSig) && syncSig !== lastLiveSyncedSig) {
       lastLiveSyncedSig = syncSig;
       const liveSnapshots = readMergedLiveQuota(nowMs);
-      let activePoolWindowStarts: Partial<Record<"gemini" | "claude", number>> | undefined;
-      let naturalDriftPools: Set<"gemini" | "claude"> | undefined;
+      let activePoolWindowStarts: Partial<Record<"gemini" | "claude", number>> | undefined, naturalDriftPools: Set<"gemini" | "claude"> | undefined, midCycleRefills: Partial<Record<"gemini" | "claude", { refillAtMs: number; prevWindowStartMs: number }>> | undefined;
       if (allDetails && allDetails.length > 0 && Object.keys(liveSnapshots).length > 0) {
         const curResets = filterContradictedSharedResets(resetStore.list(), liveSnapshots, nowMs);
-        activePoolWindowStarts = {};
-        naturalDriftPools = new Set();
+        midCycleRefills = calibrationStore ? detectMidCycleRefills(liveSnapshots, allDetails, curResets, calibrationStore.list(), nowMs, useEnvAnchors) : undefined;
+        activePoolWindowStarts = {}; naturalDriftPools = new Set();
         const hasPoolStepInRange = (poolKey: string, startMs: number, endMs: number): boolean => {
           for (const conv of allDetails) {
             const tsList = getStepsTimestampMs(conv.steps);
-            for (let i = 0; i < conv.steps.length; i++) {
-              const t = tsList[i];
-              if (t >= startMs && t < endMs && matchesModelQuery(conv.steps[i].modelName, conv.steps[i].modelId, poolKey)) {
-                return true;
-              }
-            }
+            for (let i = 0; i < conv.steps.length; i++) if (tsList[i] >= startMs && tsList[i] < endMs && matchesModelQuery(conv.steps[i].modelName, conv.steps[i].modelId, poolKey)) return true;
           }
           return false;
         };
         for (const [poolKey, poolName] of [["pool:gemini", "gemini"], ["pool:claude", "claude"]] as const) {
           const snap = liveSnapshots[poolKey];
           if (!snap?.resetTime || snap.remainingPct >= 100) continue;
-          const cycleStartMs = Date.parse(snap.resetTime) - 7 * 86_400_000;
+          const resetMs = Date.parse(snap.resetTime), cycleStartMs = resetMs - 7 * 86_400_000;
           if (!Number.isFinite(cycleStartMs) || cycleStartMs <= 1000) continue;
-          // 跨机先用导致本机首调窗口晚于官方起点 >1h 或处于闲置态时，允许自然到期锚点落盘对齐
+          // 跨机先用导致本机首调窗口晚于官方起点 >1h 或处于闲置态时，允许自然到期锚点落盘对齐（到期已对齐的中途重置除外）
           const curWin = computeQuotaCycleWindow(allDetails, poolKey, "7d", undefined, nowMs, useEnvAnchors, curResets).quotaWindow;
           const curWinStartMs = !curWin.isIdleReset && curWin.windowStart ? Date.parse(curWin.windowStart) : 0;
-          if (curWin.isIdleReset || (curWinStartMs > 0 && curWinStartMs - cycleStartMs > 3_600_000)) naturalDriftPools.add(poolName);
+          const curWinEndMs = !curWin.isIdleReset && curWin.windowEnd ? Date.parse(curWin.windowEnd) : 0;
+          if (curWin.isIdleReset || (curWinStartMs > 0 && curWinStartMs - cycleStartMs > 3_600_000 && (!curWinEndMs || Math.abs(curWinEndMs - resetMs) > 3_600_000))) naturalDriftPools.add(poolName);
           // 站在本次周期起点前一刻（排除本波 ±18h 重置）回溯旧周期，且必须存在该池真实调用，彻底隔离新用户并支持历史波次补报
           const priorResets = curResets.filter((r) => Date.parse(r.timestamp) < cycleStartMs - 18 * 3_600_000);
           const win = computeQuotaCycleWindow(allDetails, poolKey, "7d", undefined, cycleStartMs - 1000, useEnvAnchors, priorResets).quotaWindow;
@@ -144,7 +139,7 @@ export function createTelemetryService(
           }
         }
       }
-      resetStore.syncFromLiveQuota(liveSnapshots, nowMs, activePoolWindowStarts, naturalDriftPools);
+      resetStore.syncFromLiveQuota(liveSnapshots, nowMs, activePoolWindowStarts, naturalDriftPools, midCycleRefills);
     }
     return baseSig;
   };
@@ -620,7 +615,7 @@ export function createTelemetryService(
             }
           }
           const liveStartMs = Number.isFinite(resetMs) ? resetMs - 7 * 86_400_000 : Number.NaN;
-          if (Number.isFinite(liveStartMs) && Math.abs(liveStartMs - winStartMs) > 3_600_000 && !(firstCallInWinMs > 0 && Math.abs(liveStartMs - firstCallInWinMs) <= 3_600_000)) {
+          if (Number.isFinite(liveStartMs) && Math.abs(liveStartMs - winStartMs) > 3_600_000 && !(Number.isFinite(resetMs) && Math.abs(resetMs - winEndMs) <= 3_600_000) && !(firstCallInWinMs > 0 && Math.abs(liveStartMs - firstCallInWinMs) <= 3_600_000)) {
             continue; // 官方 resetTime 属于另一轮周期（既不对齐窗口起点也不对齐窗口首调），拒绝污染旧周期校准
           }
           liveQuota[poolKey] = { ...snap, windowStart: poolWin.windowStart, poolCostUsdAtSample, poolTokensAtSample };

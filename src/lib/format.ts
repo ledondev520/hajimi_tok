@@ -276,6 +276,7 @@ export interface ResetCalendarItem {
   resetOrigin: ResetOriginKind; // 该重置事件的触发性质（自然重置 / 提前重置）
   isShared?: boolean; // 是否来自公共重置表或全网共识同步
   isAutoDetected?: boolean; // 是否由本机 official live-quota 自动捕获
+  keepCycleEnd?: boolean; // 是否为仅补满额度且沿用原到期时刻的中途重置
   timestampMs: number; // 发生/预计时刻毫秒时间戳
   dayKey: string; // 本地 YYYY-MM-DD 日期键
   timeText: string; // 本地 HH:mm 时刻文本
@@ -290,11 +291,11 @@ const NATURAL_ROLLOVER_JITTER_MS = 30 * 60_000; // 与 server/resetStore 对齐�
 
 /** 结合事件来源、同池距上次重置跨度与备注，确定性判定单次重置属于「提前重置」还是「自然重置」（公共表同步本身即官方提前波次） */
 export function classifyResetOrigin(
-  reset: Pick<QuotaResetEvent, "source" | "note">,
+  reset: Pick<QuotaResetEvent, "source" | "note" | "keepCycleEnd">,
   prevSamePoolTsMs: number | null,
   curTsMs: number
 ): ResetOriginKind {
-  if (reset.source === "shared") return "early";
+  if (reset.keepCycleEnd || reset.source === "shared") return "early";
   if (
     prevSamePoolTsMs !== null &&
     curTsMs > prevSamePoolTsMs &&
@@ -331,6 +332,7 @@ export function buildResetCalendarItems(
     .sort((a, b) => a.tsMs - b.tsMs);
 
   const items: ResetCalendarItem[] = [];
+  const priorEnds: Array<{ pool: QuotaResetEvent["pool"]; endMs: number }> = [];
   for (let i = 0; i < sorted.length; i++) {
     const cur = sorted[i];
     let prevSamePoolTsMs: number | null = null;
@@ -344,7 +346,17 @@ export function buildResetCalendarItems(
     const resetOrigin = classifyResetOrigin(cur, prevSamePoolTsMs, cur.tsMs);
     const isShared = cur.source === "shared";
     const isAutoDetected = cur.id.startsWith("auto-live:");
-    const naturalMs = cur.tsMs + SEVEN_DAYS_MS;
+    let naturalMs = cur.tsMs + SEVEN_DAYS_MS;
+    if (cur.keepCycleEnd) {
+      for (let j = priorEnds.length - 1; j >= 0; j--) {
+        const p = priorEnds[j];
+        if (p.endMs > cur.tsMs && (cur.pool === "all" || p.pool === "all" || p.pool === cur.pool)) {
+          naturalMs = p.endMs;
+          break;
+        }
+      }
+    }
+    priorEnds.push({ pool: cur.pool, endMs: naturalMs });
     const nextOverlap = sorted.find(
       (other, j) =>
         j > i &&
@@ -360,6 +372,7 @@ export function buildResetCalendarItems(
       resetOrigin,
       ...(isShared ? { isShared: true } : {}),
       ...(isAutoDetected ? { isAutoDetected: true } : {}),
+      ...(cur.keepCycleEnd ? { keepCycleEnd: true } : {}),
       timestampMs: cur.tsMs,
       dayKey: actualParts.dayKey,
       timeText: actualParts.timeText,
@@ -369,7 +382,7 @@ export function buildResetCalendarItems(
       actualDurationMs: nextOverlap
         ? nextOverlap.tsMs - cur.tsMs
         : nowMs >= naturalMs
-          ? SEVEN_DAYS_MS
+          ? naturalMs - cur.tsMs
           : null,
     });
 
@@ -456,7 +469,7 @@ export function resolveResetCalendarItemMeta(
       originLabel,
       poolShort,
       pillLabel: `${item.timeText} ${poolShort}`,
-      statusLabel: originLabel,
+      statusLabel: item.keepCycleEnd ? "中途重置（到期不变）" : originLabel,
       originTimeText: null,
       supersededTimeText: null,
     };

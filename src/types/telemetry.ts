@@ -469,6 +469,7 @@ export interface QuotaResetEvent {
   pool: "all" | "gemini" | "claude"; // 影响的配额池
   note: string; // 可选备注说明
   source?: "shared" | "local"; // 记录来源：仓库公共强制重置 / 本机个人登记
+  keepCycleEnd?: boolean; // 仅重置/补满额度但沿用原周期既定到期时刻（不顺延至 timestamp + 7d）
 }
 
 /** 单配额池周满额反算校准快照（按 pool + windowStart 持久化至本机 ~/.hamiji-sta/calibrations.json） */

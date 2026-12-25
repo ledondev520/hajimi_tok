@@ -567,20 +567,24 @@ CREATE TABLE IF NOT EXISTS public.mitok_reset_reports (
   day_bucket text NOT NULL,
   cycle_start_at timestamptz NOT NULL,
   prev_cycle_start_at timestamptz NOT NULL,
+  keep_cycle_end boolean NOT NULL DEFAULT false,
   reported_at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (user_uid, pool, day_bucket)
 );
 
 ALTER TABLE public.mitok_reset_reports ADD COLUMN IF NOT EXISTS prev_cycle_start_at timestamptz;
+ALTER TABLE public.mitok_reset_reports ADD COLUMN IF NOT EXISTS keep_cycle_end boolean NOT NULL DEFAULT false;
 
 CREATE INDEX IF NOT EXISTS idx_mitok_reset_reports_pool_start
   ON public.mitok_reset_reports (pool, cycle_start_at DESC);
 
 DROP FUNCTION IF EXISTS public.mitok_report_quota_reset(text, timestamptz);
+DROP FUNCTION IF EXISTS public.mitok_report_quota_reset(text, timestamptz, timestamptz);
 CREATE OR REPLACE FUNCTION public.mitok_report_quota_reset(
   p_pool text,
   p_cycle_start_at timestamptz,
-  p_prev_cycle_start_at timestamptz
+  p_prev_cycle_start_at timestamptz,
+  p_keep_cycle_end boolean DEFAULT false
 )
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -614,17 +618,20 @@ BEGIN
     RAISE EXCEPTION 'Not an early reset';
   END IF;
   v_day := to_char(p_cycle_start_at AT TIME ZONE 'UTC', 'YYYY-MM-DD');
-  INSERT INTO public.mitok_reset_reports (user_uid, pool, day_bucket, cycle_start_at, prev_cycle_start_at, reported_at)
-  VALUES (v_uid, v_pool, v_day, p_cycle_start_at, p_prev_cycle_start_at, now())
+  INSERT INTO public.mitok_reset_reports (user_uid, pool, day_bucket, cycle_start_at, prev_cycle_start_at, keep_cycle_end, reported_at)
+  VALUES (v_uid, v_pool, v_day, p_cycle_start_at, p_prev_cycle_start_at, COALESCE(p_keep_cycle_end, false), now())
   ON CONFLICT (user_uid, pool, day_bucket) DO UPDATE SET
     cycle_start_at = EXCLUDED.cycle_start_at,
     prev_cycle_start_at = EXCLUDED.prev_cycle_start_at,
+    keep_cycle_end = EXCLUDED.keep_cycle_end,
     reported_at = now()
-  WHERE abs(EXTRACT(EPOCH FROM (mitok_reset_reports.cycle_start_at - EXCLUDED.cycle_start_at))) > 300;
-  RETURN jsonb_build_object('ok', true, 'pool', v_pool, 'cycle_start_at', p_cycle_start_at);
+  WHERE abs(EXTRACT(EPOCH FROM (mitok_reset_reports.cycle_start_at - EXCLUDED.cycle_start_at))) > 300
+     OR mitok_reset_reports.keep_cycle_end IS DISTINCT FROM EXCLUDED.keep_cycle_end;
+  RETURN jsonb_build_object('ok', true, 'pool', v_pool, 'cycle_start_at', p_cycle_start_at, 'keep_cycle_end', COALESCE(p_keep_cycle_end, false));
 END;
 $$;
 
+DROP FUNCTION IF EXISTS public.mitok_public_shared_resets(integer);
 CREATE OR REPLACE FUNCTION public.mitok_public_shared_resets(
   p_min_reporters integer DEFAULT 3
 )
@@ -633,7 +640,8 @@ RETURNS TABLE (
   "timestamp" timestamptz,
   pool text,
   note text,
-  reporter_count integer
+  reporter_count integer,
+  keep_cycle_end boolean
 )
 LANGUAGE sql
 STABLE
@@ -645,6 +653,7 @@ AS $$
       user_uid,
       pool,
       cycle_start_at,
+      COALESCE(keep_cycle_end, false) AS keep_cycle_end,
       CASE
         WHEN LAG(cycle_start_at) OVER (PARTITION BY pool ORDER BY cycle_start_at) IS NULL
           OR cycle_start_at - LAG(cycle_start_at) OVER (PARTITION BY pool ORDER BY cycle_start_at) > interval '12 hours'
@@ -656,7 +665,7 @@ AS $$
       AND (cycle_start_at - prev_cycle_start_at) BETWEEN interval '3 hours' AND interval '6 days 18 hours'
   ),
   waves AS (
-    SELECT user_uid, pool, cycle_start_at,
+    SELECT user_uid, pool, cycle_start_at, keep_cycle_end,
       SUM(is_new_wave) OVER (PARTITION BY pool ORDER BY cycle_start_at) AS wave_id
     FROM ordered
   ),
@@ -674,8 +683,13 @@ AS $$
     'crowd:' || s.pool || ':' || to_char(MIN(w.cycle_start_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS id,
     MIN(w.cycle_start_at) AS "timestamp",
     s.pool,
-    '全网共识重置（' || s.reporter_count || ' 人同步）' AS note,
-    s.reporter_count
+    CASE
+      WHEN COUNT(*) FILTER (WHERE w.keep_cycle_end) * 2 >= COUNT(*)
+        THEN '全网共识中途重置·到期不变（' || s.reporter_count || ' 人同步）'
+      ELSE '全网共识重置（' || s.reporter_count || ' 人同步）'
+    END AS note,
+    s.reporter_count,
+    (COUNT(*) FILTER (WHERE w.keep_cycle_end) * 2 >= COUNT(*)) AS keep_cycle_end
   FROM stats s
   JOIN waves w
     ON w.pool = s.pool
@@ -988,7 +1002,7 @@ GRANT EXECUTE ON FUNCTION
   public.mitok_rotate_invite_code(uuid),
   public.mitok_merge_model_stats(jsonb),
   public.mitok_sync_arena_device(text, text, bigint, numeric, bigint, numeric, integer, numeric, numeric, bigint, numeric, numeric, boolean, text, boolean, jsonb, jsonb, jsonb),
-  public.mitok_report_quota_reset(text, timestamptz, timestamptz),
+  public.mitok_report_quota_reset(text, timestamptz, timestamptz, boolean),
   public.mitok_is_platform_admin(uuid),
   public.mitok_is_platform_owner(uuid),
   public.mitok_admin_family_overview(),

@@ -30,7 +30,7 @@ const DEFAULT_SHARED_RESETS_PATH = path.resolve(
   "shared-resets.json"
 ); // 仓库内置全员强制重置公共种子文件路径
 
-/** 本机 resets.json 落盘条目（兼容旧格式，含可选 dismissed 墓碑与经证实提前重置的 prevTimestamp） */
+/** 本机 resets.json 落盘条目（兼容旧格式，含可选 dismissed 墓碑、经证实提前重置的 prevTimestamp 与沿用原到期的 keepCycleEnd） */
 interface StoredLocalResetEvent extends QuotaResetEvent {
   dismissed?: boolean;
   prevTimestamp?: string;
@@ -115,15 +115,10 @@ function normalizeResetList(raw: unknown, keepDismissed = false): StoredLocalRes
     seen.add(dedupeKey);
     const id = typeof obj.id === "string" && obj.id.trim() ? obj.id.trim() : crypto.randomUUID();
     const note = typeof obj.note === "string" ? obj.note.trim().slice(0, 120) : "";
+    const keepCycleEnd = obj.keepCycleEnd === true || obj.keep_cycle_end === true;
     const prevMs = typeof obj.prevTimestamp === "string" ? Date.parse(obj.prevTimestamp.trim()) : Number.NaN;
     const prevTimestamp = keepDismissed && Number.isFinite(prevMs) && prevMs > 0 ? new Date(prevMs).toISOString() : undefined;
-    out.push(
-      dismissed
-        ? { id, timestamp: iso, pool, note: "", dismissed: true }
-        : prevTimestamp
-          ? { id, timestamp: iso, pool, note, prevTimestamp }
-          : { id, timestamp: iso, pool, note }
-    );
+    out.push({ id, timestamp: iso, pool, note: dismissed ? "" : note, ...(dismissed ? { dismissed: true } : {}), ...(prevTimestamp ? { prevTimestamp } : {}), ...(keepCycleEnd ? { keepCycleEnd: true } : {}) });
   }
   return out.sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
 }
@@ -133,7 +128,7 @@ function collapseSharedWaveEntries(entries: StoredLocalResetEvent[]): StoredLoca
   const deduped: StoredLocalResetEvent[] = [];
   for (const item of entries) {
     const itemMs = Date.parse(item.timestamp);
-    const dupIdx = deduped.findIndex((d) => d.pool === item.pool && Math.abs(Date.parse(d.timestamp) - itemMs) <= 12 * 3_600_000);
+    const dupIdx = deduped.findIndex((d) => d.pool === item.pool && Boolean(d.keepCycleEnd) === Boolean(item.keepCycleEnd) && Math.abs(Date.parse(d.timestamp) - itemMs) <= 12 * 3_600_000);
     if (dupIdx === -1) deduped.push(item);
     else if (itemMs < Date.parse(deduped[dupIdx].timestamp)) deduped[dupIdx] = item;
   }
@@ -211,17 +206,8 @@ export function createResetStore(
 
     for (const item of localRaw) {
       const key = `${item.timestamp}|${item.pool}`;
-      if (item.dismissed) {
-        dismissedKeys.add(key);
-      } else {
-        localActiveByKey.set(key, {
-          id: item.id,
-          timestamp: item.timestamp,
-          pool: item.pool,
-          note: item.note,
-          source: "local",
-        });
-      }
+      if (item.dismissed) dismissedKeys.add(key);
+      else localActiveByKey.set(key, { id: item.id, timestamp: item.timestamp, pool: item.pool, note: item.note, source: "local", ...(item.keepCycleEnd ? { keepCycleEnd: true } : {}) });
     }
 
     const localActiveList = [...localActiveByKey.values()];
@@ -232,7 +218,7 @@ export function createResetStore(
       // 同池存在 18 小时内的本机官方/手动锚点时，优先使用本机精确时间替代公共/共识偏移时间（避免击穿 aggregator 1h liveQuota 校验）
       const sMs = Date.parse(s.timestamp);
       const overriddenByLocal = localActiveList.some(
-        (l) => l.pool === s.pool && Math.abs(Date.parse(l.timestamp) - sMs) <= LOCAL_OVERRIDE_SHARED_WINDOW_MS
+        (l) => l.pool === s.pool && Boolean(l.keepCycleEnd) === Boolean(s.keepCycleEnd) && Math.abs(Date.parse(l.timestamp) - sMs) <= LOCAL_OVERRIDE_SHARED_WINDOW_MS
       );
       if (overriddenByLocal) continue;
       merged.push(s);
@@ -267,18 +253,13 @@ export function createResetStore(
       cachedListSig = sig;
       return cachedListValue;
     },
-    add(input: { timestamp: string; pool: "all" | "gemini" | "claude"; note?: string }): QuotaResetEvent[] {
+    add(input: { timestamp: string; pool: "all" | "gemini" | "claude"; note?: string; keepCycleEnd?: boolean }): QuotaResetEvent[] {
       const tsMs = Date.parse(input.timestamp);
-      if (!Number.isFinite(tsMs) || tsMs <= 0) {
-        throw new Error("无效的重置时间格式");
-      }
-      if (!VALID_POOLS.has(input.pool)) {
-        throw new Error("无效的配额池类型（仅支持 all / gemini / claude）");
-      }
-      const iso = new Date(tsMs).toISOString();
-      const note = (input.note ?? "").trim().slice(0, 120);
+      if (!Number.isFinite(tsMs) || tsMs <= 0) throw new Error("无效的重置时间格式");
+      if (!VALID_POOLS.has(input.pool)) throw new Error("无效的配额池类型（仅支持 all / gemini / claude）");
+      const iso = new Date(tsMs).toISOString(), note = (input.note ?? "").trim().slice(0, 120);
       const current = readLocalStrict().filter((r) => !(r.timestamp === iso && r.pool === input.pool));
-      current.push({ id: crypto.randomUUID(), timestamp: iso, pool: input.pool, note });
+      current.push({ id: crypto.randomUUID(), timestamp: iso, pool: input.pool, note, ...(input.keepCycleEnd ? { keepCycleEnd: true } : {}) });
       return writeLocalRaw(current);
     },
     remove(id: string): QuotaResetEvent[] {
@@ -293,29 +274,15 @@ export function createResetStore(
         const next = localRaw.filter((r) => r.id !== target);
         const key = `${localHit.timestamp}|${localHit.pool}`;
         if (sharedKeys.has(key) || localHit.id.startsWith(AUTO_LIVE_ID_PREFIX)) {
-          next.push({
-            id: `dismiss:${localHit.id}`,
-            timestamp: localHit.timestamp,
-            pool: localHit.pool,
-            note: "",
-            dismissed: true,
-          });
+          next.push({ id: `dismiss:${localHit.id}`, timestamp: localHit.timestamp, pool: localHit.pool, note: "", dismissed: true, ...(localHit.keepCycleEnd ? { keepCycleEnd: true } : {}) });
         }
         return writeLocalRaw(next);
       }
 
       const sharedHit = shared.find((s) => s.id === target);
       if (sharedHit) {
-        const next = localRaw.filter(
-          (r) => !(r.timestamp === sharedHit.timestamp && r.pool === sharedHit.pool)
-        );
-        next.push({
-          id: `dismiss:${sharedHit.id}`,
-          timestamp: sharedHit.timestamp,
-          pool: sharedHit.pool,
-          note: "",
-          dismissed: true,
-        });
+        const next = localRaw.filter((r) => !(r.timestamp === sharedHit.timestamp && r.pool === sharedHit.pool));
+        next.push({ id: `dismiss:${sharedHit.id}`, timestamp: sharedHit.timestamp, pool: sharedHit.pool, note: "", dismissed: true, ...(sharedHit.keepCycleEnd ? { keepCycleEnd: true } : {}) });
         return writeLocalRaw(next);
       }
 
@@ -326,7 +293,8 @@ export function createResetStore(
       liveSnapshots: Record<string, LivePoolQuotaSnapshot>,
       nowMs = Date.now(),
       activePoolWindowStarts?: Partial<Record<"gemini" | "claude", number>>,
-      naturalDriftPools?: ReadonlySet<"gemini" | "claude">
+      naturalDriftPools?: ReadonlySet<"gemini" | "claude">,
+      midCycleRefills?: Partial<Record<"gemini" | "claude", { refillAtMs: number; prevWindowStartMs: number }>>
     ): QuotaResetEvent[] {
       if (!filePath || !liveSnapshots || Object.keys(liveSnapshots).length === 0) {
         return mergeAll(readLocalSafe());
@@ -410,6 +378,18 @@ export function createResetStore(
         };
         localRaw.push(entry);
         changed = true;
+      }
+      if (midCycleRefills) {
+        for (const [pool, refill] of Object.entries(midCycleRefills) as Array<["gemini" | "claude", { refillAtMs: number; prevWindowStartMs: number } | undefined]>) {
+          if (!refill || !Number.isFinite(refill.refillAtMs) || refill.refillAtMs <= 0) continue;
+          if (localRaw.some((r) => r.pool === pool && r.keepCycleEnd && Math.abs(Date.parse(r.timestamp) - refill.refillAtMs) <= LOCAL_OVERRIDE_SHARED_WINDOW_MS)) continue;
+          if (shared.some((s) => s.pool === pool && s.keepCycleEnd && Math.abs(Date.parse(s.timestamp) - refill.refillAtMs) <= LOCAL_OVERRIDE_SHARED_WINDOW_MS)) continue;
+          const iso = new Date(refill.refillAtMs).toISOString();
+          const gapMs = refill.prevWindowStartMs > 0 ? refill.refillAtMs - refill.prevWindowStartMs : 0;
+          const prevTimestamp = gapMs >= EARLY_RESET_MIN_GAP_MS && gapMs <= EARLY_RESET_MAX_GAP_MS ? new Date(refill.prevWindowStartMs).toISOString() : undefined;
+          localRaw.push({ id: `${AUTO_LIVE_ID_PREFIX}refill:${pool}:${iso}`, timestamp: iso, pool, note: "官方中途重置（到期不变）", keepCycleEnd: true, ...(prevTimestamp ? { prevTimestamp } : {}) });
+          changed = true;
+        }
       }
       if (!changed) return merged;
       try {

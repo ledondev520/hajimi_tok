@@ -46,5 +46,12 @@
     "timestamp": "2026-12-06T00:46:14.000Z",
     "pool": "gemini",
     "note": "周日提前重置"
+  },
+  {
+    "id": "shared-2026-12-25-gemini",
+    "timestamp": "2026-12-25T00:00:00.000Z",
+    "pool": "gemini",
+    "note": "周五中途重置（到期不变）",
+    "keepCycleEnd": true
   }
 ]

@@ -71,7 +71,7 @@ export function ResetCalendarLegend() {
 }
 
 const REDUNDANT_RESET_NOTE_RE =
-  /(自动检测|本机校准|全网共识|官方周周期重置|官方提前重置|官方重置|^周[一二三四五六日天]?(自然|提前|强制)?重置$|^(自然|提前)重置$)/;
+  /(自动检测|本机校准|全网共识|官方周周期重置|官方提前重置|官方重置|中途重置|^周[一二三四五六日天]?(自然|提前|强制)?重置$|^(自然|提前)重置$)/;
 
 /** 过滤仅重复状态/采集来源的系统模板备注（如「自动检测」「本机校准」），仅保留有业务含义的自定义备注 */
 export function cleanDisplayResetNote(note?: string): string {
@@ -137,7 +137,7 @@ export function ResetDayDetailPanel({
                         : RESET_ORIGIN_BADGE_CLS.natural
                   }`}
                 >
-                  {isEarly ? "提前重置" : isUpcoming ? "自然重置 · 预计" : "自然重置"}
+                  {isEarly ? (it.keepCycleEnd ? "中途重置 · 到期不变" : "提前重置") : isUpcoming ? "自然重置 · 预计" : "自然重置"}
                 </Badge>
                 {!isActual && meta.originTimeText && (
                   <span className="text-[10.5px] text-[var(--theme-text-muted)]">
@@ -317,7 +317,7 @@ export function ResetCalendarList({
                       variant="outline"
                       className={`h-5 rounded-md px-1.5 text-[10px] ${RESET_ORIGIN_BADGE_CLS[origin]}`}
                     >
-                      {RESET_ORIGIN_SHORT_LABEL[origin]}
+                      {reset.keepCycleEnd ? "中途重置" : RESET_ORIGIN_SHORT_LABEL[origin]}
                     </Badge>
                     {superseded && actual?.actualDurationMs ? (
                       <span className="font-mono text-[11px] text-[var(--theme-text-muted)] tabular-nums">
@@ -326,7 +326,7 @@ export function ResetCalendarList({
                     ) : remMs > 0 ? (
                       <>
                         <span className="font-mono text-[11px] text-[var(--theme-text-muted)] tabular-nums">
-                          → {natText}
+                          → {natText}{reset.keepCycleEnd ? "（到期不变）" : ""}
                         </span>
                         <Badge className="h-5 rounded-md bg-emerald-600 px-1.5 text-[10px] text-white tabular-nums">
                           剩 {formatCycleCountdown(remMs)}
@@ -334,7 +334,7 @@ export function ResetCalendarList({
                       </>
                     ) : (
                       <span className="font-mono text-[11px] text-[var(--theme-text-muted)] tabular-nums">
-                        满 7 天
+                        {reset.keepCycleEnd ? "已到期" : "满 7 天"}
                       </span>
                     )}
                     {cleanNote && (
