@@ -273,17 +273,18 @@ function computeSummaryPayload(snap, peerState, params) {
     }
   }
   let merged;
+  const scopeResets = snap?.resets?.[effSource]?.resets || snap?.resets?.all?.resets || [];
   if (peerParam) {
     const singlePeer = peerState?.peers?.[peerParam];
     const scopedPeerState = { ...(peerState || {}), peers: singlePeer ? { [peerParam]: singlePeer } : {} };
     const shell = buildPeerScopedViewShell(templateBase, filterSources, syncLabel);
-    merged = finalizePeerScopedView(mergePeerLedgersIntoSummary(shell, scopedPeerState, { sourceParam: effSource, model, sourceWindows }));
+    merged = finalizePeerScopedView(mergePeerLedgersIntoSummary(shell, scopedPeerState, { sourceParam: effSource, model, sourceWindows, resets: scopeResets }));
   } else {
     const isIsolatedPeerShell = effSource.startsWith("peer:") || isClaudeSourceId(effSource);
     const hydrated = isIsolatedPeerShell
       ? buildEmptyPeerViewShell(templateBase, filterSources, syncLabel, cycle, effSource)
       : { ...templateBase, sources: filterSources, health: { ...(snap.health?.[effSource] || templateBase.health || {}), dataDir: syncLabel } };
-    merged = mergePeerLedgersIntoSummary(hydrated, peerState, { sourceParam: effSource, model: isClaudeSourceId(effSource) && model === "pool:gemini" ? "" : model, sourceWindows });
+    merged = mergePeerLedgersIntoSummary(hydrated, peerState, { sourceParam: effSource, model: isClaudeSourceId(effSource) && model === "pool:gemini" ? "" : model, sourceWindows, resets: scopeResets });
   }
   const peerStatuses = buildRemotePeerSyncStatuses(peerState, Date.now(), {
     sourceParam: effSource,

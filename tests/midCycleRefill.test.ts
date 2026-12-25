@@ -1,12 +1,13 @@
 /**
- * Input: vitest、node:fs、node:os、node:path、server/quotaCycle.ts、server/aggregatorHelpers.ts、server/aggregator.ts、server/resetStore.ts、server/sharedResetSync.ts 与 src/lib/format.ts。
- * Output: 验证同到期中途重置（keepCycleEnd: true）的周期切分继承、共识过滤保护、+15pp 自动补满检测与墓碑、聚合层 liveQuota/校准隔离、日历双轨继承展示及 Supabase 共建 RPC 载荷。
+ * Input: vitest、node:fs、node:os、node:path、node:url、server/quotaCycle.ts、server/aggregatorHelpers.ts、server/aggregator.ts、server/resetStore.ts、server/sharedResetSync.ts、deploy/remote-board/{peerMerge,snapshotOps}.mjs 与 src/lib/format.ts。
+ * Output: 验证同到期中途重置（keepCycleEnd: true）的周期切分继承、共识过滤保护、+15pp 自动补满检测与墓碑、聚合层 liveQuota/校准隔离、日历双轨继承展示、Supabase 共建 RPC 载荷及远端副机直合裁剪与校准防倒跳。
  * Pos: 同到期中途重置/补满全链路自动化回归测试（tests/midCycleRefill.test.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
 import { createTelemetryService } from "../server/aggregator";
 import { detectMidCycleRefills, filterContradictedSharedResets } from "../server/aggregatorHelpers";
@@ -285,5 +286,73 @@ describe("keepCycleEnd mid-cycle quota refill", () => {
     ]));
     const loaded = createResetStore(path.join(tmp, "local.json"), undefined, remotePath).list();
     expect(loaded[0]?.keepCycleEnd).toBe(true);
+  });
+
+  it("clamps remote peerMerge 7d idle-fallback window by keepCycleEnd resets and blocks +15pp jumps in overlayLiveCalibrations", async () => {
+    const { mergePeerLedgersIntoSummary } = await import(pathToFileURL(path.resolve(process.cwd(), "deploy/remote-board/peerMerge.mjs")).href);
+    const { overlayLiveCalibrations } = await import(pathToFileURL(path.resolve(process.cwd(), "deploy/remote-board/snapshotOps.mjs")).href);
+    const nowMs = Date.parse("2026-12-25T01:00:00.000Z");
+    const nowIso = new Date(nowMs).toISOString();
+    const resetIso = "2026-12-27T00:46:14.000Z";
+    const baseView = {
+      sources: [{ id: "native", label: "主账号", kind: "native" }],
+      totals: { conversationCount: 0, callCount: 0, inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, totalTokens: 0, estimatedCostUsd: 0, cacheHitRate: 0 },
+      conversations: [],
+      callTimeline: [],
+      dailyTrend: [],
+      byModel: [],
+      byWorkspace: [],
+      quotaWindow: { mode: "7d", windowStart: "", windowEnd: "", isIdleReset: true, hasWindow: false, resetsInMs: 0, active5hTokens: 0, active7dTokens: 0 },
+    };
+    const peerState = {
+      peers: {
+        "laptop-b": {
+          peerId: "laptop-b",
+          label: "副机B",
+          syncedAt: nowIso,
+          accounts: [{
+            sourceId: "native",
+            liveQuota: { "pool:gemini": { remainingPct: 97.8, resetTime: resetIso, updatedAt: nowIso } },
+            conversations: [{
+              conversationId: "c-peer",
+              title: "peer-conv",
+              primaryModel: "Gemini Neon",
+              lastModifiedAt: nowIso,
+              steps: [
+                { timestamp: "2026-12-24T15:00:00.000Z", modelName: "Gemini Neon", modelId: "gemini-4-neon", inputTokens: 100_000, cacheReadTokens: 400_000, outputTokens: 5_000, totalTokens: 505_000, estimatedCostUsd: 50 },
+                { timestamp: "2026-12-25T00:20:00.000Z", modelName: "Gemini Neon", modelId: "gemini-4-neon", inputTokens: 20_000, cacheReadTokens: 80_000, outputTokens: 1_000, totalTokens: 101_000, estimatedCostUsd: 12 },
+              ],
+            }],
+          }],
+        },
+      },
+    };
+    const merged = mergePeerLedgersIntoSummary(baseView, peerState, {
+      sourceParam: "all",
+      model: "pool:gemini",
+      nowMs,
+      resets: [{ id: "shared-refill", timestamp: "2026-12-25T00:00:00.000Z", pool: "gemini", note: "中途重置", keepCycleEnd: true }],
+    });
+    expect(merged.quotaWindow.windowStart).toBe("2026-12-25T00:00:00.000Z");
+    expect(merged.quotaWindow.windowEnd).toBe(resetIso);
+    expect(merged.totals.totalTokens).toBe(101_000);
+    expect(merged.totals.estimatedCostUsd).toBeCloseTo(12, 2);
+
+    const calKey = "pool:gemini:2026-12-20T00:46:14.000Z";
+    const baseCals = { [calKey]: { remainingPct: 32.4, calibratedCostUsd: 462.53, calibratedTokens: 1_000_000, calibratedAt: "2026-12-23T03:44:05.000Z" } };
+    const snap = {
+      sources: [{ id: "native" }],
+      summaries: {
+        "all|7d|pool:gemini": {
+          quotaWindow: { mode: "7d", isIdleReset: false, windowStart: "2026-12-20T00:46:14.000Z", windowEnd: resetIso },
+          totals: { estimatedCostUsd: 537, totalTokens: 1_300_000 },
+          liveQuota: { "pool:gemini": { remainingPct: 97.8, resetTime: resetIso, updatedAt: nowIso, poolCostUsdAtSample: 537, poolTokensAtSample: 1_300_000 } },
+        },
+      },
+    };
+    expect(overlayLiveCalibrations(baseCals, snap, { peers: {} }, "all")[calKey].remainingPct).toBe(32.4);
+    const normalDropSnap = structuredClone(snap);
+    normalDropSnap.summaries["all|7d|pool:gemini"].liveQuota["pool:gemini"].remainingPct = 28.0;
+    expect(overlayLiveCalibrations(baseCals, normalDropSnap, { peers: {} }, "all")[calKey].remainingPct).toBe(28.0);
   });
 });

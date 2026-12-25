@@ -145,6 +145,18 @@ function stepFingerprint(s, fallbackModel = "", withDetail = false) {
   return `${base}|${Number(s.inputTokens) || 0}|${Number(s.cacheReadTokens) || 0}|${(Number(s.estimatedCostUsd) || 0).toFixed(6)}`;
 }
 
+function clampWindowStartByKeepEndResets(startMs, endMs, resets, modelQuery) {
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || !Array.isArray(resets) || resets.length === 0) return startMs;
+  const q = String(modelQuery || "").trim().toLowerCase(), targetPool = q === "pool:gemini" ? "gemini" : q === "pool:claude" ? "claude" : "";
+  let next = startMs;
+  for (const r of resets) {
+    if (!r?.keepCycleEnd || (targetPool && r.pool !== "all" && r.pool !== targetPool)) continue;
+    const ts = Date.parse(r.timestamp || "");
+    if (Number.isFinite(ts) && ts > next && ts < endMs) next = ts;
+  }
+  return next;
+}
+
 /** 将全部副机中尚未合入主快照的增量实时直合到单个视图（按 conversationId 严格去重，零双算） */
 export function mergePeerLedgersIntoSummary(baseView, peerState, opts = {}) {
   const peers = peerState?.peers ? Object.values(peerState.peers) : [];
@@ -234,9 +246,9 @@ export function mergePeerLedgersIntoSummary(baseView, peerState, opts = {}) {
   } else if (baseView.quotaWindow && qwMode !== "all" && !Number.isFinite(winStartMs) && !Number.isFinite(winEndMs)) {
     if (qwMode === "7d") {
       if (Number.isFinite(liveResetMs)) {
-        winStartMs = liveResetMs - SEVEN_DAYS_MS; winEndMs = liveResetMs; usedOfficialResetMs = liveResetMs; usedIdleFallbackWindow = true;
+        winStartMs = clampWindowStartByKeepEndResets(liveResetMs - SEVEN_DAYS_MS, liveResetMs, opts.resets, modelQuery); winEndMs = liveResetMs; usedOfficialResetMs = liveResetMs; usedIdleFallbackWindow = true;
       } else if (anchored7d.active) {
-        winStartMs = anchored7d.active.start; winEndMs = anchored7d.active.end; usedIdleFallbackWindow = true;
+        winStartMs = clampWindowStartByKeepEndResets(anchored7d.active.start, anchored7d.active.end, opts.resets, modelQuery); winEndMs = anchored7d.active.end; usedIdleFallbackWindow = true;
       } else {
         skipPeerSteps = true; // 历史 7d 已过期且无新调用，保持空闲态
       }
@@ -280,7 +292,7 @@ export function mergePeerLedgersIntoSummary(baseView, peerState, opts = {}) {
       const accReset = sourceParam === "all" && qwMode === "7d" ? resolveLiveQuotaResetMs(acc.liveQuota, modelQuery, nowMs) : NaN;
       // 仅对副机独有账号、无基线窗口，或副机已先于主机感知到更新一轮重置时采用 accReset；严禁离线副机陈旧配额把主机新周期拉回旧窗口
       const usePeerReset = Number.isFinite(accReset) && (target.isSyntheticPeer || !Number.isFinite(baseStart) || (Number.isFinite(baseEnd) && accReset > baseEnd + 30 * 60_000));
-      const accStart = usePeerReset ? accReset - SEVEN_DAYS_MS : baseStart;
+      const accStart = usePeerReset ? clampWindowStartByKeepEndResets(accReset - SEVEN_DAYS_MS, accReset, opts.resets, modelQuery) : baseStart;
       const accEnd = usePeerReset ? accReset : baseEnd;
       for (const rawConv of acc.conversations) {
         if (!rawConv || !rawConv.conversationId) continue;
@@ -715,7 +727,7 @@ export function mergePeerLedgersIntoSummary(baseView, peerState, opts = {}) {
     }
     if (usedIdleFallbackWindow && (additions.length > 0 || hasLiveQuotaUpdates)) {
       if (Number.isFinite(usedOfficialResetMs)) {
-        patch.windowStart = new Date(usedOfficialResetMs - SEVEN_DAYS_MS).toISOString();
+        patch.windowStart = new Date(Number.isFinite(winStartMs) ? winStartMs : usedOfficialResetMs - SEVEN_DAYS_MS).toISOString();
         patch.windowEnd = new Date(usedOfficialResetMs).toISOString();
         patch.resetsInMs = Math.max(0, usedOfficialResetMs - nowMs);
         patch.active7dResetsAt = patch.windowEnd;

@@ -664,6 +664,8 @@ export function overlayLiveCalibrations(baseEntries, snap, peerState, sourcePara
     const calKey = `${poolKey}:${qw.windowStart}`;
     const prev = out[calKey];
     const prevMs = prev ? Date.parse(prev.calibratedAt || "") : NaN;
+    // 同窗口键内剩余%大幅跳升（>=15pp）视为官方中途补满，不覆盖旧校准，待主机新窗口键同步后自然接管
+    if (prev && Number.isFinite(prev.remainingPct) && bestLive.remainingPct - prev.remainingPct >= 15) continue;
     if (!prev || !Number.isFinite(prevMs) || bestMs >= prevMs) {
       out[calKey] = {
         remainingPct: Math.round(bestLive.remainingPct * 10) / 10,
