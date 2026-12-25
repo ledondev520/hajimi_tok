@@ -6,6 +6,8 @@
 
 纯本地只读的 AntiGravity Token 消耗与配额监控看板，零代理、零上传；自动兼容原生 `~/.gemini/antigravity` 与 **T3 Code** 多账号。
 
+> GitHub 开源仓库：[https://github.com/ledondev520/hajimi_tok](https://github.com/ledondev520/hajimi_tok)
+
 ## 快速开始（Node.js >= 22.12.0）
 
 ### 方式一：一行标准安装（推荐，开箱自动更新）
