@@ -1,7 +1,7 @@
 若本文件夹结构或内容变化，请更新本文件。
 
 - `BrandLogo.tsx`｜MiTok 2D 像素少女明暗双态与全机累计用量 18 档里程碑徽标（日夜装扮自动切换）及 1/2/3 连击极简隐藏彩蛋组件（移动端单行胶囊 30 句短祝福、2 秒自动关闭）
-- `DashboardScopeBar.tsx`｜顶栏自带 60s 可见态节拍器的重置倒计时胶囊 `ResetCountdownBadge`（防止 304 静默轮询冻结）与主内容区单行统计口径/鲜度条 `DashboardScopeBar`（明示「全部」是否排除独立 Claude 池、本机/副机占比、同步鲜度与移动端可点按「口径说明」抽屉）
+- `ResetCountdownBadge.tsx`｜顶栏自带 60s 可见态节拍器的重置倒计时胶囊 `ResetCountdownBadge`（防止 304 静默轮询冻结）
 - `SourceSwitcherBar.tsx`｜单行横滑极简多账号切换条（统一承载 `全部`、Antigravity、`Pi Ultra` 与独立池分组的各 Claude 账号胶囊，支持左右滚动渐隐遮罩提示、开闭眼邮箱隐私打码、就地自定义账号别名持久化、Google / Claude 品牌图标 7d 周剩余配额徽标、第三方 Ultra 池上限徽标与独立 Claude 5h/7d 双窗余量直览，独立 Claude 账号严格不汇入“全部”总账，且顶栏激活模型池筛选时自动隐藏零流量非选中账号）与多机设备切换条（`全部` 与远端副机紧凑徽标）
 - `FamilyPoolCard.tsx`｜家庭拼车状态钩子（含 ETag/304 协商、未启用零轮询、本机 10s / 远程 30s 轮询、远程镜像首探延迟 600ms 避让首屏 `/api/summary` 与 OAuth/SSO `#access_token=` 回调接管）、顶栏入口按钮与纯 7d 总池百分比平分卡片（收起态摘要显示总池剩余 `%` 与重置倒计时并持久化折叠偏好、每人已用总池 `%`、邀请码一键复制、缓存效率、心跳、车主快捷停手及乘客本机单行视图）
 - `FamilyConfigDialog.tsx`｜极简家庭拼车设置弹窗（统一承载云端同步面板与传统 2~6 人均分 7d 总池百分比及远程口令解锁）

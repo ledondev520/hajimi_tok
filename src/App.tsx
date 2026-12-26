@@ -22,7 +22,7 @@ import { KpiCards } from "@/components/KpiCards";
 import { ModelCallChart, type NodeWindowKey } from "@/components/ModelCallChart";
 import { CompactHookIndicator } from "@/components/CompactHookIndicator";
 import { ConversationExplorer } from "@/components/ConversationExplorer";
-import { DashboardScopeBar, ResetCountdownBadge } from "@/components/DashboardScopeBar";
+import { ResetCountdownBadge } from "@/components/ResetCountdownBadge";
 import { FamilyHeaderButton, FamilyPoolSection, useFamilyPoolState } from "@/components/FamilyPoolCard";
 import { GithubRepoButton } from "@/components/GithubRepoButton";
 import { SourceSwitcherBar } from "@/components/SourceSwitcherBar";
@@ -640,15 +640,6 @@ export function App() {
                   localTotalTokens={summary.totals.localTotalTokens}
                 />
               )}
-              <DashboardScopeBar
-                summary={summary}
-                appliedSource={appliedSource}
-                appliedPeer={appliedPeer}
-                activeModelLabel={appliedModelShortcut.modelQuery ? appliedModelShortcut.label : undefined}
-                activePoolKey={appliedModelShortcut.modelQuery}
-                isClaudePoolSource={isClaudePoolSource}
-                isNonQuotaPoolSource={isNonQuotaPoolSource}
-              />
               {(selectedWorkspace || selectedDay) && (
                 <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                   <span className="text-[var(--theme-text-muted)]">当前筛选</span>

@@ -1,0 +1,57 @@
+{
+  "version": "1.0",
+  "workspaceId": "ecb38cef-14af-4e07-b98b-75db1c8aae5f",
+  "repo": {
+    "url": "https://github.com/ledondev520/hajimi_tok.git",
+    "owner": "ledondev520",
+    "name": "hajimi_tok"
+  },
+  "stitch": {
+    "projectId": "12887956238985982370",
+    "projectName": "[Stitch] - hajimi_tok",
+    "referenceScreen": {
+      "id": "node_9536902350846651994",
+      "route": "/arena",
+      "title": "Remote Token Arena Leaderboard",
+      "deviceType": "DESKTOP",
+      "extractedAt": "2026-12-26T14:03:22.420Z"
+    },
+    "referenceScreens": [
+      {
+        "id": "node_12072961521696303730",
+        "route": "/",
+        "title": "Overview Dashboard (All Pools)",
+        "deviceType": "DESKTOP",
+        "extractedAt": "2026-12-26T14:02:41.218Z"
+      },
+      {
+        "id": "node_3518350108270443666",
+        "route": "/?pool=gemini&cycle=7d",
+        "title": "Quota & Weekly Calibration (Gemini 7d)",
+        "deviceType": "DESKTOP",
+        "extractedAt": "2026-12-26T14:03:15.564Z"
+      },
+      {
+        "id": "node_6477539764685998893",
+        "route": "/calendar",
+        "title": "Quota Reset Calendar",
+        "deviceType": "DESKTOP",
+        "extractedAt": "2026-12-26T14:03:18.238Z"
+      },
+      {
+        "id": "node_16898530582602713931",
+        "route": "/?mode=remote&pool=claude",
+        "title": "Remote Mirror & Claude 5h/7d Pool (Dark)",
+        "deviceType": "DESKTOP",
+        "extractedAt": "2026-12-26T14:03:20.690Z"
+      },
+      {
+        "id": "node_9536902350846651994",
+        "route": "/arena",
+        "title": "Remote Token Arena Leaderboard",
+        "deviceType": "DESKTOP",
+        "extractedAt": "2026-12-26T14:03:22.420Z"
+      }
+    ]
+  }
+}

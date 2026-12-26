@@ -1,19 +1,19 @@
 /**
- * Input: vitest、react-dom/server、@/lib/calibrationDraft、@/lib/quotaForecast、@/components/{DashboardScopeBar,KpiWeeklyQuotaBar,SourceSwitcherBar,DailyUsageCard,CacheHitRateCard} 与 @/components/ui/tooltip。
- * Output: 验证 Top 5 体验升级：周校准双框原子草稿合并防互踩、配额燃尽预测底栏与只读/同步鲜度渲染、统计口径条与独立池隔离提示、账号栏独立池分组标，以及按日图表显式 Token/费用切换与缓存低谷标注。
+ * Input: vitest、react-dom/server、@/lib/calibrationDraft、@/lib/quotaForecast、@/components/{ResetCountdownBadge,KpiWeeklyQuotaBar,SourceSwitcherBar,DailyUsageCard,CacheHitRateCard} 与 @/components/ui/tooltip。
+ * Output: 验证核心体验与边界修复：周校准双框原子草稿合并防互踩、配额燃尽预测底栏与只读/同步鲜度渲染、顶栏倒计时与账号栏独立池分组标，以及按日图表显式 Token/费用切换与缓存低谷标注。
  * Pos: Stitch UI/UX 与校准边界修复专项回归测试套件（tests/stitchUxUpgrades.test.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import type { DashboardSummaryPayload, DataSourceInfo, UsageTimeBucket } from "@/types/telemetry";
+import type { DataSourceInfo, QuotaCycleInfo, UsageTimeBucket } from "@/types/telemetry";
 import { mergeCalibrationDraftPatch } from "@/lib/calibrationDraft";
 import { computeQuotaBurnForecast } from "@/lib/quotaForecast";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CacheHitRateCard } from "@/components/CacheHitRateCard";
 import { DailyUsageCard } from "@/components/DailyUsageCard";
-import { DashboardScopeBar, ResetCountdownBadge, resolveScopeSummaryLabel } from "@/components/DashboardScopeBar";
 import { KpiWeeklyQuotaBar } from "@/components/KpiWeeklyQuotaBar";
+import { ResetCountdownBadge } from "@/components/ResetCountdownBadge";
 import { SourceSwitcherBar } from "@/components/SourceSwitcherBar";
 
 describe("Top 5 UX, statistical clarity, and calibration boundary upgrades", () => {
@@ -119,7 +119,7 @@ describe("Top 5 UX, statistical clarity, and calibration boundary upgrades", () 
     expect(html).toContain("size-8");
   });
 
-  it("clarifies statistical scope exclusion for isolated Claude pool, renders peer split, and renders countdown badge", () => {
+  it("renders isolated Claude pool divider in SourceSwitcherBar and live countdown badge", () => {
     const sources: DataSourceInfo[] = [
       {
         id: "t3:primary", label: "Primary Pro", kind: "t3", dataDir: "", exists: true,
@@ -135,70 +135,27 @@ describe("Top 5 UX, statistical clarity, and calibration boundary upgrades", () 
       },
     ];
 
-    expect(
-      resolveScopeSummaryLabel({
-        sources,
-        appliedSource: "all",
-        isClaudePoolSource: false,
-        isNonQuotaPoolSource: false,
-      })
-    ).toEqual({ scopeText: "Antigravity（不含独立 Claude 池）", excludesClaudeNote: true });
+    const quotaWindow: QuotaCycleInfo = {
+      mode: "7d",
+      label: "当前 7d",
+      windowStart: "2026-12-22T00:00:00.000Z",
+      windowEnd: "2026-12-29T00:00:00.000Z",
+      resetsInMs: 2 * 86_400_000,
+      isIdleReset: false,
+      active5hTokens: 0,
+      active5hResetsAt: "",
+      active7dTokens: 100_000_000,
+      active7dResetsAt: "2026-12-29T00:00:00.000Z",
+    };
 
-    expect(
-      resolveScopeSummaryLabel({
-        sources,
-        appliedSource: "claude:pool",
-        isClaudePoolSource: true,
-        isNonQuotaPoolSource: true,
-      })
-    ).toEqual({ scopeText: "Claude Max Pool（与主总账隔离）", excludesClaudeNote: false });
-
-    const summary = {
-      health: { scannedAt: "2026-12-26T13:58:00.000Z" },
-      totals: {
-        totalTokens: 100_000_000,
-        localTotalTokens: 74_000_000,
-        peerTotalTokens: 26_000_000,
-        callCount: 120,
-        estimatedCostUsd: 40,
-        cacheSavedUsd: 50,
-      },
-      peerStatuses: [{ peerId: "office-mac", label: "Office Mac", syncedAt: "2026-12-26T13:56:00.000Z", ageMs: 120_000, status: "online", conversationCount: 10, hasLifetimeBaseline: true }],
-      quotaWindow: {
-        mode: "7d",
-        label: "当前 7d",
-        windowStart: "2026-12-22T00:00:00.000Z",
-        windowEnd: "2026-12-29T00:00:00.000Z",
-        resetsInMs: 2 * 86_400_000,
-        isIdleReset: false,
-        active5hTokens: 0,
-        active5hResetsAt: "",
-        active7dTokens: 100_000_000,
-        active7dResetsAt: "2026-12-29T00:00:00.000Z",
-      },
-      sources,
-    } as unknown as DashboardSummaryPayload;
-
-    const scopeHtml = renderToStaticMarkup(
+    const html = renderToStaticMarkup(
       <TooltipProvider>
-        <DashboardScopeBar
-          summary={summary}
-          appliedSource="all"
-          appliedPeer=""
-          activePoolKey=""
-          isClaudePoolSource={false}
-          isNonQuotaPoolSource={false}
-        />
         <SourceSwitcherBar sources={sources} activeSource="all" onSelectSource={() => {}} />
-        <ResetCountdownBadge quotaWindow={summary.quotaWindow} cycle="7d" hidden={false} />
+        <ResetCountdownBadge quotaWindow={quotaWindow} cycle="7d" hidden={false} />
       </TooltipProvider>
     );
-    expect(scopeHtml).toContain("不含独立 Claude 池");
-    expect(scopeHtml).toContain("本机 74%");
-    expect(scopeHtml).toContain("1副机 26%");
-    expect(scopeHtml).toContain("口径说明");
-    expect(scopeHtml).toContain("独立池");
-    expect(scopeHtml).toContain("后重置");
+    expect(html).toContain("独立池");
+    expect(html).toContain("后重置");
   });
 
   it("renders explicit Token/费用 segmented toggle in DailyUsageCard and low-cache dip callout in CacheHitRateCard", () => {
