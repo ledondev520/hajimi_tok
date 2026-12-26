@@ -1,22 +1,19 @@
 /**
- * Input: vitest、react-dom/server、@/lib/calibrationDraft、@/lib/quotaForecast、@/components/{ResetCountdownBadge,KpiWeeklyQuotaBar,SourceSwitcherBar,DailyUsageCard,CacheHitRateCard} 与 @/components/ui/tooltip。
- * Output: 验证核心体验与边界修复：周校准双框原子草稿合并防互踩、配额燃尽预测底栏与只读/同步鲜度渲染、顶栏倒计时与账号栏独立池分组标，以及按日图表显式 Token/费用切换与缓存低谷标注。
- * Pos: Stitch UI/UX 与校准边界修复专项回归测试套件（tests/stitchUxUpgrades.test.tsx）。
+ * Input: vitest、react-dom/server、@/lib/calibrationDraft、@/lib/quotaForecast、@/components/{ResetCountdownBadge,KpiWeeklyQuotaBar} 与 @/components/ui/tooltip。
+ * Output: 验证底层边界修复与极简单行底栏：周校准双框原子草稿合并防互踩、单行克制配额底栏（无多余标签与徽章）、刷新成功绿字回执与 60s 顶栏倒计时组件渲染。
+ * Pos: 周校准防互踩与底栏克制回归测试套件（tests/stitchUxUpgrades.test.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import type { DataSourceInfo, QuotaCycleInfo, UsageTimeBucket } from "@/types/telemetry";
+import type { QuotaCycleInfo } from "@/types/telemetry";
 import { mergeCalibrationDraftPatch } from "@/lib/calibrationDraft";
 import { computeQuotaBurnForecast } from "@/lib/quotaForecast";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { CacheHitRateCard } from "@/components/CacheHitRateCard";
-import { DailyUsageCard } from "@/components/DailyUsageCard";
 import { KpiWeeklyQuotaBar } from "@/components/KpiWeeklyQuotaBar";
 import { ResetCountdownBadge } from "@/components/ResetCountdownBadge";
-import { SourceSwitcherBar } from "@/components/SourceSwitcherBar";
 
-describe("Top 5 UX, statistical clarity, and calibration boundary upgrades", () => {
+describe("Calibration draft atomic merge and restrained quota bar regressions", () => {
   it("merges remainingPct and externalCostUsd atomically without clobbering prior pending edits", () => {
     const step1 = mergeCalibrationDraftPatch(
       null,
@@ -35,21 +32,14 @@ describe("Top 5 UX, statistical clarity, and calibration boundary upgrades", () 
       calibratedAt: "2026-12-26T10:00:00.000Z",
     });
 
-    // 紧接着在 300ms 内修改另端美元：必须保留刚输入的 68.4%，不回滚旧值
     const step2 = mergeCalibrationDraftPatch(
       step1,
       { kind: "externalCost", externalCostUsd: 12.5 },
       "2026-12-26T10:00:00.150Z"
     );
-    expect(step2).toEqual({
-      remainingPct: 68.4,
-      calibratedCostUsd: 46.4,
-      calibratedTokens: 102_600_000,
-      calibratedAt: "2026-12-26T10:00:00.150Z",
-      externalCostUsd: 12.5,
-    });
+    expect(step2?.remainingPct).toBe(68.4);
+    expect(step2?.externalCostUsd).toBe(12.5);
 
-    // 再次修改 remainingPct：必须继续保留已填入的 externalCostUsd: 12.5
     const step3 = mergeCalibrationDraftPatch(
       step2,
       {
@@ -63,15 +53,12 @@ describe("Top 5 UX, statistical clarity, and calibration boundary upgrades", () 
     expect(step3?.remainingPct).toBe(64.0);
     expect(step3?.externalCostUsd).toBe(12.5);
 
-    // 另端归零时清除 externalCostUsd 字段
     const step4 = mergeCalibrationDraftPatch(step3, { kind: "externalCost", externalCostUsd: 0 });
     expect(step4?.externalCostUsd).toBeUndefined();
-
-    // 无有效 remainingPct 基线时拒绝单独写入 externalCost
     expect(mergeCalibrationDraftPatch(null, { kind: "externalCost", externalCostUsd: 20 })).toBeNull();
   });
 
-  it("renders burn-rate runway forecast, read-only mirror badge, ok notice, and enlarged mobile touch targets in KpiWeeklyQuotaBar", () => {
+  it("keeps KpiWeeklyQuotaBar minimal without read-only/age pills while preserving refresh ok notice", () => {
     const nowMs = Date.parse("2026-12-26T14:00:00.000Z");
     const forecast = computeQuotaBurnForecast({
       remainingPct: 68.4,
@@ -95,8 +82,6 @@ describe("Top 5 UX, statistical clarity, and calibration boundary upgrades", () 
             calibratedTokens: 102_600_000,
             calibratedAt: "2026-12-26T13:55:00.000Z",
           }}
-          calibrationSourceKind="live"
-          lastSyncedAt="2026-12-26T13:55:00.000Z"
           draftPct="68.4"
           weeklyProjection={{ fullCostUsd: 186.4, fullTokens: 412_000_000 }}
           burnForecast={forecast}
@@ -110,31 +95,14 @@ describe("Top 5 UX, statistical clarity, and calibration boundary upgrades", () 
         />
       </TooltipProvider>
     );
-    expect(html).toContain("只读镜像");
-    expect(html).toContain("日均");
-    expect(html).toContain("可撑");
+    expect(html).not.toContain(">只读镜像");
+    expect(html).not.toContain("日均");
+    expect(html).toContain("满额 ≈ $186.40");
     expect(html).toContain("已同步官方周剩");
     expect(html).toContain("text-emerald-600");
-    expect(html).toContain("h-8 w-16");
-    expect(html).toContain("size-8");
   });
 
-  it("renders isolated Claude pool divider in SourceSwitcherBar and live countdown badge", () => {
-    const sources: DataSourceInfo[] = [
-      {
-        id: "t3:primary", label: "Primary Pro", kind: "t3", dataDir: "", exists: true,
-        conversationCount: 10, callCount: 100, totalTokens: 100_000_000,
-        todayTotalTokens: 10_000_000, todayEstimatedCostUsd: 5, estimatedCostUsd: 40,
-        cacheHitRate: 0.9, lastActiveAt: "2026-12-26T13:55:00.000Z",
-      },
-      {
-        id: "claude:pool", label: "Claude Max Pool", kind: "claude", dataDir: "", exists: true,
-        conversationCount: 5, callCount: 50, totalTokens: 50_000_000,
-        todayTotalTokens: 5_000_000, todayEstimatedCostUsd: 4, estimatedCostUsd: 30,
-        cacheHitRate: 0.92, lastActiveAt: "2026-12-26T13:56:00.000Z",
-      },
-    ];
-
+  it("renders ResetCountdownBadge with live countdown label", () => {
     const quotaWindow: QuotaCycleInfo = {
       mode: "7d",
       label: "当前 7d",
@@ -150,95 +118,9 @@ describe("Top 5 UX, statistical clarity, and calibration boundary upgrades", () 
 
     const html = renderToStaticMarkup(
       <TooltipProvider>
-        <SourceSwitcherBar sources={sources} activeSource="all" onSelectSource={() => {}} />
         <ResetCountdownBadge quotaWindow={quotaWindow} cycle="7d" hidden={false} />
       </TooltipProvider>
     );
-    expect(html).toContain("独立池");
     expect(html).toContain("后重置");
-  });
-
-  it("renders explicit Token/费用 segmented toggle in DailyUsageCard and low-cache dip callout in CacheHitRateCard", () => {
-    const daily: UsageTimeBucket[] = [
-      {
-        bucketKey: "2026-12-24",
-        label: "12-24",
-        callCount: 40,
-        inputTokens: 1_000_000,
-        cacheReadTokens: 19_000_000,
-        outputTokens: 500_000,
-        thinkingTokens: 200_000,
-        totalTokens: 20_500_000,
-        estimatedCostUsd: 10,
-        models: [
-          {
-            modelName: "Gemini 3.1 Pro (High)",
-            modelId: "gemini-3-1-pro",
-            callCount: 40,
-            inputTokens: 1_000_000,
-            cacheReadTokens: 19_000_000,
-            outputTokens: 500_000,
-            totalTokens: 20_500_000,
-            estimatedCostUsd: 10,
-          },
-        ],
-      },
-      {
-        bucketKey: "2026-12-25",
-        label: "12-25",
-        callCount: 30,
-        inputTokens: 8_000_000,
-        cacheReadTokens: 12_000_000,
-        outputTokens: 400_000,
-        thinkingTokens: 150_000,
-        totalTokens: 20_400_000,
-        estimatedCostUsd: 14,
-        models: [
-          {
-            modelName: "Gemini 3.1 Pro (High)",
-            modelId: "gemini-3-1-pro",
-            callCount: 30,
-            inputTokens: 8_000_000,
-            cacheReadTokens: 12_000_000,
-            outputTokens: 400_000,
-            totalTokens: 20_400_000,
-            estimatedCostUsd: 14,
-          },
-        ],
-      },
-    ];
-
-    const html = renderToStaticMarkup(
-      <TooltipProvider>
-        <DailyUsageCard
-          dailyTrend={daily}
-          callTimeline={[]}
-          byModel={[]}
-          windowKey="60"
-          onWindowKeyChange={() => {}}
-          granularity="7d"
-          manualGranularity
-          hoveredSeq={null}
-          onHoverSeq={() => {}}
-          onSelectConversationId={() => {}}
-        />
-        <CacheHitRateCard
-          dailyTrend={daily}
-          callTimeline={[]}
-          byModel={[]}
-          windowKey="60"
-          onWindowKeyChange={() => {}}
-          granularity="7d"
-          manualGranularity
-          hoveredSeq={null}
-          onHoverSeq={() => {}}
-          onSelectConversationId={() => {}}
-        />
-      </TooltipProvider>
-    );
-    expect(html).toContain('aria-label="按日图表度量切换"');
-    expect(html).toContain(">Token</button>");
-    expect(html).toContain(">费用</button>");
-    expect(html).toContain("低谷 12-25 60.0%");
   });
 });

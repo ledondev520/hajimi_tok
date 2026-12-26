@@ -350,8 +350,14 @@ export function buildResetCalendarItems(
     if (cur.keepCycleEnd) {
       for (let j = priorEnds.length - 1; j >= 0; j--) {
         const p = priorEnds[j];
-        if (p.endMs > cur.tsMs && (cur.pool === "all" || p.pool === "all" || p.pool === cur.pool)) {
-          naturalMs = p.endMs;
+        if (cur.pool === "all" || p.pool === "all" || p.pool === cur.pool) {
+          if (p.endMs > cur.tsMs) {
+            naturalMs = p.endMs;
+          } else {
+            // 历经多轮无漂移自然 7d 滚期未逐周落盘时，沿最近同池周期终点相位顺推至覆盖当前中途重置的既定到期时刻
+            const steps = Math.floor((cur.tsMs - p.endMs) / SEVEN_DAYS_MS) + 1;
+            naturalMs = p.endMs + steps * SEVEN_DAYS_MS;
+          }
           break;
         }
       }

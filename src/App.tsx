@@ -516,7 +516,7 @@ export function App() {
                   <Select value={cycle} onValueChange={(v) => handleCycleChange(v as QuotaCycleMode)} onOpenChange={handleCycleMenuOpenChange}>
                     <SelectTrigger
                       size="sm"
-                      className="h-8 min-w-0 flex-1 rounded-lg px-2 text-xs font-medium tabular-nums sm:w-auto sm:flex-none sm:min-w-[172px] sm:max-w-[300px] sm:px-2.5"
+                      className="h-7 min-w-0 flex-1 rounded-lg px-2 text-xs font-medium tabular-nums sm:h-8 sm:w-auto sm:flex-none sm:min-w-[172px] sm:max-w-[300px] sm:px-2.5"
                       aria-label="配额周期切换"
                     >
                       <span className="flex min-w-0 items-center gap-1.5">
@@ -572,7 +572,7 @@ export function App() {
                     variant="outline"
                     size="xs"
                     asChild
-                    className="h-8 w-8 shrink-0 rounded-lg p-0"
+                    className="h-7 w-7 shrink-0 rounded-lg p-0 sm:h-8 sm:w-8"
                   >
                     <a
                       href={calendarUrl}

@@ -200,8 +200,6 @@ export const KpiCards = memo(function KpiCards({
     isCalibrationReadOnly,
     calibrationSyncError,
     activeCalibration,
-    calibrationSourceKind,
-    lastSyncedAt,
     draftPct,
     draftExternalCost,
     weeklyProjection,
@@ -746,8 +744,6 @@ export const KpiCards = memo(function KpiCards({
           isCalibrationReadOnly={isCalibrationReadOnly}
           calibrationSyncError={calibrationSyncError}
           activeCalibration={activeCalibration}
-          calibrationSourceKind={calibrationSourceKind}
-          lastSyncedAt={lastSyncedAt}
           draftPct={draftPct}
           draftExternalCost={draftExternalCost}
           weeklyProjection={weeklyProjection}

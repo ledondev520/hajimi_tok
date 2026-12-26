@@ -55,8 +55,8 @@ export const ResetCountdownBadge = memo(function ResetCountdownBadge({
           variant="secondary"
           className={
             quotaWindow.isIdleReset
-              ? "h-8 shrink-0 cursor-default gap-1 rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-2 text-[11px] font-medium text-emerald-700 tabular-nums sm:px-2.5 dark:text-emerald-300"
-              : "theme-accent-pill h-8 shrink-0 cursor-default gap-1 rounded-lg border px-2 text-[11px] font-medium tabular-nums sm:px-2.5"
+              ? "h-7 shrink-0 cursor-default gap-1 rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-2 text-[11px] font-medium text-emerald-700 tabular-nums sm:px-2.5 dark:text-emerald-300"
+              : "theme-accent-pill h-7 shrink-0 cursor-default gap-1 rounded-lg border px-2 text-[11px] font-medium tabular-nums sm:px-2.5"
           }
         >
           <span

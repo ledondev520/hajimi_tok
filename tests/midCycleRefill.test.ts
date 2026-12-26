@@ -250,6 +250,14 @@ describe("keepCycleEnd mid-cycle quota refill", () => {
     expect(upcoming).toHaveLength(1);
     expect(new Date(upcoming[0].timestampMs).toISOString()).toBe("2026-12-27T00:46:14.000Z");
 
+    // 跨越多轮自然 7d 滚期（如 12-06 锚点后连续自然滚期至 12-20 未额外落盘）时，12-25 中途重置仍沿原周相位继承 12-27 到期而非顺延至 01-01
+    const multiWeekItems = buildResetCalendarItems([
+      { id: "shared-2026-12-06-gemini", timestamp: "2026-12-06T00:46:14.000Z", pool: "gemini", note: "周日提前重置", source: "shared" },
+      { id: "shared-2026-12-25-gemini", timestamp: "2026-12-25T00:00:00.000Z", pool: "gemini", note: "周五中途重置（到期不变）", source: "shared", keepCycleEnd: true },
+    ], nowMs);
+    const multiWeekNatural = multiWeekItems.find((i) => i.key === "natural-shared-2026-12-25-gemini")!;
+    expect(new Date(multiWeekNatural.timestampMs).toISOString()).toBe("2026-12-27T00:46:14.000Z");
+
     const signals = extractVerifiedEarlyResetReports([
       { id: "auto-live:refill:gemini:2026-12-25T00:14:10.000Z", timestamp: "2026-12-25T00:14:10.000Z", prevTimestamp: "2026-12-20T00:46:14.000Z", pool: "gemini", keepCycleEnd: true },
       { id: "auto-live:gemini:2026-12-24T00:00:00.000Z", timestamp: "2026-12-24T00:00:00.000Z", prevTimestamp: "2026-12-20T00:46:14.000Z", pool: "gemini" },

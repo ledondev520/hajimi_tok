@@ -119,7 +119,7 @@ export function CompactHookIndicator() {
           disabled={busy}
           onClick={() => void handleClick()}
           aria-label={ariaLabel}
-          className={`h-8 w-8 shrink-0 gap-1.5 rounded-lg p-0 text-[11px] font-medium tabular-nums sm:w-auto sm:px-2 ${
+          className={`h-7 w-7 shrink-0 gap-1.5 rounded-lg p-0 text-[11px] font-medium tabular-nums sm:h-8 sm:w-auto sm:px-2 ${
             isOk
               ? "border-emerald-500/35 bg-emerald-500/8 text-emerald-700 hover:bg-emerald-500/12 dark:text-emerald-300"
               : isDisabled
