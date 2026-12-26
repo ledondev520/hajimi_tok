@@ -255,8 +255,32 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
   const [showEmail, setShowEmail] = useState<boolean>(() => readStoredShowEmail());
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftName, setDraftName] = useState("");
+  const [scrollFade, setScrollFade] = useState<{ left: boolean; right: boolean }>({ left: false, right: false });
   const railTrackRef = useRef<HTMLDivElement | null>(null);
   const pillNodesRef = useRef<Record<string, HTMLDivElement | null>>({});
+
+  useEffect(() => {
+    const el = railTrackRef.current;
+    if (!el) return;
+    const syncFade = () => {
+      const left = el.scrollLeft > 4;
+      const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 4;
+      setScrollFade((prev) => (prev.left === left && prev.right === right ? prev : { left, right }));
+    };
+    syncFade();
+    el.addEventListener("scroll", syncFade, { passive: true });
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(syncFade);
+      ro.observe(el);
+    }
+    window.addEventListener("resize", syncFade);
+    return () => {
+      el.removeEventListener("scroll", syncFade);
+      window.removeEventListener("resize", syncFade);
+      ro?.disconnect();
+    };
+  }, [sources.length, activeModel, showEmail]);
 
   useEffect(() => {
     if (!activeSource || activeSource === "all") {
@@ -628,10 +652,11 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
         aria-label="多账号数据源切换"
         className="theme-account-rail flex items-center justify-between gap-1.5 rounded-xl border px-1.5 py-1"
       >
-        <div
-          ref={railTrackRef}
-          className="flex min-w-0 flex-1 flex-nowrap items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-        >
+        <div className="relative min-w-0 flex-1">
+          <div
+            ref={railTrackRef}
+            className="flex min-w-0 flex-nowrap items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+          >
           {/* 全部账号汇总切换项（仅汇总 Antigravity / Pi 池，严格不含独立 Claude 账号） */}
           <Tooltip>
             <TooltipTrigger asChild>
@@ -639,7 +664,7 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
                 type="button"
                 aria-pressed={isAllActive}
                 onClick={() => onSelectSource("all")}
-                className={`inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border px-2 text-xs whitespace-nowrap transition-all tabular-nums ${
+                className={`inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border px-2 text-xs whitespace-nowrap transition-all tabular-nums sm:h-7 ${
                   isAllActive
                     ? "border-[var(--theme-accent-border)] bg-[var(--theme-accent-soft)] font-semibold text-[var(--theme-text)] shadow-[0_1px_2px_rgba(0,0,0,0.04)]"
                     : "border-transparent text-[var(--theme-text-secondary)] hover:bg-[var(--theme-surface-elevated)] hover:text-[var(--theme-text)]"
@@ -674,10 +699,25 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
           {mainSources.map(renderSourcePill)}
 
           {claudeSources.length > 0 && mainSources.length > 0 && (
-            <span className="mx-0.5 h-3.5 w-px shrink-0 bg-[var(--theme-border)]" />
+            <span className="mx-1 inline-flex shrink-0 items-center gap-1 border-l border-[var(--theme-border)] pl-2 text-[10px] font-medium text-[var(--theme-text-muted)] select-none">
+              独立池
+            </span>
           )}
 
           {claudeSources.map(renderSourcePill)}
+          </div>
+          {scrollFade.left && (
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-y-0 left-0 w-7 bg-gradient-to-r from-[var(--theme-surface)] via-[var(--theme-surface)]/80 to-transparent"
+            />
+          )}
+          {scrollFade.right && (
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-y-0 right-0 w-7 bg-gradient-to-l from-[var(--theme-surface)] via-[var(--theme-surface)]/80 to-transparent"
+            />
+          )}
         </div>
 
         {hasAnyEmail && (

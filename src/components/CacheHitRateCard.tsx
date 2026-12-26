@@ -372,6 +372,23 @@ export const CacheHitRateCard = memo(function CacheHitRateCard({
       : null;
   const activeX = hoveredDay && hoveredDayIdx !== null ? toX(hoveredDayIdx) : 0;
 
+  // 识别按日视图中的显著低缓存低谷（低于 78% 或低于周期均值 8pp 以上），供标题与曲线直出标注
+  const dipDayInfo = useMemo(() => {
+    if (days.length < 2) return null;
+    let lowestIdx = 0;
+    for (let i = 1; i < days.length; i++) {
+      if (days[i].cacheHitRate < days[lowestIdx].cacheHitRate) lowestIdx = i;
+    }
+    const lowest = days[lowestIdx];
+    const dropFromAvg = periodCacheRate - lowest.cacheHitRate;
+    if (lowest.cacheHitRate >= 0.78 && dropFromAvg < 0.08) return null;
+    return {
+      idx: lowestIdx,
+      day: lowest,
+      isSevere: lowest.cacheHitRate < 0.65,
+    };
+  }, [days, periodCacheRate]);
+
   return (
     <Card className="min-w-0 gap-2.5 py-3.5 sm:py-4">
       <CardHeader className="space-y-2 px-4 pb-0 sm:px-5">
@@ -383,8 +400,22 @@ export const CacheHitRateCard = memo(function CacheHitRateCard({
             </CardTitle>
           </div>
           <div className="order-2 justify-self-end sm:order-3 sm:ml-auto">{granularityTabs}</div>
-          <div className="order-3 col-span-2 truncate font-mono text-[11px] text-[var(--theme-text-muted)] tabular-nums sm:order-2 sm:col-span-1">
-            {days.length} 活跃日 · 均 {formatPercent(periodCacheRate)}
+          <div className="order-3 col-span-2 flex min-w-0 flex-wrap items-center gap-2 font-mono text-[11px] text-[var(--theme-text-muted)] tabular-nums sm:order-2 sm:col-span-1">
+            <span className="truncate">
+              {days.length} 活跃日 · 均 {formatPercent(periodCacheRate)}
+            </span>
+            {dipDayInfo && (
+              <span
+                title={`按日最低缓存命中率出现在 ${dipDayInfo.day.bucketKey}（${formatPercent(dipDayInfo.day.cacheHitRate)}）`}
+                className={`inline-flex h-5 shrink-0 items-center rounded-md border px-1.5 text-[10px] font-medium ${
+                  dipDayInfo.isSevere
+                    ? "border-rose-500/35 bg-rose-500/10 text-rose-600 dark:text-rose-300"
+                    : "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+                }`}
+              >
+                低谷 {dipDayInfo.day.isToday ? "今日" : dipDayInfo.day.label} {formatPercent(dipDayInfo.day.cacheHitRate)}
+              </span>
+            )}
           </div>
         </div>
 
@@ -545,19 +576,36 @@ export const CacheHitRateCard = memo(function CacheHitRateCard({
                 </g>
               ))}
 
-              {/* 整体日缓存率空心节点 */}
+              {/* 整体日缓存率空心节点 + 显著低谷视觉标注 */}
               {overallPts.map((p) => {
                 const isHovered = hoveredDayIdx === p.idx;
+                const isDip = dipDayInfo?.idx === p.idx;
+                const dipColor = dipDayInfo?.isSevere ? "#f43f5e" : "#f59e0b";
                 return (
-                  <circle
-                    key={`overall-${p.idx}`}
-                    cx={p.x}
-                    cy={p.y}
-                    r={isHovered ? 4 : 2.4}
-                    fill="var(--theme-surface)"
-                    stroke="var(--theme-chart-2)"
-                    strokeWidth={1.8}
-                  />
+                  <g key={`overall-${p.idx}`}>
+                    {isDip && (
+                      <>
+                        <circle cx={p.x} cy={p.y} r={6.5} fill={dipColor} fillOpacity={0.18} />
+                        <text
+                          x={p.x}
+                          y={Math.min(baseLineY - 4, p.y + 15)}
+                          textAnchor={p.idx === 0 ? "start" : p.idx === days.length - 1 ? "end" : "middle"}
+                          fill={dipColor}
+                          className="font-mono text-[9.5px] font-semibold tabular-nums"
+                        >
+                          {formatPercent(p.rate)}
+                        </text>
+                      </>
+                    )}
+                    <circle
+                      cx={p.x}
+                      cy={p.y}
+                      r={isHovered ? 4 : isDip ? 3.2 : 2.4}
+                      fill="var(--theme-surface)"
+                      stroke={isDip ? dipColor : "var(--theme-chart-2)"}
+                      strokeWidth={1.8}
+                    />
+                  </g>
                 );
               })}
 

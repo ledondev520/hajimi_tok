@@ -1,15 +1,16 @@
 若本文件夹结构或内容变化，请更新本文件。
 
 - `BrandLogo.tsx`｜MiTok 2D 像素少女明暗双态与全机累计用量 18 档里程碑徽标（日夜装扮自动切换）及 1/2/3 连击极简隐藏彩蛋组件（移动端单行胶囊 30 句短祝福、2 秒自动关闭）
-- `SourceSwitcherBar.tsx`｜单行横滑极简多账号切换条（统一承载 `全部`、Antigravity、`Pi Ultra` 与独立分开的各 Claude 账号胶囊，支持开闭眼邮箱隐私打码、就地自定义账号别名持久化、Google / Claude 品牌图标 7d 周剩余配额徽标、第三方 Ultra 池上限徽标与独立 Claude 5h/7d 双窗余量直览，独立 Claude 账号严格不汇入“全部”总账，且顶栏激活模型池筛选时自动隐藏零流量非选中账号）与多机设备切换条（`全部` 与远端副机紧凑徽标）
+- `DashboardScopeBar.tsx`｜顶栏自带 60s 可见态节拍器的重置倒计时胶囊 `ResetCountdownBadge`（防止 304 静默轮询冻结）与主内容区单行统计口径/鲜度条 `DashboardScopeBar`（明示「全部」是否排除独立 Claude 池、本机/副机占比、同步鲜度与移动端可点按「口径说明」抽屉）
+- `SourceSwitcherBar.tsx`｜单行横滑极简多账号切换条（统一承载 `全部`、Antigravity、`Pi Ultra` 与独立池分组的各 Claude 账号胶囊，支持左右滚动渐隐遮罩提示、开闭眼邮箱隐私打码、就地自定义账号别名持久化、Google / Claude 品牌图标 7d 周剩余配额徽标、第三方 Ultra 池上限徽标与独立 Claude 5h/7d 双窗余量直览，独立 Claude 账号严格不汇入“全部”总账，且顶栏激活模型池筛选时自动隐藏零流量非选中账号）与多机设备切换条（`全部` 与远端副机紧凑徽标）
 - `FamilyPoolCard.tsx`｜家庭拼车状态钩子（含 ETag/304 协商、未启用零轮询、本机 10s / 远程 30s 轮询、远程镜像首探延迟 600ms 避让首屏 `/api/summary` 与 OAuth/SSO `#access_token=` 回调接管）、顶栏入口按钮与纯 7d 总池百分比平分卡片（收起态摘要显示总池剩余 `%` 与重置倒计时并持久化折叠偏好、每人已用总池 `%`、邀请码一键复制、缓存效率、心跳、车主快捷停手及乘客本机单行视图）
 - `FamilyConfigDialog.tsx`｜极简家庭拼车设置弹窗（统一承载云端同步面板与传统 2~6 人均分 7d 总池百分比及远程口令解锁）
 - `FamilyCloudPanel.tsx`｜家庭拼车云端同步子组件（通用 Supabase/BaaS 服务配置、OAuth/SSO/邮箱登录、8 位邀请码建组/入组、切组状态重置、换码二次确认、花名/校准回车直提、家庭车多选账号合并上报与同步本地自定义别名/邮箱打码、组内席位管理及自愿上榜开关）
-- `KpiCards.tsx`｜一体化建筑级四列核心指标条（含 7d 周期环比徽标、真实内联 Sparkline、3px 占比条、本机/远端同步极简图标拆解、前三格点击跳转至对应图表、周剩余 `%` 手动刷新/满额反算与第三方 Ultra 池 $200/429 上限底栏）
-- `KpiWeeklyQuotaBar.tsx`｜KpiCards 配套子组件，承载极简周期环比徽标 `WowDeltaPill`、单池 7d 周剩余校准/另端美元补录/官方刷新/满额反算单行底栏、第三方 Ultra 池固定周期底栏 `KpiThirdPartyQuotaBar` 及独立 Claude 订阅池 5h+7d 双窗口底栏 `KpiClaudeQuotaBar`
+- `KpiCards.tsx`｜一体化建筑级四列核心指标条（含 7d 周期环比徽标、真实内联 Sparkline、3px 占比条、本机/远端同步极简图标拆解、前三格点击跳转至对应图表、按源/池代次隔离的周剩余 `%` 手动刷新与成功回执、接入 `computeQuotaBurnForecast` 燃尽速率预测及第三方 Ultra 池 $200/429 上限底栏）
+- `KpiWeeklyQuotaBar.tsx`｜KpiCards 配套子组件，承载极简周期环比徽标 `WowDeltaPill`、单池 7d 周剩余校准/另端美元补录/官方刷新/只读镜像与同步鲜度标/3px 剩余进度条/配额燃尽预测胶囊/满额反算底栏（含移动端 32px 放大触控热区）、第三方 Ultra 池固定周期底栏 `KpiThirdPartyQuotaBar` 及独立 Claude 订阅池 5h+7d 双窗口底栏 `KpiClaudeQuotaBar`
 - `SvgChartPrimitives.tsx`｜SVG 折线图共享底座（容器宽度监听、路径构造、网格坐标轴、渐变定义、准星与防溢出浮窗）
-- `DailyUsageCard.tsx`｜按日分模型堆叠圆角柱状图（Token / 费用切换收敛为头部 28x28 极简 $ 图标按钮，支持点击历史日柱体高亮并反筛当日主会话）与今日单次消耗折线（四卡统一响应式头部：移动端双行 grid / 桌面端单行 flex，按日视图头部与缓存命中率卡片 1:1 对称）
-- `CacheHitRateCard.tsx`｜缓存命中率（今日 / 按日 / TTL 衰减切换，按日仅含今日单活跃日时默认切至今日，含无冲突模型配色与扁平图例；移动端 TTL 标签简写为 TTL）
+- `DailyUsageCard.tsx`｜按日分模型堆叠圆角柱状图（采用显式 `Token | 费用` 双段切换替代隐蔽 `$` 图标，支持桌面点击及移动端浮窗直按反筛当日主会话）与今日单次消耗折线（四卡统一响应式头部：移动端双行 grid / 桌面端单行 flex）
+- `CacheHitRateCard.tsx`｜缓存命中率（今日 / 按日 / TTL 衰减切换，按日仅含今日单活跃日时默认切至今日，含无冲突模型配色、扁平图例与按日显著低谷标注；移动端 TTL 标签简写为 TTL）
 - `CacheTtlPanel.tsx`｜实测缓存 TTL 衰减曲线与各项目速览（统一响应式头部，移动端摘要徽标下沉第二行）
 - `ModelCallChart.tsx`｜单次节点折线（消耗图例展示 `Token · $USD` / 缓存率含冷启动、压缩紫点、切模型与距上步 TTL 浮窗 / TPS，大空窗断线、多系列去重叠面积与模型色彩去重器；统一响应式头部，TPS 均峰统计移动端亦展示）
 - `ConversationExplorer.tsx`｜响应式主会话列表调度容器（搜索、按日柱图反筛含跨天 `activeDays` 匹配、低缓存/超 400K 异常快筛、CSV/JSON 一键导出、Swarm/Orchestrator 执行模式对比快筛条、极简图标筛选、移动端排序条、首屏分页展开与有序详情导航透传）

@@ -33,3 +33,4 @@
 - `externalCalibration.test.tsx`｜另端消耗美元（`externalCostUsd`）周满额反算（含本机为 0 纯美元模式）、服务端校验与 `source: "auto"` 采样保值、实时配额叠加与 `KpiWeeklyQuotaBar` 输入/展示回归单测
 - `nativeMultiAccount.test.ts`｜原生 Antigravity 单目录多账号自动分账集成测试（单号零变化、CLI 日志增量与 >120 份二分回填、`app_storage.json` 仲裁、跨会话与中途换号按步切片合并及耗尽事件隔离、`legacyStateOwnerEmail` 锁定与 `live-quota.json` 归档镜像、5s 热重绑、Hook 探针、`native:<hash>` 官方配额刷新、`peer-push` 脱敏拆源与 T3+原生混合归并）
 - `midCycleRefill.test.ts`｜同到期中途重置（`keepCycleEnd`）全链路回归测试（周期终点继承、防 `filterContradictedSharedResets` 误删、`+15pp` 自动补满检测与墓碑尊重、新校准隔离、重置日历继承单条即将到期标记、Supabase `p_keep_cycle_end` 上报/解析及远端 `peerMerge` 窗口裁剪 / `overlayLiveCalibrations` 防倒跳覆盖）
+- `stitchUxUpgrades.test.tsx`｜Top 5 体验与边界升级专项回归测试（周校准双框原子草稿合并防互踩、配额燃尽预测底栏与只读镜像/同步鲜度渲染、统计口径排除独立 Claude 池说明、账号栏独立池分组标、显式 Token/费用图表切换与低缓存低谷标注）

@@ -93,7 +93,7 @@ export function ThemeSwitcher({ theme, avatar }: ThemeSwitcherProps) {
             aria-controls={panelId}
             aria-haspopup="dialog"
             onClick={() => setOpen((prev) => !prev)}
-            className="h-7 w-7 p-0 text-xs font-medium sm:h-8 sm:w-8 lg:w-auto lg:gap-1.5 lg:px-2.5"
+            className="h-8 w-8 p-0 text-xs font-medium lg:w-auto lg:gap-1.5 lg:px-2.5"
           >
             <Palette
               className="size-3.5 shrink-0 transition-colors"
@@ -116,7 +116,7 @@ export function ThemeSwitcher({ theme, avatar }: ThemeSwitcherProps) {
             size="xs"
             aria-label={isDark ? "切换至浅色模式" : "切换至深色模式"}
             onClick={theme.toggleQuickMode}
-            className="h-7 w-7 p-0 sm:h-8 sm:w-8"
+            className="h-8 w-8 p-0"
           >
             {isDark ? (
               <Sun className="size-3.5 text-amber-400" />

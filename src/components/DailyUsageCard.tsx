@@ -1,11 +1,11 @@
 /**
  * Input: UsageTimeBucket 每日趋势序列、CallNodePoint 调用节点序列、ModelCallChart 单次节点折线组件、SvgChartPrimitives 容器宽度钩子与 @/components/ui 组件。
- * Output: 导出 DailyUsageCard 趋势主图组件（「按日」对标 OpenRouter / Anthropic Console 堆叠圆角柱状图并支持 Token/费用一键切换，「今日」复用单次调用节点折线图）。
- * Pos: 看板中部核心双图之一（图 1），呈现按日分模型堆叠消耗柱状图与今日单次节点调用增量折线，头部为统一响应式布局（移动端双行 grid、桌面端单行 flex，Token/费用切换收敛为按日视图头部 28x28 极简 $ 图标按钮，与缓存命中率卡片头部完全对称）（src/components/DailyUsageCard.tsx）。
+ * Output: 导出 DailyUsageCard 趋势主图组件（「按日」对标 OpenRouter / Anthropic Console 堆叠圆角柱状图并支持显式 Token / 费用双段切换与移动端触摸直选按钮，「今日」复用单次调用节点折线图）。
+ * Pos: 看板中部核心双图之一（图 1），呈现按日分模型堆叠消耗柱状图与今日单次节点调用增量折线，头部为统一响应式布局（移动端双行 grid、桌面端单行 flex，Token / 费用以显式双段切换呈现）（src/components/DailyUsageCard.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { memo, useEffect, useId, useMemo, useState } from "react";
-import { DollarSign, TrendingUp } from "lucide-react";
+import { TrendingUp } from "lucide-react";
 import type {
   CallNodePoint,
   ModelUsageBreakdown,
@@ -30,11 +30,6 @@ import {
 import { useContainerWidth } from "@/components/SvgChartPrimitives";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
 
 export { extractTodayCallSummary, resolveDayMeta, toLocalDayKey };
 
@@ -167,6 +162,7 @@ export const DailyUsageCard = memo(function DailyUsageCard({
     () => new Set(readStoredJson<string[]>("agy_chart_hidden_daily_usage_v1", []))
   );
   const [hoveredDayIdx, setHoveredDayIdx] = useState<number | null>(null);
+  const [touchPinnedDay, setTouchPinnedDay] = useState(false);
   const { containerRef, wrapRef, svgWidth } = useContainerWidth(effectiveGranularity === "7d", 560);
 
   useEffect(() => {
@@ -191,6 +187,7 @@ export const DailyUsageCard = memo(function DailyUsageCard({
     const onOutside = (e: PointerEvent) => {
       if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
         setHoveredDayIdx(null);
+        setTouchPinnedDay(false);
       }
     };
     document.addEventListener("pointerdown", onOutside);
@@ -392,33 +389,36 @@ export const DailyUsageCard = memo(function DailyUsageCard({
             </CardTitle>
           </div>
           <div className="order-2 flex items-center gap-1.5 justify-self-end sm:order-3 sm:ml-auto">
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <button
-                  type="button"
-                  onClick={() => setMetric(isCost ? "tokens" : "cost")}
-                  aria-pressed={isCost}
-                  aria-label={
-                    isCost
-                      ? "当前按费用展示，点击切换为 Token"
-                      : "当前按 Token 展示，点击切换为费用"
-                  }
-                  className={
-                    isCost
-                      ? "inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-amber-500/45 bg-amber-500/12 text-amber-600 transition-colors hover:bg-amber-500/18 dark:text-amber-400"
-                      : "inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-[var(--theme-border)] bg-[var(--theme-surface-muted)]/60 text-[var(--theme-text-muted)] transition-colors hover:border-[var(--theme-border-strong)] hover:text-[var(--theme-text)]"
-                  }
-                >
-                  <DollarSign
-                    className="size-3.5"
-                    strokeWidth={isCost ? 2.4 : 1.75}
-                  />
-                </button>
-              </TooltipTrigger>
-              <TooltipContent>
-                {isCost ? "当前：费用（点击切回 Token）" : "切换为按费用展示"}
-              </TooltipContent>
-            </Tooltip>
+            <div
+              role="group"
+              aria-label="按日图表度量切换"
+              className="inline-flex h-7 shrink-0 items-center rounded-lg border border-[var(--theme-border)] bg-[var(--theme-surface-muted)] p-0.5 text-[11px]"
+            >
+              <button
+                type="button"
+                onClick={() => setMetric("tokens")}
+                aria-pressed={!isCost}
+                className={`h-6 cursor-pointer rounded-md px-2 font-medium transition-colors ${
+                  !isCost
+                    ? "border border-[var(--theme-accent-border)] bg-[var(--theme-accent-soft)] text-[var(--theme-accent-ink)] shadow-2xs"
+                    : "border border-transparent text-[var(--theme-text-muted)] hover:text-[var(--theme-text)]"
+                }`}
+              >
+                Token
+              </button>
+              <button
+                type="button"
+                onClick={() => setMetric("cost")}
+                aria-pressed={isCost}
+                className={`h-6 cursor-pointer rounded-md px-2 font-medium transition-colors ${
+                  isCost
+                    ? "border border-amber-500/45 bg-amber-500/12 text-amber-700 shadow-2xs dark:text-amber-300"
+                    : "border border-transparent text-[var(--theme-text-muted)] hover:text-[var(--theme-text)]"
+                }`}
+              >
+                费用
+              </button>
+            </div>
             {granularityTabs}
           </div>
           <div className="order-3 col-span-2 truncate font-mono text-[11px] text-[var(--theme-text-muted)] tabular-nums sm:order-2 sm:col-span-1">
@@ -623,14 +623,16 @@ export const DailyUsageCard = memo(function DailyUsageCard({
                       height={CHART_HEIGHT}
                       fill="transparent"
                       className={col.day.isToday || onSelectDay ? "cursor-pointer" : "cursor-crosshair"}
-                      onMouseEnter={() => setHoveredDayIdx(idx)}
+                      onMouseEnter={() => { setTouchPinnedDay(false); setHoveredDayIdx(idx); }}
                       onPointerDown={(e) => {
                         if (e.pointerType !== "mouse") {
+                          setTouchPinnedDay(true);
                           setHoveredDayIdx((prev) => (prev === idx ? null : idx));
                         }
                       }}
                       onClick={(e) => {
-                        const allowAct = (e.detail > 0 || hoveredDayIdx === idx) && (window.matchMedia("(pointer: fine)").matches || hoveredDayIdx === idx);
+                        if (touchPinnedDay) return;
+                        const allowAct = (e.detail > 0 || hoveredDayIdx === idx) && window.matchMedia("(pointer: fine)").matches;
                         if (!allowAct) return;
                         if (col.day.isToday) {
                           if (onGranularityChange) {
@@ -660,7 +662,10 @@ export const DailyUsageCard = memo(function DailyUsageCard({
                       : `${Math.min(Math.max(4, svgWidth - 256), activeX + 14)}px`,
                   top: "4px",
                 }}
-                className="theme-popover-surface pointer-events-none absolute z-20 w-[248px] rounded-xl border p-3 text-[11px]"
+                onPointerDown={(e) => e.stopPropagation()}
+                className={`theme-popover-surface absolute z-20 w-[248px] rounded-xl border p-3 text-[11px] ${
+                  touchPinnedDay ? "pointer-events-auto" : "pointer-events-none"
+                }`}
               >
                 <div className="flex items-center justify-between gap-2 border-b border-[var(--theme-border)] pb-1.5">
                   <span className="font-semibold text-[var(--theme-text)] tabular-nums">
@@ -709,13 +714,49 @@ export const DailyUsageCard = memo(function DailyUsageCard({
                   })}
                 </div>
                 {(hoveredDay.isToday || onSelectDay) && (
-                  <div className="mt-1.5 border-t border-[var(--theme-border)] pt-1 text-[10px] text-[var(--theme-text-muted)]">
-                    {hoveredDay.isToday
-                      ? "点击柱体切入今日单次调用节点"
-                      : selectedDay === hoveredDay.bucketKey
-                        ? "再次点击取消日期筛选"
-                        : "点击柱体筛选当日主会话"}
-                  </div>
+                  touchPinnedDay ? (
+                    <div className="mt-2 flex items-center justify-between border-t border-[var(--theme-border)] pt-1.5">
+                      <button
+                        type="button"
+                        onClick={() => { setHoveredDayIdx(null); setTouchPinnedDay(false); }}
+                        className="cursor-pointer text-[10.5px] text-[var(--theme-text-muted)]"
+                      >
+                        收起
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (hoveredDay.isToday) {
+                            if (onGranularityChange) onGranularityChange("today");
+                            else {
+                              setInnerManual(true);
+                              setInnerGranularity("today");
+                              writeStoredJson("agy_chart_daily_granularity_v1", "today");
+                            }
+                          } else if (onSelectDay) {
+                            onSelectDay(selectedDay === hoveredDay.bucketKey ? "" : hoveredDay.bucketKey);
+                          }
+                          setHoveredDayIdx(null);
+                          setTouchPinnedDay(false);
+                        }}
+                        className="theme-accent-text cursor-pointer text-[10.5px] font-semibold"
+                      >
+                        {hoveredDay.isToday
+                          ? "切入今日明细"
+                          : selectedDay === hoveredDay.bucketKey
+                            ? "取消日期筛选"
+                            : "筛选当日主会话"}
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="mt-1.5 border-t border-[var(--theme-border)] pt-1 text-[10px] text-[var(--theme-text-muted)]">
+                      {hoveredDay.isToday
+                        ? "点击柱体切入今日单次调用节点"
+                        : selectedDay === hoveredDay.bucketKey
+                          ? "再次点击取消日期筛选"
+                          : "点击柱体筛选当日主会话"}
+                    </div>
+                  )
                 )}
               </div>
             )}

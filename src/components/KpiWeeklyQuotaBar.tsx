@@ -1,13 +1,18 @@
 /**
- * Input: 周配额校准控制态、第三方池上限状态（ThirdPartyQuotaStatus）、独立 Claude 双窗口限额状态（ClaudePoolQuotaStatus）、反算满额结果、@/lib/format、@/lib/quotaForecast 环比格式化函数及 UI 基础组件。
- * Output: 导出 WowDeltaPill、KpiWeeklyQuotaBar、KpiThirdPartyQuotaBar、KpiClaudeQuotaBar（展示合并 Claude 池 5h+7d 双窗口剩余进度与各账号重置倒计时/触顶状态）及 formatThirdPartyWindowLabel。
- * Pos: KpiCards 配套子视图层（src/components/KpiWeeklyQuotaBar.tsx），承载周期环比徽标与单行配额底栏（含可选另端美元消耗补录），保持 KpiCards 布局紧凑齐平。
+ * Input: 周配额校准控制态、QuotaBurnForecast 燃尽速率预测、第三方池上限状态（ThirdPartyQuotaStatus）、独立 Claude 双窗口限额状态（ClaudePoolQuotaStatus）、反算满额结果、@/lib/format、@/lib/quotaForecast 格式化函数及 UI 基础组件。
+ * Output: 导出 WowDeltaPill、KpiWeeklyQuotaBar（含官方同步鲜度/只读态标、3px 剩余进度条、配额燃尽预测胶囊与移动端触控放大热区）、KpiThirdPartyQuotaBar、KpiClaudeQuotaBar 及 formatThirdPartyWindowLabel。
+ * Pos: KpiCards 配套子视图层（src/components/KpiWeeklyQuotaBar.tsx），承载周期环比徽标与单行配额底栏（含可选另端美元消耗补录与燃尽预测），保持 KpiCards 布局紧凑齐平。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { AlertTriangle, RefreshCw } from "lucide-react";
 import type { ClaudePoolQuotaStatus, ThirdPartyQuotaStatus, WeeklyQuotaCalibration } from "@/types/telemetry";
 import { formatCycleCountdown, formatDateTime, formatTokens, formatUsd } from "@/lib/format";
-import { formatDeltaText } from "@/lib/quotaForecast";
+import {
+  formatDeltaText,
+  formatPeerAgeShort,
+  formatRunwayShort,
+  type QuotaBurnForecast,
+} from "@/lib/quotaForecast";
 import { Input } from "@/components/ui/input";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 
@@ -54,12 +59,16 @@ export interface KpiWeeklyQuotaBarProps {
   isCalibrationReadOnly: boolean;
   calibrationSyncError: string;
   activeCalibration: WeeklyQuotaCalibration | null;
+  calibrationSourceKind?: "live" | "manual" | null;
+  lastSyncedAt?: string;
   draftPct: string;
   draftExternalCost?: string;
   weeklyProjection: { fullCostUsd: number; fullTokens: number } | null;
+  burnForecast?: QuotaBurnForecast | null;
   canRefreshQuota: boolean;
   refreshingQuota: boolean;
   quotaRefreshNotice: string;
+  quotaRefreshNoticeTone?: "ok" | "error";
   onRemainingPctChange: (val: string) => void;
   onDraftBlur: () => void;
   onExternalCostChange?: (val: string) => void;
@@ -67,18 +76,22 @@ export interface KpiWeeklyQuotaBarProps {
   onRefreshQuota: () => void;
 }
 
-/** 单池 7d 周剩余校准输入、另端美元补录、官方刷新触发与周满额反算单行底栏 */
+/** 单池 7d 周剩余校准输入、另端美元补录、官方刷新触发、燃尽预测与周满额反算底栏 */
 export function KpiWeeklyQuotaBar({
   canWriteWeeklyCalibration,
   isCalibrationReadOnly,
   calibrationSyncError,
   activeCalibration,
+  calibrationSourceKind = null,
+  lastSyncedAt = "",
   draftPct,
   draftExternalCost = "",
   weeklyProjection,
+  burnForecast = null,
   canRefreshQuota,
   refreshingQuota,
   quotaRefreshNotice,
+  quotaRefreshNoticeTone = "error",
   onRemainingPctChange,
   onDraftBlur,
   onExternalCostChange,
@@ -89,9 +102,33 @@ export function KpiWeeklyQuotaBar({
     activeCalibration?.externalCostUsd && activeCalibration.externalCostUsd > 0
       ? activeCalibration.externalCostUsd
       : 0;
+  const remPct = activeCalibration?.remainingPct ?? null;
+  const usedBarPct = remPct !== null ? Math.max(0, Math.min(100, 100 - remPct)) : 0;
+  const progressBarCls =
+    remPct === null
+      ? "bg-[var(--theme-border-strong)]"
+      : remPct >= 50
+        ? "bg-emerald-500"
+        : remPct >= 20
+          ? "bg-amber-500"
+          : "bg-rose-500";
+  const syncAgeText = (() => {
+    if (!lastSyncedAt) return "";
+    const ms = Date.parse(lastSyncedAt);
+    if (!Number.isFinite(ms)) return "";
+    const diff = Date.now() - ms;
+    return diff >= 0 ? formatPeerAgeShort(diff) : "";
+  })();
+  const runwayToneCls =
+    burnForecast?.status === "risk"
+      ? "border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300"
+      : burnForecast?.status === "tight"
+        ? "border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300"
+        : "border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
+
   return (
     <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--theme-border)] bg-[var(--theme-surface)] px-3 py-2 text-[11px] tabular-nums sm:px-5">
-      <div className="inline-flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-[var(--theme-text-muted)]">
+      <div className="inline-flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1.5 text-[var(--theme-text-muted)]">
         <label className="inline-flex shrink-0 items-center gap-1.5">
           <span>周剩</span>
           <Input
@@ -112,7 +149,7 @@ export function KpiWeeklyQuotaBar({
             value={draftPct}
             onChange={(e) => onRemainingPctChange(e.target.value)}
             onBlur={onDraftBlur}
-            className="h-5.5 w-14 rounded px-1.5 text-center font-mono text-[11px] tabular-nums"
+            className="h-8 w-16 rounded px-1.5 text-center font-mono text-xs tabular-nums sm:h-6 sm:w-14 sm:text-[11px]"
           />
           <span>%</span>
         </label>
@@ -124,10 +161,18 @@ export function KpiWeeklyQuotaBar({
             aria-label="手动刷新官方周剩余配额"
             aria-busy={refreshingQuota}
             title={refreshingQuota ? "正在同步官方周剩..." : "立即刷新官方周剩"}
-            className="inline-flex size-5.5 shrink-0 cursor-pointer items-center justify-center rounded text-[var(--theme-text-muted)] transition-colors hover:bg-[var(--theme-surface-elevated)] hover:text-[var(--theme-text)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--theme-accent)] disabled:cursor-wait disabled:opacity-60"
+            className="inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-md border border-transparent text-[var(--theme-text-muted)] transition-colors hover:border-[var(--theme-border)] hover:bg-[var(--theme-surface-elevated)] hover:text-[var(--theme-text)] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--theme-accent)] disabled:cursor-wait disabled:opacity-60 sm:size-6"
           >
-            <RefreshCw className={`size-3 ${refreshingQuota ? "animate-spin" : ""}`} />
+            <RefreshCw className={`size-3.5 sm:size-3 ${refreshingQuota ? "animate-spin" : ""}`} />
           </button>
+        )}
+        {remPct !== null && (
+          <div
+            aria-hidden="true"
+            className="hidden h-[3px] w-16 overflow-hidden rounded-full bg-[var(--theme-surface-muted)] md:block"
+          >
+            <div style={{ width: `${usedBarPct}%` }} className={`h-full rounded-full transition-all duration-300 ${progressBarCls}`} />
+          </div>
         )}
         {(canWriteWeeklyCalibration || extCost > 0) && (
           <label className="inline-flex shrink-0 items-center gap-1 border-l border-[var(--theme-border)] pl-2">
@@ -149,54 +194,112 @@ export function KpiWeeklyQuotaBar({
               value={draftExternalCost}
               onChange={(e) => onExternalCostChange?.(e.target.value)}
               onBlur={onExternalCostBlur}
-              className="h-5.5 w-14 rounded px-1.5 text-center font-mono text-[11px] tabular-nums"
+              className="h-8 w-16 rounded px-1.5 text-center font-mono text-xs tabular-nums sm:h-6 sm:w-14 sm:text-[11px]"
             />
           </label>
         )}
+        {isCalibrationReadOnly ? (
+          <span className="inline-flex h-5 shrink-0 items-center rounded border border-[var(--theme-border)] bg-[var(--theme-surface-muted)] px-1.5 text-[10px] font-medium text-[var(--theme-text-secondary)]">
+            只读镜像{syncAgeText ? ` · ${syncAgeText}` : ""}
+          </span>
+        ) : calibrationSourceKind && syncAgeText ? (
+          <span
+            title={lastSyncedAt ? `最近校准/采样：${formatDateTime(lastSyncedAt)}` : undefined}
+            className="hidden shrink-0 font-mono text-[10px] text-[var(--theme-text-muted)] lg:inline"
+          >
+            {calibrationSourceKind === "live" ? "官方" : "校准"} {syncAgeText}
+          </span>
+        ) : null}
         {quotaRefreshNotice && (
-          <span title={quotaRefreshNotice} className="truncate text-[10.5px] text-amber-600 dark:text-amber-400">
+          <span
+            role="status"
+            title={quotaRefreshNotice}
+            className={`truncate text-[10.5px] font-medium ${
+              quotaRefreshNoticeTone === "ok"
+                ? "text-emerald-600 dark:text-emerald-400"
+                : "text-amber-600 dark:text-amber-400"
+            }`}
+          >
             {quotaRefreshNotice}
           </span>
         )}
       </div>
 
-      {weeklyProjection && activeCalibration ? (
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <span className="min-w-0 truncate font-mono text-[11px] font-medium text-amber-700 dark:text-amber-300">
-              满额 ≈ {formatUsd(weeklyProjection.fullCostUsd)}
-              {weeklyProjection.fullTokens > 0 ? ` · ${formatTokens(weeklyProjection.fullTokens)}` : ""}
-            </span>
-          </TooltipTrigger>
-          <TooltipContent className="max-w-xs space-y-1 p-2.5 text-[11px] tabular-nums">
-            <div className="font-medium">
-              按官方周剩 {activeCalibration.remainingPct}% 反算（已用{" "}
-              {Number((100 - activeCalibration.remainingPct).toFixed(1))}%）
-            </div>
-            {extCost > 0 && (
-              <div className="font-mono text-[10.5px] opacity-90">
-                基准消耗：本机 {formatUsd(activeCalibration.calibratedCostUsd)} + 另端 {formatUsd(extCost)} ={" "}
-                {formatUsd(activeCalibration.calibratedCostUsd + extCost)}
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        {burnForecast && (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <span
+                className={`inline-flex h-5.5 shrink-0 cursor-default items-center gap-1 rounded-md border px-1.5 font-mono text-[10.5px] font-medium tabular-nums ${runwayToneCls}`}
+              >
+                <span>日均 {burnForecast.burnPctPerDay}%</span>
+                <span className="opacity-45">·</span>
+                <span>
+                  {burnForecast.status === "risk"
+                    ? `恐触顶(${formatRunwayShort(burnForecast.runwayMs)})`
+                    : burnForecast.canLastUntilReset
+                      ? `可撑 ${formatRunwayShort(burnForecast.runwayMs)}`
+                      : `偏紧 ${formatRunwayShort(burnForecast.runwayMs)}`}
+                </span>
+              </span>
+            </TooltipTrigger>
+            <TooltipContent className="max-w-xs space-y-1 p-2.5 text-[11px] tabular-nums">
+              <div className="font-medium">
+                按当前 7d 燃尽速度（{burnForecast.burnPctPerDay}%/天）推算
               </div>
-            )}
-            <div>
-              100% 周满额：{formatUsd(weeklyProjection.fullCostUsd)}
-              {weeklyProjection.fullTokens > 0 ? ` · ${formatTokens(weeklyProjection.fullTokens)} tokens` : ""}
-            </div>
-            {extCost > 0 && weeklyProjection.fullTokens > 0 && (
-              <div className="text-[10px] opacity-75">另端等效 Token 按本机同池均价折算</div>
-            )}
-          </TooltipContent>
-        </Tooltip>
-      ) : calibrationSyncError ? (
-        <span title={calibrationSyncError} className="truncate text-[10.5px] text-amber-600 dark:text-amber-400">
-          校准同步异常（已保留本地）
-        </span>
-      ) : (
-        <span className="truncate text-[10.5px] text-[var(--theme-text-muted)]">
-          填剩余%反算满额
-        </span>
-      )}
+              <div className="font-mono text-[10.5px] opacity-90">
+                预计可撑 {formatRunwayShort(burnForecast.runwayMs)} · 距重置 {formatRunwayShort(burnForecast.remainingMs)}
+              </div>
+              {(burnForecast.dailyBudgetCostUsd > 0 || burnForecast.dailyBudgetTokens > 0) && (
+                <div className="font-mono text-[10.5px] opacity-85">
+                  剩余日均预算：
+                  {burnForecast.dailyBudgetCostUsd > 0 ? formatUsd(burnForecast.dailyBudgetCostUsd) : ""}
+                  {burnForecast.dailyBudgetCostUsd > 0 && burnForecast.dailyBudgetTokens > 0 ? " · " : ""}
+                  {burnForecast.dailyBudgetTokens > 0 ? formatTokens(burnForecast.dailyBudgetTokens) : ""}
+                </div>
+              )}
+            </TooltipContent>
+          </Tooltip>
+        )}
+
+        {weeklyProjection && activeCalibration ? (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <span className="min-w-0 truncate font-mono text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                满额 ≈ {formatUsd(weeklyProjection.fullCostUsd)}
+                {weeklyProjection.fullTokens > 0 ? ` · ${formatTokens(weeklyProjection.fullTokens)}` : ""}
+              </span>
+            </TooltipTrigger>
+            <TooltipContent className="max-w-xs space-y-1 p-2.5 text-[11px] tabular-nums">
+              <div className="font-medium">
+                按官方周剩 {activeCalibration.remainingPct}% 反算（已用{" "}
+                {Number((100 - activeCalibration.remainingPct).toFixed(1))}%）
+              </div>
+              {extCost > 0 && (
+                <div className="font-mono text-[10.5px] opacity-90">
+                  基准消耗：本机 {formatUsd(activeCalibration.calibratedCostUsd)} + 另端 {formatUsd(extCost)} ={" "}
+                  {formatUsd(activeCalibration.calibratedCostUsd + extCost)}
+                </div>
+              )}
+              <div>
+                100% 周满额：{formatUsd(weeklyProjection.fullCostUsd)}
+                {weeklyProjection.fullTokens > 0 ? ` · ${formatTokens(weeklyProjection.fullTokens)} tokens` : ""}
+              </div>
+              {extCost > 0 && weeklyProjection.fullTokens > 0 && (
+                <div className="text-[10px] opacity-75">另端等效 Token 按本机同池均价折算</div>
+              )}
+            </TooltipContent>
+          </Tooltip>
+        ) : calibrationSyncError ? (
+          <span title={calibrationSyncError} className="truncate text-[10.5px] text-amber-600 dark:text-amber-400">
+            校准同步异常（已保留本地）
+          </span>
+        ) : (
+          <span className="truncate text-[10.5px] text-[var(--theme-text-muted)]">
+            填剩余%反算满额
+          </span>
+        )}
+      </div>
     </div>
   );
 }

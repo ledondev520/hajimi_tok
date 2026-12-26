@@ -268,7 +268,7 @@ export const FamilyHeaderButton = memo(function FamilyHeaderButton({
           size="xs"
           onClick={onClick}
           aria-label="家庭拼车设置"
-          className={`h-7 shrink-0 gap-1 rounded-lg px-2 text-[11px] font-medium tabular-nums sm:h-8 ${
+          className={`h-8 shrink-0 gap-1 rounded-lg px-2 text-[11px] font-medium tabular-nums ${
             data.configured
               ? "border-[var(--theme-accent-border)] bg-[var(--theme-accent-soft)] text-[var(--theme-text)]"
               : "text-[var(--theme-text-secondary)]"

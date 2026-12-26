@@ -7,7 +7,7 @@
 import { lazy, startTransition, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, ArrowUp, CalendarDays, List, Loader2, X } from "lucide-react";
 import type { ConversationUsageSummary, DashboardSummaryPayload, QuotaCycleMode } from "@/types/telemetry";
-import { formatCycleCountdown, formatDateTime, formatTokens, readStoredJson, writeStoredJson } from "@/lib/format";
+import { formatDateTime, formatTokens, readStoredJson, writeStoredJson } from "@/lib/format";
 import { buildModelShortcuts, resolveSourceAfterModelChange, type ModelShortcutItem } from "@/lib/models";
 export { buildModelShortcuts, type ModelShortcutItem };
 import { bindPageResumeLifecycle, fetchWithRetry, isSilentFetchAbort } from "@/lib/resilientFetch";
@@ -22,6 +22,7 @@ import { KpiCards } from "@/components/KpiCards";
 import { ModelCallChart, type NodeWindowKey } from "@/components/ModelCallChart";
 import { CompactHookIndicator } from "@/components/CompactHookIndicator";
 import { ConversationExplorer } from "@/components/ConversationExplorer";
+import { DashboardScopeBar, ResetCountdownBadge } from "@/components/DashboardScopeBar";
 import { FamilyHeaderButton, FamilyPoolSection, useFamilyPoolState } from "@/components/FamilyPoolCard";
 import { GithubRepoButton } from "@/components/GithubRepoButton";
 import { SourceSwitcherBar } from "@/components/SourceSwitcherBar";
@@ -31,7 +32,6 @@ const loadDetailDialog = () => import("@/components/ConversationDetailDialog");
 const loadResetCalendar = () => import("@/components/ResetCalendarPage");
 const ConversationDetailDialog = lazy(() => loadDetailDialog().then((m) => ({ default: m.ConversationDetailDialog })));
 const ResetCalendarPage = lazy(() => loadResetCalendar().then((m) => ({ default: m.ResetCalendarPage })));
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -480,7 +480,7 @@ export function App() {
                 }}
                 aria-label="模型配额池快捷切换"
               >
-                <TabsList className="h-7 rounded-lg p-0.5 sm:h-8">
+                <TabsList className="h-8 rounded-lg p-0.5">
                   {modelShortcuts.map((item) => (
                     <Tooltip key={item.tabValue}>
                       <TooltipTrigger asChild>
@@ -516,7 +516,7 @@ export function App() {
                   <Select value={cycle} onValueChange={(v) => handleCycleChange(v as QuotaCycleMode)} onOpenChange={handleCycleMenuOpenChange}>
                     <SelectTrigger
                       size="sm"
-                      className="h-7 min-w-0 flex-1 rounded-lg px-2 text-xs font-medium tabular-nums sm:h-8 sm:w-auto sm:flex-none sm:min-w-[172px] sm:max-w-[258px] sm:px-2.5"
+                      className="h-8 min-w-0 flex-1 rounded-lg px-2 text-xs font-medium tabular-nums sm:w-auto sm:flex-none sm:min-w-[172px] sm:max-w-[300px] sm:px-2.5"
                       aria-label="配额周期切换"
                     >
                       <span className="flex min-w-0 items-center gap-1.5">
@@ -535,7 +535,7 @@ export function App() {
                           const endText = formatDateTime(new Date(opt.endMs).toISOString()).slice(0, 11);
                           return (
                             <SelectItem key={opt.key} value={opt.key} className="text-xs tabular-nums">
-                              {opt.isCurrent ? `当前 7d (${startText} ~ ${endText})` : `${startText} ~ ${endText} (${formatTokens(opt.totalTokens)})`}
+                              {opt.isCurrent ? `当前 7d · ${startText} ~ ${endText}` : `${startText} ~ ${endText} (${formatTokens(opt.totalTokens)})`}
                             </SelectItem>
                           );
                         })
@@ -551,42 +551,14 @@ export function App() {
                 );
               })()}
 
-              {(() => {
-                const qw = summary?.quotaWindow;
-                const multiOrNoQuotaPoolAll = Boolean(summary?.sources?.length && appliedSource === "all" && nonPiSources.length !== 1);
-                if (!qw || qw.mode !== cycle || multiOrNoQuotaPoolAll || qw.mode === "all" || isNonQuotaPoolSource) return null;
-                const endMs = qw.windowEnd ? Date.parse(qw.windowEnd) : Number.NaN;
-                const liveResetsInMs = Number.isFinite(endMs) ? Math.max(0, endMs - Date.now()) : qw.resetsInMs;
-                if (!qw.isIdleReset && liveResetsInMs <= 0) return null;
-                return (
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <Badge
-                        variant="secondary"
-                        className={
-                          qw.isIdleReset
-                            ? "h-7 shrink-0 cursor-default gap-1 rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-2 text-[11px] font-medium text-emerald-700 tabular-nums sm:px-2.5 dark:text-emerald-300"
-                            : "theme-accent-pill h-7 shrink-0 cursor-default gap-1 rounded-lg border px-2 text-[11px] font-medium tabular-nums sm:px-2.5"
-                        }
-                      >
-                        <span className={`size-1.5 rounded-full ${qw.isIdleReset ? "bg-emerald-500" : "bg-[var(--theme-accent)]"}`} />
-                        {qw.isIdleReset ? (
-                          <><span className="sm:hidden">已重置</span><span className="hidden sm:inline">已重置·待触发</span></>
-                        ) : (
-                          <><span>{formatCycleCountdown(liveResetsInMs)}</span><span className="hidden sm:inline">后重置</span></>
-                        )}
-                      </Badge>
-                    </TooltipTrigger>
-                    <TooltipContent>
-                      {qw.isIdleReset
-                        ? "上一周期已完成重置，下次发起模型调用时自动开启新周期窗口"
-                        : qw.windowStart && qw.windowEnd
-                          ? `本周期区间：${formatDateTime(qw.windowStart).slice(0, 11)} ~ ${formatDateTime(qw.windowEnd).slice(0, 11)}`
-                          : "当前配额周期窗口"}
-                    </TooltipContent>
-                  </Tooltip>
-                );
-              })()}
+              <ResetCountdownBadge
+                quotaWindow={summary?.quotaWindow}
+                cycle={cycle}
+                hidden={Boolean(
+                  isNonQuotaPoolSource ||
+                    (summary?.sources?.length && appliedSource === "all" && nonPiSources.length !== 1)
+                )}
+              />
 
               <span className="hidden h-4 w-px bg-[var(--theme-border)] sm:inline-block" />
 
@@ -600,7 +572,7 @@ export function App() {
                     variant="outline"
                     size="xs"
                     asChild
-                    className="h-7 w-7 shrink-0 rounded-lg p-0 sm:h-8 sm:w-8"
+                    className="h-8 w-8 shrink-0 rounded-lg p-0"
                   >
                     <a
                       href={calendarUrl}
@@ -668,7 +640,15 @@ export function App() {
                   localTotalTokens={summary.totals.localTotalTokens}
                 />
               )}
-              {!isClaudePoolSource && <FamilyPoolSection family={family} />}
+              <DashboardScopeBar
+                summary={summary}
+                appliedSource={appliedSource}
+                appliedPeer={appliedPeer}
+                activeModelLabel={appliedModelShortcut.modelQuery ? appliedModelShortcut.label : undefined}
+                activePoolKey={appliedModelShortcut.modelQuery}
+                isClaudePoolSource={isClaudePoolSource}
+                isNonQuotaPoolSource={isNonQuotaPoolSource}
+              />
               {(selectedWorkspace || selectedDay) && (
                 <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                   <span className="text-[var(--theme-text-muted)]">当前筛选</span>
@@ -712,6 +692,7 @@ export function App() {
                 }
                 onRefreshLiveQuota={handleRefreshLiveQuota}
               />
+              {!isClaudePoolSource && <FamilyPoolSection family={family} />}
               <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
                 <div id="chart-cache-hit" className="grid min-w-0 scroll-mt-24">
                   <CacheHitRateCard

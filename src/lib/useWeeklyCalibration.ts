@@ -1,10 +1,10 @@
 /**
- * Input: React 钩子、GlobalKpiTotals/LivePoolQuotaSnapshot/QuotaCycleInfo 类型、@/lib/format 周校准计算工具与 @/lib/resilientFetch 抗瞬断请求原语。
- * Output: 导出 useWeeklyCalibration Hook 及 resolveLiveWeeklyCalibration / selectActiveWeeklyCalibration / classifyRemainingPctInput / classifyExternalCostInput / applyRemainingPctInputGate / mergeServerCalibrations / 跨卸载持久化写回队列与单键版本保护函数，封装周配额剩余%读取、另端美元消耗补录、只读云端镜像实时快照跟随、非法草稿防误取消、跨切换/卸载失败写回自动重放与慢 GET 防回滚逻辑。
+ * Input: React 钩子、GlobalKpiTotals/LivePoolQuotaSnapshot/QuotaCycleInfo 类型、@/lib/format 周校准计算工具、@/lib/calibrationDraft 纯校验与原子草稿合并工具及 @/lib/resilientFetch 抗瞬断请求原语。
+ * Output: 导出 useWeeklyCalibration Hook（含双框原子草稿合并防互踩、reloadCalibrations 刷新协同、lastSyncedAt 与 calibrationSourceKind 来源透出）并透传导出 resolveLiveWeeklyCalibration / selectActiveWeeklyCalibration / classifyRemainingPctInput / classifyExternalCostInput / applyRemainingPctInputGate / mergeCalibrationDraftPatch / 持久化写回队列与单键版本保护函数。
  * Pos: 看板周配额校准状态逻辑层（src/lib/useWeeklyCalibration.ts），解耦 KpiCards 展示组件与网络同步细节。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { GlobalKpiTotals, LivePoolQuotaSnapshot, QuotaCycleInfo } from "@/types/telemetry";
 import {
   computeWeeklyQuotaProjection,
@@ -13,100 +13,29 @@ import {
   writeStoredJson,
   type WeeklyQuotaCalibration,
 } from "@/lib/format";
+import {
+  applyRemainingPctInputGate,
+  classifyExternalCostInput,
+  classifyRemainingPctInput,
+  mergeCalibrationDraftPatch,
+  resolveLiveWeeklyCalibration,
+  selectActiveWeeklyCalibration,
+  type RemainingPctInputAction,
+} from "@/lib/calibrationDraft";
 import { fetchWithRetry, isSilentFetchAbort } from "@/lib/resilientFetch";
 import { isLoopbackOrigin } from "@/lib/summaryCache";
 
+export {
+  applyRemainingPctInputGate,
+  classifyExternalCostInput,
+  classifyRemainingPctInput,
+  mergeCalibrationDraftPatch,
+  resolveLiveWeeklyCalibration,
+  selectActiveWeeklyCalibration,
+  type RemainingPctInputAction,
+};
+
 const WEEKLY_CALIBRATION_STORAGE_KEY = "agy_weekly_quota_calibrations_v1";
-
-/** 根据当前 7d 窗口与官方实时快照构造有效周校准对象（跨窗或非法值返回 null） */
-export function resolveLiveWeeklyCalibration(
-  liveQuota: LivePoolQuotaSnapshot | undefined,
-  quotaWindow: QuotaCycleInfo | undefined,
-  totals: Pick<GlobalKpiTotals, "estimatedCostUsd" | "totalTokens">
-): WeeklyQuotaCalibration | null {
-  if (!liveQuota || !quotaWindow?.windowStart || quotaWindow.mode !== "7d") return null;
-  if (!Number.isFinite(liveQuota.remainingPct) || liveQuota.remainingPct < 0 || liveQuota.remainingPct >= 100) {
-    return null;
-  }
-  if (liveQuota.windowStart && liveQuota.windowStart !== quotaWindow.windowStart) return null;
-  const liveMs = Date.parse(liveQuota.updatedAt);
-  const startMs = Date.parse(quotaWindow.windowStart);
-  const endMs = quotaWindow.windowEnd ? Date.parse(quotaWindow.windowEnd) : 0;
-  if (!Number.isFinite(liveMs) || (startMs > 0 && liveMs < startMs) || (endMs > 0 && liveMs >= endMs)) {
-    return null;
-  }
-  const sampleCostUsd =
-    typeof liveQuota.poolCostUsdAtSample === "number" && liveQuota.poolCostUsdAtSample >= 0
-      ? liveQuota.poolCostUsdAtSample
-      : totals.estimatedCostUsd;
-  const sampleTokens =
-    typeof liveQuota.poolTokensAtSample === "number" && liveQuota.poolTokensAtSample >= 0
-      ? liveQuota.poolTokensAtSample
-      : totals.totalTokens;
-  if (sampleTokens <= 0) return null;
-  return {
-    remainingPct: Math.round(liveQuota.remainingPct * 10) / 10,
-    calibratedCostUsd: sampleCostUsd,
-    calibratedTokens: sampleTokens,
-    calibratedAt: liveQuota.updatedAt,
-  };
-}
-
-/** 在已保存校准与官方实时快照之间择优（只读镜像端优先采纳更新的实时快照，确保与顶栏一致） */
-export function selectActiveWeeklyCalibration(
-  stored: WeeklyQuotaCalibration | null,
-  live: WeeklyQuotaCalibration | null,
-  preferLive: boolean
-): WeeklyQuotaCalibration | null {
-  if (!preferLive || !live) return stored;
-  if (!stored) return live;
-  const liveMs = Date.parse(live.calibratedAt || "");
-  const storedMs = Date.parse(stored.calibratedAt || "");
-  const chosen = Number.isFinite(liveMs) && (!Number.isFinite(storedMs) || liveMs >= storedMs) ? live : stored;
-  if (chosen === live && stored.externalCostUsd && stored.externalCostUsd > 0 && live.externalCostUsd === undefined) {
-    return { ...live, externalCostUsd: stored.externalCostUsd };
-  }
-  return chosen;
-}
-
-/** 校验另端消耗美元输入：允许可选前置 $，空串归零，[0, 1_000_000] 保留两位小数 */
-export function classifyExternalCostInput(
-  raw: string
-): { kind: "valid"; value: number } | { kind: "invalid" } {
-  const cleaned = raw.trim().replace(/^\$\s*/, "");
-  if (!cleaned) return { kind: "valid", value: 0 };
-  const parsed = Number(cleaned);
-  if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1_000_000) return { kind: "invalid" };
-  return { kind: "valid", value: Math.round(parsed * 100) / 100 };
-}
-
-export type RemainingPctInputAction =
-  | { kind: "clear" }
-  | { kind: "valid"; value: number }
-  | { kind: "invalid" };
-
-/** 校验周剩余百分比输入：空串清空，[0, 100) 有效，其余视为临时草稿 */
-export function classifyRemainingPctInput(raw: string): RemainingPctInputAction {
-  const trimmed = raw.trim();
-  if (!trimmed) return { kind: "clear" };
-  const parsed = Number(trimmed);
-  if (!Number.isFinite(parsed) || parsed < 0 || parsed >= 100) return { kind: "invalid" };
-  return { kind: "valid", value: parsed };
-}
-
-/** 仅在输入为有效值或清空时才标记键已编辑并取消旧防抖定时器，防止非法草稿（如 100）误杀前一次有效写回 */
-export function applyRemainingPctInputGate(
-  raw: string,
-  reqKey: string,
-  userTouchedKeys: Set<string>,
-  cancelPendingKey: (key: string) => void
-): RemainingPctInputAction {
-  const action = classifyRemainingPctInput(raw);
-  if (action.kind === "invalid") return action;
-  userTouchedKeys.add(reqKey);
-  cancelPendingKey(reqKey);
-  return action;
-}
 
 export interface DurableCalibrationWrite {
   seq: number;
@@ -410,6 +339,8 @@ export function useWeeklyCalibration({
   const prevCalibrationKeyRef = useRef(calibrationKey);
   const prevCalStoreKeyRef = useRef(calStoreKey);
   const pendingTimersRef = useRef<Map<string, { timer: number; flush: () => void }>>(new Map());
+  const latestDraftByKeyRef = useRef<Map<string, WeeklyQuotaCalibration | null>>(new Map());
+  const syncFromServerRef = useRef<(() => Promise<void>) | null>(null);
   const appliedLiveAtRef = useRef("");
 
   const clearPendingTimer = (k: string) => {
@@ -417,6 +348,14 @@ export function useWeeklyCalibration({
     if (pending) {
       window.clearTimeout(pending.timer);
       pendingTimersRef.current.delete(k);
+    }
+  };
+  const flushPendingKey = (k: string) => {
+    const pending = pendingTimersRef.current.get(k);
+    if (pending) {
+      window.clearTimeout(pending.timer);
+      pendingTimersRef.current.delete(k);
+      pending.flush();
     }
   };
   const flushAllPendingTimers = () => {
@@ -560,6 +499,7 @@ export function useWeeklyCalibration({
     } else {
       void syncFromServer();
     }
+    syncFromServerRef.current = syncFromServer;
     const onResume = () => {
       if (document.visibilityState !== "visible") return;
       void replayFailed().then(() => {
@@ -575,6 +515,7 @@ export function useWeeklyCalibration({
     window.addEventListener("online", onOnline);
     return () => {
       cancelled = true;
+      if (syncFromServerRef.current === syncFromServer) syncFromServerRef.current = null;
       activeController?.abort();
       if (retryTimer !== null) window.clearTimeout(retryTimer);
       document.removeEventListener("visibilitychange", onResume);
@@ -643,6 +584,18 @@ export function useWeeklyCalibration({
     [activeCalibration, totals.estimatedCostUsd, totals.totalTokens]
   );
 
+  const reloadCalibrations = useCallback(async () => {
+    await syncFromServerRef.current?.();
+  }, []);
+
+  const calibrationSourceKind: "live" | "manual" | null = useMemo(() => {
+    if (!activeCalibration) return null;
+    if (liveCalibration && activeCalibration.calibratedAt === liveCalibration.calibratedAt) return "live";
+    return "manual";
+  }, [activeCalibration, liveCalibration]);
+
+  const lastSyncedAt = liveQuota?.updatedAt || activeCalibration?.calibratedAt || "";
+
   const handleRemainingPctChange = (raw: string) => {
     if (!canWriteWeeklyCalibration || !calibrationKey) return;
     const reqKey = calibrationKey;
@@ -651,6 +604,7 @@ export function useWeeklyCalibration({
     const action = applyRemainingPctInputGate(raw, reqKey, userTouchedKeysRef.current, clearPendingTimer);
     if (action.kind === "invalid") return;
     if (action.kind === "clear") {
+      latestDraftByKeyRef.current.set(reqKey, null);
       const keysToRemove = Array.from(new Set([reqKey, matchedCalibration?.key].filter((k): k is string => Boolean(k))));
       const delOps: Array<{ key: string; op: DurableCalibrationWrite }> = [];
       const deletedAtMs = Date.now();
@@ -675,6 +629,7 @@ export function useWeeklyCalibration({
       });
       const flush = () => {
         pendingTimersRef.current.delete(reqKey);
+        latestDraftByKeyRef.current.delete(reqKey);
         if (pendingTimersRef.current.size === 0) isUserEditingRef.current = false;
         for (const item of delOps) {
           void executeDurableCalibrationWrite(item.key, item.op);
@@ -688,15 +643,17 @@ export function useWeeklyCalibration({
     const reqSeq = bumpCalibrationKeyMutation(calStoreKey, reqKey);
     getDurableFailedOps(calStoreKey).delete(reqKey);
     deletedAtByKeyRef.current.delete(reqKey);
-    const entry: WeeklyQuotaCalibration = {
+    const baseEntry = latestDraftByKeyRef.current.has(reqKey)
+      ? latestDraftByKeyRef.current.get(reqKey)
+      : activeCalibration;
+    const entry = mergeCalibrationDraftPatch(baseEntry, {
+      kind: "remainingPct",
       remainingPct: parsed,
       calibratedCostUsd: totals.estimatedCostUsd,
       calibratedTokens: totals.totalTokens,
-      calibratedAt: new Date().toISOString(),
-      ...(activeCalibration?.externalCostUsd && activeCalibration.externalCostUsd > 0
-        ? { externalCostUsd: activeCalibration.externalCostUsd }
-        : {}),
-    };
+    });
+    if (!entry) return;
+    latestDraftByKeyRef.current.set(reqKey, entry);
     const op: DurableCalibrationWrite = {
       seq: reqSeq,
       kind: "upsert",
@@ -711,6 +668,7 @@ export function useWeeklyCalibration({
     });
     const flush = () => {
       pendingTimersRef.current.delete(reqKey);
+      latestDraftByKeyRef.current.delete(reqKey);
       if (pendingTimersRef.current.size === 0) isUserEditingRef.current = false;
       void executeDurableCalibrationWrite(reqKey, op);
     };
@@ -719,8 +677,11 @@ export function useWeeklyCalibration({
   };
 
   const handleExternalCostChange = (raw: string) => {
-    if (!canWriteWeeklyCalibration || !calibrationKey || !activeCalibration) return;
     const reqKey = calibrationKey;
+    const baseEntry = reqKey && latestDraftByKeyRef.current.has(reqKey)
+      ? latestDraftByKeyRef.current.get(reqKey)
+      : activeCalibration;
+    if (!canWriteWeeklyCalibration || !reqKey || !baseEntry) return;
     isUserEditingExternalRef.current = true;
     setDraftExternalCost(raw);
     const action = classifyExternalCostInput(raw);
@@ -730,13 +691,12 @@ export function useWeeklyCalibration({
     const reqSeq = bumpCalibrationKeyMutation(calStoreKey, reqKey);
     getDurableFailedOps(calStoreKey).delete(reqKey);
     deletedAtByKeyRef.current.delete(reqKey);
-    const entry: WeeklyQuotaCalibration = {
-      remainingPct: activeCalibration.remainingPct,
-      calibratedCostUsd: activeCalibration.calibratedCostUsd,
-      calibratedTokens: activeCalibration.calibratedTokens,
-      calibratedAt: new Date().toISOString(),
-      ...(action.value > 0 ? { externalCostUsd: action.value } : {}),
-    };
+    const entry = mergeCalibrationDraftPatch(baseEntry, {
+      kind: "externalCost",
+      externalCostUsd: action.value,
+    });
+    if (!entry) return;
+    latestDraftByKeyRef.current.set(reqKey, entry);
     const op: DurableCalibrationWrite = { seq: reqSeq, kind: "upsert", entry, srcQ, calStoreKey };
     setCalibrations((prev) => {
       const next = { ...prev, [reqKey]: entry };
@@ -745,6 +705,7 @@ export function useWeeklyCalibration({
     });
     const flush = () => {
       pendingTimersRef.current.delete(reqKey);
+      latestDraftByKeyRef.current.delete(reqKey);
       if (pendingTimersRef.current.size === 0) {
         isUserEditingRef.current = false;
         isUserEditingExternalRef.current = false;
@@ -761,22 +722,33 @@ export function useWeeklyCalibration({
     isCalibrationReadOnly: serverReadOnly,
     calibrationSyncError,
     activeCalibration,
+    calibrationSourceKind,
+    lastSyncedAt,
     weeklyProjection,
     draftPct,
     draftExternalCost,
+    reloadCalibrations,
     handleRemainingPctChange,
     handleExternalCostChange,
     onDraftBlur: () => {
+      if (calibrationKey && classifyRemainingPctInput(draftPct).kind !== "invalid") {
+        flushPendingKey(calibrationKey);
+      }
       isUserEditingRef.current = false;
       if (classifyRemainingPctInput(draftPct).kind === "invalid") {
-        setDraftPct(activeCalibration ? String(activeCalibration.remainingPct) : "");
+        const latest = (calibrationKey ? latestDraftByKeyRef.current.get(calibrationKey) : null) ?? activeCalibration;
+        setDraftPct(latest ? String(latest.remainingPct) : "");
       }
     },
     onExternalCostBlur: () => {
+      if (calibrationKey && classifyExternalCostInput(draftExternalCost).kind === "valid") {
+        flushPendingKey(calibrationKey);
+      }
       isUserEditingExternalRef.current = false;
+      const latest = (calibrationKey ? latestDraftByKeyRef.current.get(calibrationKey) : null) ?? activeCalibration;
       const saved =
-        activeCalibration?.externalCostUsd && activeCalibration.externalCostUsd > 0
-          ? String(activeCalibration.externalCostUsd)
+        latest?.externalCostUsd && latest.externalCostUsd > 0
+          ? String(latest.externalCostUsd)
           : "";
       setDraftExternalCost(saved);
     },

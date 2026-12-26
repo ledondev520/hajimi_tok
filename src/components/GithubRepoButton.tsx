@@ -21,7 +21,7 @@ export function GithubRepoButton() {
           variant="outline"
           size="xs"
           asChild
-          className="group h-7 w-7 shrink-0 rounded-lg p-0 sm:h-8 sm:w-8"
+          className="group h-8 w-8 shrink-0 rounded-lg p-0"
         >
           <a
             href={GITHUB_REPO_URL}

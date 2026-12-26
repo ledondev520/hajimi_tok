@@ -27,6 +27,7 @@ import {
 } from "@/lib/format";
 import { buildSmoothAreaPath, buildSmoothLinePath } from "@/lib/chartPath";
 import { ensureDistinctColors, resolveModelStyle } from "@/lib/modelStyle";
+import { computeQuotaBurnForecast } from "@/lib/quotaForecast";
 import { useWeeklyCalibration } from "@/lib/useWeeklyCalibration";
 import { KpiClaudeQuotaBar, KpiThirdPartyQuotaBar, KpiWeeklyQuotaBar, WowDeltaPill } from "@/components/KpiWeeklyQuotaBar";
 import {
@@ -172,16 +173,26 @@ export const KpiCards = memo(function KpiCards({
   const [costInfoOpen, setCostInfoOpen] = useState(false);
   const [refreshingQuota, setRefreshingQuota] = useState(false);
   const [quotaRefreshNotice, setQuotaRefreshNotice] = useState("");
+  const [quotaRefreshNoticeTone, setQuotaRefreshNoticeTone] = useState<"ok" | "error">("error");
   const mountedRef = useRef(true);
+  const refreshEpochRef = useRef(0);
   const noticeTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      refreshEpochRef.current += 1;
       if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current);
     };
   }, []);
+
+  // 切换数据源或模型池时立即递增刷新代次，防止旧池最长 75s 的远程轮询回执串扰当前视图
+  useEffect(() => {
+    refreshEpochRef.current += 1;
+    setRefreshingQuota(false);
+    setQuotaRefreshNotice("");
+  }, [activeSource, activePoolKey, quotaWindow?.mode]);
 
   const {
     isWeeklyPoolView,
@@ -189,9 +200,12 @@ export const KpiCards = memo(function KpiCards({
     isCalibrationReadOnly,
     calibrationSyncError,
     activeCalibration,
+    calibrationSourceKind,
+    lastSyncedAt,
     draftPct,
     draftExternalCost,
     weeklyProjection,
+    reloadCalibrations,
     handleRemainingPctChange,
     handleExternalCostChange,
     onDraftBlur,
@@ -205,12 +219,34 @@ export const KpiCards = memo(function KpiCards({
     totals,
   });
 
-  const showQuotaNotice = (msg: string) => {
+  const burnForecast = useMemo(
+    () =>
+      isWeeklyPoolView && quotaWindow?.mode === "7d" && activeCalibration && weeklyProjection
+        ? computeQuotaBurnForecast({
+            remainingPct: activeCalibration.remainingPct,
+            fullTokens: weeklyProjection.fullTokens,
+            fullCostUsd: weeklyProjection.fullCostUsd,
+            windowStart: quotaWindow.windowStart,
+            windowEnd: quotaWindow.windowEnd,
+          })
+        : null,
+    [
+      isWeeklyPoolView,
+      quotaWindow?.mode,
+      quotaWindow?.windowStart,
+      quotaWindow?.windowEnd,
+      activeCalibration,
+      weeklyProjection,
+    ]
+  );
+
+  const showQuotaNotice = (msg: string, tone: "ok" | "error" = "error") => {
+    setQuotaRefreshNoticeTone(tone);
     setQuotaRefreshNotice(msg);
     if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current);
     noticeTimerRef.current = window.setTimeout(() => {
       if (mountedRef.current) setQuotaRefreshNotice("");
-    }, 4000);
+    }, tone === "ok" ? 2800 : 4000);
   };
 
   const canRefreshQuota = Boolean(
@@ -219,56 +255,62 @@ export const KpiCards = memo(function KpiCards({
 
   const handleRefreshQuota = async () => {
     if (refreshingQuota || !canRefreshQuota) return;
+    const reqEpoch = ++refreshEpochRef.current;
+    const isStale = () => !mountedRef.current || refreshEpochRef.current !== reqEpoch;
     setRefreshingQuota(true);
     setQuotaRefreshNotice("");
     try {
       const srcQ =
         activeSource && activeSource !== "all" ? `?source=${encodeURIComponent(activeSource)}` : "";
       const res = await fetch(`/api/quota/refresh${srcQ}`, { method: "POST" });
+      if (isStale()) return;
       const payload = (await res.json().catch(() => null)) as {
         ok?: boolean;
         queued?: boolean;
         requestId?: string;
         error?: string;
       } | null;
+      if (isStale()) return;
       if (!res.ok || !payload?.ok) {
-        if (mountedRef.current) {
-          showQuotaNotice(payload?.error || (res.status === 429 ? "刷新过快，请稍后再试" : "刷新失败"));
-        }
+        showQuotaNotice(payload?.error || (res.status === 429 ? "刷新过快，请稍后再试" : "刷新失败"));
         return;
       }
       if (payload.queued && payload.requestId) {
         const deadline = Date.now() + 75_000;
-        while (mountedRef.current && Date.now() < deadline) {
+        while (!isStale() && Date.now() < deadline) {
           await new Promise<void>((r) => { window.setTimeout(r, 4000); });
-          if (!mountedRef.current) return;
+          if (isStale()) return;
           const poll = await fetch(`/api/quota/refresh?id=${encodeURIComponent(payload.requestId)}`).catch(() => null);
+          if (isStale()) return;
           const state = (await poll?.json().catch(() => null)) as {
             status?: string;
             refreshOk?: boolean;
             error?: string;
           } | null;
+          if (isStale()) return;
           if (state?.status === "done") {
             if (state.refreshOk === false) {
-              if (mountedRef.current) showQuotaNotice(state.error || "刷新失败");
+              showQuotaNotice(state.error || "刷新失败");
               return;
             }
-            await onRefreshLiveQuota?.();
+            await Promise.all([onRefreshLiveQuota?.(), reloadCalibrations()]);
+            if (!isStale()) showQuotaNotice("已同步官方周剩", "ok");
             return;
           }
           if (state?.status === "expired" || state?.status === "unknown") {
-            if (mountedRef.current) showQuotaNotice("本机未响应");
+            showQuotaNotice("本机未响应");
             return;
           }
         }
-        if (mountedRef.current) showQuotaNotice("本机未响应");
+        if (!isStale()) showQuotaNotice("本机未响应");
         return;
       }
-      await onRefreshLiveQuota?.();
+      await Promise.all([onRefreshLiveQuota?.(), reloadCalibrations()]);
+      if (!isStale()) showQuotaNotice("已同步官方周剩", "ok");
     } catch {
-      if (mountedRef.current) showQuotaNotice("刷新失败，请检查服务连接");
+      if (!isStale()) showQuotaNotice("刷新失败，请检查服务连接");
     } finally {
-      if (mountedRef.current) setRefreshingQuota(false);
+      if (!isStale()) setRefreshingQuota(false);
     }
   };
 
@@ -704,12 +746,16 @@ export const KpiCards = memo(function KpiCards({
           isCalibrationReadOnly={isCalibrationReadOnly}
           calibrationSyncError={calibrationSyncError}
           activeCalibration={activeCalibration}
+          calibrationSourceKind={calibrationSourceKind}
+          lastSyncedAt={lastSyncedAt}
           draftPct={draftPct}
           draftExternalCost={draftExternalCost}
           weeklyProjection={weeklyProjection}
+          burnForecast={burnForecast}
           canRefreshQuota={canRefreshQuota}
           refreshingQuota={refreshingQuota}
           quotaRefreshNotice={quotaRefreshNotice}
+          quotaRefreshNoticeTone={quotaRefreshNoticeTone}
           onRemainingPctChange={handleRemainingPctChange}
           onDraftBlur={onDraftBlur}
           onExternalCostChange={handleExternalCostChange}
