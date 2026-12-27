@@ -22,6 +22,7 @@ import {
   type ResetCalendarItem,
 } from "@/lib/format";
 import { useAvatarMilestoneState } from "@/lib/avatarMilestones";
+import { isLoopbackOrigin } from "@/lib/summaryCache";
 import type { ThemeController } from "@/lib/theme";
 import { BrandLogo } from "@/components/BrandLogo";
 import { GithubRepoButton } from "@/components/GithubRepoButton";
@@ -125,6 +126,7 @@ export function ResetCalendarPage({
   const [resets, setResets] = useState<QuotaResetEvent[]>([]);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const isReadOnlyMirror = !isLoopbackOrigin();
 
   const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {
@@ -583,6 +585,7 @@ export function ResetCalendarPage({
             rows={pairedRows}
             loading={loading}
             nowMs={nowMs}
+            readOnly={isReadOnlyMirror}
             selectedDayKey={selectedDayKey}
             onJumpToDay={handleJumpToDay}
             onDeleteReset={handleDeleteReset}

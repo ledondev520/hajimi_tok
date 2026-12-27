@@ -75,19 +75,21 @@ Single source of truth for the visual hierarchy, token architecture, data visual
 - **Container & Spacing System**: `max-w-[1320px]` centered container (`max-w-5xl` for Arena) on a strict `4px` / `8px` spacing scale; `16px` (`space-y-4` / `gap-4`) between major sections and bento columns; `12px–20px` card inner padding (`px-3 py-3 sm:px-5 sm:py-4.5`).
 - **Desktop Canvas Standard (`1280×800`)**: Single-row sticky topbar -> compact account & peer rails -> optional collapsed/expanded Family Pool strip -> 4-column unified KPI strip + contextual quota footer -> 2-column symmetric chart bento (`CacheHitRateCard` | `DailyUsageCard`) -> full-width `TPS` velocity chart -> full-width 6-column `ConversationExplorer` table.
 - **Mobile Adaptation (`390×844` baseline)**:
-  - Sticky header wraps cleanly into 2 rows with `pt-[env(safe-area-inset-top)]`.
-  - KPI strip collapses to `2×2` grid (`gap-px`), hiding decorative sparklines (`hidden sm:block`) to preserve hero numeral breathing room.
-  - Charts stack `1-col` with `grid-cols-[minmax(0,1fr)_auto]` dual-row headers and touch-pinned inspect tooltips.
+  - Sticky header wraps cleanly into 2 compact rows (`h-7` controls) with `pt-[env(safe-area-inset-top)]`.
+  - KPI strip collapses to `2×2` grid (`gap-px`), hiding decorative sparklines (`hidden sm:block`) to preserve hero numeral breathing room, anchored by a single-row compact quota footer (`h-5.5` inputs, zero extra status pills).
+  - Charts stack `1-col` with `grid-cols-[minmax(0,1fr)_auto]` dual-row headers, symmetric `28×28` `$` metric toggle, and touch-pinned inspect tooltips.
   - Conversation table switches at `768px` to `ConversationMobileList` cards; detail modal becomes a `76svh` safe-area bottom drawer.
-  - **Ergonomic Target**: Raise interactive touch targets on mobile icon controls (`h-7 w-7` / `h-5.5` calibration inputs -> minimum `36px–44px` hit areas) and surface statistical scope & read-only status inline rather than hiding behind hover-only tooltips.
+  - **Restraint & Subtraction Redlines (NON-NEGOTIABLE)**:
+    - **NEVER add** extra horizontal scope banners, "口径说明" bars, "只读镜像 / 1m前" status pills, bordered runway/dip badges, or gradient scroll-fade masks that wash out pill icons.
+    - **NEVER bloat** compact single-row controls into multi-row wrapped toolbars on `390px` mobile.
+    - **Prefer subtraction**: hide non-applicable actions cleanly (e.g., omit delete buttons on read-only remote `/calendar`) and tuck secondary projections (e.g., burn-rate runway) inside existing tooltips rather than adding visible chips.
 
 ---
 
-## 6. Design System Notes for Stitch Generation
+## 6. Design System Notes for Stitch Loop & Prototypes
 
-- **Atmosphere Keywords**: Architectural FinOps telemetry, crisp Slate Mist `#f8fafc` / Deep Navy `#020617` canvas, unified `1px` hairline KPI strip, tabular monospace readouts, flat inline chart legends, high-signal low-noise density, Google/Claude brand-mark quota clarity.
+- **Atmosphere Keywords**: Ultra-restrained architectural FinOps telemetry, crisp Slate Mist `#f8fafc` / Deep Navy `#020617` canvas, unified `1px` hairline KPI strip, tabular monospace readouts, flat inline chart legends, subtraction-first low-noise density.
 - **Canonical Tokens to Preserve**: Canvas `#f8fafc` (light) / `#020617` (dark), Surface `#ffffff` / `#0f172a`, Primary Accent `#4f46e5` / `#6366f1`, Cache Emerald `#10b981`, Cost Amber `#f59e0b`, Thinking Violet `#8b5cf6`, Risk Rose `#f43f5e`, Card Radius `12px`, Control Radius `8px`.
-- **Component Prompts for Future Prototypes**:
-  1. *Unified Telemetry KPI Strip with Explicit Scope & Quota Pacing*: A single rounded-xl white card divided by `1px` slate hairlines into 4 equal columns (Total Tokens, Cache Hit Rate, Output & TPS, Equivalent Cost), each with a clear top scope subtitle, bold `28px` Inter/JetBrains Mono tabular number, compact WoW delta pill, smooth `74×28` inline sparkline, and `3px` micro-breakdown bar, anchored by a full-width quota calibration footer showing clear editable vs read-only state, official sync timestamp, burn-rate runway forecast badge, and full-cycle projection.
-  2. *Dual-Column Analytics Bento with Clear Metric Attribution*: Two equal-height `12px`-rounded cards side by side — left card showing prompt cache hit rate curves with flat inline clickable model legends and TTL decay toggle, right card showing top-rounded stacked daily consumption bars with an explicit `Token | Cost ($)` segmented toggle and synchronized hover crosshair tooltip.
-  3. *Mobile-First Telemetry Dashboard (`390px`)*: Compact 2-row sticky topbar with explicit active scope summary strip (Pool · Account · Cycle · Sync Freshness), scrollable account pill rail with visible quota progress rings, `2×2` hairline KPI grid with tappable info drawer (replacing hover-only tooltips), stacked charts with clear legend wrapping, and zero-horizontal-scroll dual-row conversation cards with `44px` tap targets.
+- **Hard Guardrails for All Future Stitch Loops**:
+  1. *Loop 1 — Data Accuracy & Boundary Bugs Only*: Audit multi-machine merging, remote filter parity, quota cycle/mid-cycle resets, calibration isolation, and Arena/Family state resilience without proposing new UI chrome or banners.
+  2. *Loop 2 — UI Subtraction & Friction Fixes Only*: Fix broken alignment, text truncation, duplicate mobile readouts, and dead read-only controls by removing clutter or simplifying existing controls — never by adding new strips, pills, drawers, or decorative badges.

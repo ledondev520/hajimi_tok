@@ -301,7 +301,7 @@ export function applyDeltaSnapshot(prevSnap, payload) {
   return { ok: true, snapshot: nextSnap };
 }
 
-/** 按工作区、关键字、归档标记与节点窗口裁剪远程汇总视图 */
+/** 按工作区、关键字、归档标记与节点窗口裁剪远程汇总视图（同步重算 byWorkspace / byModel / dailyTrend / 今日与多机占比，杜绝泄露全量未筛选指标） */
 export function filterSummaryInMemory(base, workspace, search, includeArchived, nodeLimit) {
   let out = base;
   if (workspace || search || includeArchived === false) {
@@ -315,28 +315,98 @@ export function filterSummaryInMemory(base, workspace, search, includeArchived, 
       return true;
     });
     const convIdSet = new Set(convs.map((c) => c.conversationId));
+    const timeline = (base.callTimeline || []).filter((n) => convIdSet.has(n.conversationId));
     const sum = (fn) => convs.reduce((a, c) => a + (Number(fn(c)) || 0), 0);
+    const callCount = sum((c) => c.callCount);
     const inputTokens = sum((c) => c.inputTokens);
     const cacheReadTokens = sum((c) => c.cacheReadTokens);
+    const totalTokens = sum((c) => c.totalTokens);
     const denom = inputTokens + cacheReadTokens;
+    const todayKey = new Date(Date.now() + 8 * 3_600_000).toISOString().slice(0, 10);
+    let todayTotalTokens = 0;
+    let todayEstimatedCostUsd = 0;
+    const dayMap = new Map();
+    const modelFromSteps = new Map();
+    for (const n of timeline) {
+      const nTok = Number(n.totalTokens) || 0;
+      const nCost = Number(n.estimatedCostUsd) || 0;
+      const nIn = Number(n.inputTokens) || 0;
+      const nCr = Number(n.cacheReadTokens) || 0;
+      const nOut = Number(n.outputTokens) || 0;
+      const nTh = Number(n.thinkingTokens) || 0;
+      const ts = Date.parse(n.timestamp || "");
+      const mName = n.modelName || "unknown";
+      const mId = n.modelId || mName;
+      if (Number.isFinite(ts)) {
+        const dKey = new Date(ts + 8 * 3_600_000).toISOString().slice(0, 10);
+        if (dKey === todayKey) {
+          todayTotalTokens += nTok;
+          todayEstimatedCostUsd += nCost;
+        }
+        let d = dayMap.get(dKey);
+        if (!d) {
+          d = { bucketKey: dKey, label: dKey.slice(5), callCount: 0, inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, thinkingTokens: 0, totalTokens: 0, estimatedCostUsd: 0, _m: new Map() };
+          dayMap.set(dKey, d);
+        }
+        d.callCount += 1; d.inputTokens += nIn; d.cacheReadTokens += nCr; d.outputTokens += nOut; d.thinkingTokens += nTh; d.totalTokens += nTok; d.estimatedCostUsd += nCost;
+        let dm = d._m.get(mName);
+        if (!dm) { dm = { modelName: mName, modelId: mId, callCount: 0, inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, totalTokens: 0, estimatedCostUsd: 0 }; d._m.set(mName, dm); }
+        dm.callCount += 1; dm.inputTokens += nIn; dm.cacheReadTokens += nCr; dm.outputTokens += nOut; dm.totalTokens += nTok; dm.estimatedCostUsd += nCost;
+      }
+      let m = modelFromSteps.get(mName);
+      if (!m) { m = { modelName: mName, modelId: mId, callCount: 0, inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, totalTokens: 0, estimatedCostUsd: 0, cacheSavedUsd: 0 }; modelFromSteps.set(mName, m); }
+      m.callCount += 1; m.inputTokens += nIn; m.cacheReadTokens += nCr; m.outputTokens += nOut; m.totalTokens += nTok; m.estimatedCostUsd += nCost; m.cacheSavedUsd += Number(n.cacheSavedUsd) || 0;
+    }
+    const wsMap = new Map();
+    const modelFromConvs = new Map();
+    for (const c of convs) {
+      const wsName = c.workspaceName || "未归类";
+      let w = wsMap.get(wsName);
+      if (!w) { w = { workspaceName: wsName, conversationCount: 0, callCount: 0, inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, totalTokens: 0, estimatedCostUsd: 0, cacheSavedUsd: 0, lastActiveAt: "" }; wsMap.set(wsName, w); }
+      w.conversationCount += 1; w.callCount += Number(c.callCount) || 0; w.inputTokens += Number(c.inputTokens) || 0; w.cacheReadTokens += Number(c.cacheReadTokens) || 0; w.outputTokens += Number(c.outputTokens) || 0; w.totalTokens += Number(c.totalTokens) || 0; w.estimatedCostUsd += Number(c.estimatedCostUsd) || 0; w.cacheSavedUsd += Number(c.cacheSavedUsd) || 0;
+      if ((c.lastModifiedAt || "") > w.lastActiveAt) w.lastActiveAt = c.lastModifiedAt || "";
+      const pm = c.primaryModel || "unknown";
+      let mc = modelFromConvs.get(pm);
+      if (!mc) { mc = { modelName: pm, modelId: pm, callCount: 0, inputTokens: 0, cacheReadTokens: 0, outputTokens: 0, totalTokens: 0, estimatedCostUsd: 0, cacheSavedUsd: 0 }; modelFromConvs.set(pm, mc); }
+      mc.callCount += Number(c.callCount) || 0; mc.inputTokens += Number(c.inputTokens) || 0; mc.cacheReadTokens += Number(c.cacheReadTokens) || 0; mc.outputTokens += Number(c.outputTokens) || 0; mc.totalTokens += Number(c.totalTokens) || 0; mc.estimatedCostUsd += Number(c.estimatedCostUsd) || 0; mc.cacheSavedUsd += Number(c.cacheSavedUsd) || 0;
+    }
+    const rawModels = timeline.length >= callCount && timeline.length > 0 ? [...modelFromSteps.values()] : [...modelFromConvs.values()];
+    const byModel = rawModels
+      .map((m) => { const p = m.inputTokens + m.cacheReadTokens; return { ...m, cacheHitRate: p > 0 ? m.cacheReadTokens / p : 0, shareOfTotalTokens: totalTokens > 0 ? m.totalTokens / totalTokens : 0 }; })
+      .sort((a, b) => b.totalTokens - a.totalTokens);
+    const byWorkspace = [...wsMap.values()]
+      .map((w) => { const p = w.inputTokens + w.cacheReadTokens; return { ...w, cacheHitRate: p > 0 ? w.cacheReadTokens / p : 0 }; })
+      .sort((a, b) => b.totalTokens - a.totalTokens);
+    const dailyTrend = [...dayMap.values()]
+      .sort((a, b) => a.bucketKey.localeCompare(b.bucketKey))
+      .map(({ _m, ...rest }) => ({ ...rest, models: [..._m.values()].sort((a, b) => b.totalTokens - a.totalTokens) }));
+    const hasPeerSplit = base.totals?.peerTotalTokens !== undefined || convs.some((c) => Boolean(c.peerId));
+    const peerTotalTokens = hasPeerSplit ? Math.min(totalTokens, sum((c) => (c.peerId ? c.totalTokens : 0))) : undefined;
+    const localTotalTokens = hasPeerSplit ? Math.max(0, totalTokens - (peerTotalTokens || 0)) : undefined;
     out = {
       ...base,
       conversations: convs,
-      callTimeline: (base.callTimeline || []).filter((n) => convIdSet.has(n.conversationId)),
+      callTimeline: timeline,
+      byModel,
+      byWorkspace,
+      dailyTrend,
       totals: {
         ...base.totals,
         conversationCount: convs.length,
         subagentCount: convs.filter((c) => Boolean(c.parentConversationId)).length,
-        callCount: sum((c) => c.callCount),
+        callCount,
         inputTokens,
         cacheReadTokens,
         outputTokens: sum((c) => c.outputTokens),
         thinkingTokens: sum((c) => c.thinkingTokens),
         responseTokens: sum((c) => c.responseTokens),
-        totalTokens: sum((c) => c.totalTokens),
+        totalTokens,
         cacheHitRate: denom > 0 ? cacheReadTokens / denom : 0,
         estimatedCostUsd: sum((c) => c.estimatedCostUsd),
         cacheSavedUsd: sum((c) => c.cacheSavedUsd),
+        todayTotalTokens,
+        todayEstimatedCostUsd,
+        ...(hasPeerSplit ? { localTotalTokens, peerTotalTokens } : {}),
       },
     };
   }
@@ -449,6 +519,21 @@ export function buildSyntheticConversationDetail(snap, convId, source) {
 const PEER_ONLINE_MAX_AGE_MS = 30 * 60_000;
 const PEER_STALE_MAX_AGE_MS = 6 * 3_600_000;
 
+function buildSourceLookup(sources) {
+  const keyToSource = new Map();
+  const sourceById = new Map();
+  const cmp = (a, b) => (a.id === b.id ? 0 : a.id === "native" ? -1 : b.id === "native" ? 1 : a.id.localeCompare(b.id));
+  for (const s of Array.isArray(sources) ? sources : []) {
+    if (!s?.id) continue;
+    sourceById.set(s.id, s);
+    const ak = typeof s.accountKey === "string" ? s.accountKey.trim() : "";
+    if (!ak) continue;
+    const prev = keyToSource.get(ak);
+    if (!prev || cmp(s, prev) < 0) keyToSource.set(ak, s);
+  }
+  return { keyToSource, sourceById };
+}
+
 function resolvePeerAccTargetId(acc, peerId, keyToSource, sourceById) {
   if (acc?.kind === "pi" || String(acc?.sourceId || "").startsWith("pi:")) {
     return acc.sourceId && sourceById.has(acc.sourceId) ? acc.sourceId : `peer:${peerId}:${acc.sourceId || "pi:google-ai-ultra"}`;
@@ -467,19 +552,7 @@ export function buildRemotePeerSyncStatuses(peerState, nowMs = Date.now(), scope
   const sourceParam = scope ? String(scope.sourceParam || "all").trim() || "all" : "";
   if (isClaudeSourceId(sourceParam)) return [];
   const modelQuery = scope ? String(scope.modelQuery || "").trim() : "";
-  const keyToSource = new Map();
-  const sourceById = new Map();
-  if (scope) {
-    const cmp = (a, b) => (a.id === b.id ? 0 : a.id === "native" ? -1 : b.id === "native" ? 1 : a.id.localeCompare(b.id));
-    for (const s of Array.isArray(scope.baseSources) ? scope.baseSources : []) {
-      if (!s?.id) continue;
-      sourceById.set(s.id, s);
-      const ak = typeof s.accountKey === "string" ? s.accountKey.trim() : "";
-      if (!ak) continue;
-      const prev = keyToSource.get(ak);
-      if (!prev || cmp(s, prev) < 0) keyToSource.set(ak, s);
-    }
-  }
+  const { keyToSource, sourceById } = scope ? buildSourceLookup(scope.baseSources) : { keyToSource: new Map(), sourceById: new Map() };
   const qw = scope?.quotaWindow;
   const qwMode = String(qw?.mode || "all").trim();
   const baseStartMs = qw?.windowStart ? Date.parse(qw.windowStart) : NaN;
@@ -622,12 +695,15 @@ export function sendCompressedHtml(res, status, html, extraHeaders = {}, req = n
   res.end(raw);
 }
 
-/** 将当前 7d 实时官方 liveQuota 叠加到远程只读校准表（仅当采样时间更新且未越出窗口，防止远程 GET /api/calibrations 返回多日前旧周剩） */
+/** 将当前 7d 实时官方 liveQuota 叠加到远程只读校准表（按账号源严格隔离副机采样并保留既有 externalCostUsd，防止跨账号串扰与另端补录丢失） */
 export function overlayLiveCalibrations(baseEntries, snap, peerState, sourceParam = "all") {
   const out = { ...(baseEntries && typeof baseEntries === "object" ? baseEntries : {}) };
   if (!snap?.summaries || isClaudeSourceId(sourceParam)) return out;
-  const allowAllSource = sourceParam !== "all" || (Array.isArray(snap.sources) && snap.sources.length <= 1);
+  const sources = Array.isArray(snap.sources) ? snap.sources : [];
+  const allowAllSource = sourceParam !== "all" || sources.length <= 1;
   if (!allowAllSource) return out;
+  const { keyToSource, sourceById } = buildSourceLookup(sources);
+  const effectiveSource = sourceParam !== "all" ? sourceParam : (sources.length === 1 ? sources[0]?.id || "" : "");
   const peers = peerState?.peers && typeof peerState.peers === "object" ? Object.values(peerState.peers) : [];
   for (const poolKey of ["pool:gemini", "pool:claude"]) {
     const viewKey = resolveSummaryViewKey(snap.summaries, sourceParam, "7d", poolKey);
@@ -639,8 +715,11 @@ export function overlayLiveCalibrations(baseEntries, snap, peerState, sourcePara
     let bestLive = view.liveQuota?.[poolKey] || null;
     let bestMs = bestLive ? Date.parse(bestLive.updatedAt || "") : NaN;
     for (const p of peers) {
+      const peerId = String(p?.peerId || "").trim() || "peer";
       for (const acc of p?.accounts || []) {
-        if (isClaudePeerAcc(acc)) continue;
+        if (isClaudePeerAcc(acc) || acc?.kind === "pi" || String(acc?.sourceId || "").startsWith("pi:")) continue;
+        const targetId = resolvePeerAccTargetId(acc, peerId, keyToSource, sourceById);
+        if (effectiveSource && targetId !== effectiveSource) continue;
         const lq = acc?.liveQuota?.[poolKey];
         if (!lq) continue;
         const ms = Date.parse(lq.updatedAt || "");
@@ -667,11 +746,15 @@ export function overlayLiveCalibrations(baseEntries, snap, peerState, sourcePara
     // 同窗口键内剩余%大幅跳升（>=15pp）视为官方中途补满，不覆盖旧校准，待主机新窗口键同步后自然接管
     if (prev && Number.isFinite(prev.remainingPct) && bestLive.remainingPct - prev.remainingPct >= 15) continue;
     if (!prev || !Number.isFinite(prevMs) || bestMs >= prevMs) {
+      const preservedExt = prev && typeof prev.externalCostUsd === "number" && prev.externalCostUsd > 0
+        ? { externalCostUsd: prev.externalCostUsd }
+        : {};
       out[calKey] = {
         remainingPct: Math.round(bestLive.remainingPct * 10) / 10,
         calibratedCostUsd: sampleCost,
         calibratedTokens: sampleTokens,
         calibratedAt: new Date(bestMs).toISOString(),
+        ...preservedExt,
       };
     }
   }

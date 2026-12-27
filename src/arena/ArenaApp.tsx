@@ -100,6 +100,10 @@ export function ArenaApp() {
   const [entries, setEntries] = useState<ArenaRawEntry[]>(() => readStoredArenaEntries(cfg.url));
   const [groups, setGroups] = useState<OnlineFamilyGroup[]>([]);
   const selectedGroupIdRef = useRef("");
+  const mountedRef = useRef(true);
+  const arenaSeqRef = useRef(0);
+  const familySeqRef = useRef(0);
+  const refreshAllSeqRef = useRef(0);
   const [familyDetail, setFamilyDetail] = useState<OnlineFamilyDetail | null>(null);
   const [adminOverview, setAdminOverview] = useState<AdminFamilyOverview | null>(null);
   const [loading, setLoading] = useState(false);
@@ -161,25 +165,55 @@ export function ArenaApp() {
     return () => { cancelled = true; };
   }, [cfg]);
 
-  const refreshArena = useCallback(async (activeSession?: ArenaSession | null) => {
-    if (!cfg.url || !cfg.anonKey) return;
-    const rawSession = activeSession === undefined ? session : activeSession;
-    const fresh = rawSession ? await ensureFreshSession(cfg, rawSession) : null;
-    if (rawSession && !fresh) setSession(null);
-    const arenaRows = fresh
-      ? await pgCall<ArenaRawEntry[]>(cfg, fresh, ARENA_ENTRIES_QUERY).catch(() => null)
-      : await pgPublicSelect<ArenaRawEntry[]>(cfg, ARENA_ENTRIES_QUERY).catch(() => null);
-    if (Array.isArray(arenaRows)) {
-      setEntries(arenaRows);
-      writeStoredArenaEntries(cfg.url, arenaRows);
-    }
-  }, [cfg, session]);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      arenaSeqRef.current += 1;
+      familySeqRef.current += 1;
+      refreshAllSeqRef.current += 1;
+    };
+  }, []);
 
-  const refreshFamily = useCallback(async (activeSession?: ArenaSession | null, targetGroupId?: string) => {
+  const syncRefreshedSession = useCallback((rawSession: ArenaSession | null, fresh: ArenaSession | null) => {
+    if (!mountedRef.current) return;
+    if (rawSession && !fresh) {
+      setSession(null);
+    } else if (rawSession && fresh && (fresh.accessToken !== rawSession.accessToken || fresh.expiresAtMs !== rawSession.expiresAtMs)) {
+      setSession(fresh);
+    }
+  }, []);
+
+  const refreshArena = useCallback(async (activeSession?: ArenaSession | null, opts?: { throwOnError?: boolean }) => {
     if (!cfg.url || !cfg.anonKey) return;
+    const reqSeq = ++arenaSeqRef.current;
+    const isStale = () => !mountedRef.current || arenaSeqRef.current !== reqSeq;
     const rawSession = activeSession === undefined ? session : activeSession;
     const fresh = rawSession ? await ensureFreshSession(cfg, rawSession) : null;
-    if (rawSession && !fresh) setSession(null);
+    if (isStale()) return;
+    syncRefreshedSession(rawSession, fresh);
+    try {
+      const arenaRows = fresh
+        ? await pgCall<ArenaRawEntry[]>(cfg, fresh, ARENA_ENTRIES_QUERY)
+        : await pgPublicSelect<ArenaRawEntry[]>(cfg, ARENA_ENTRIES_QUERY);
+      if (isStale()) return;
+      if (Array.isArray(arenaRows)) {
+        setEntries(arenaRows);
+        writeStoredArenaEntries(cfg.url, arenaRows);
+      }
+    } catch (err) {
+      if (opts?.throwOnError && !isStale()) throw err;
+    }
+  }, [cfg, session, syncRefreshedSession]);
+
+  const refreshFamily = useCallback(async (activeSession?: ArenaSession | null, targetGroupId?: string, opts?: { throwOnError?: boolean }) => {
+    if (!cfg.url || !cfg.anonKey) return;
+    const reqSeq = ++familySeqRef.current;
+    const isStale = () => !mountedRef.current || familySeqRef.current !== reqSeq;
+    const rawSession = activeSession === undefined ? session : activeSession;
+    const fresh = rawSession ? await ensureFreshSession(cfg, rawSession) : null;
+    if (isStale()) return;
+    syncRefreshedSession(rawSession, fresh);
     if (!fresh) {
       setGroups([]);
       selectedGroupIdRef.current = "";
@@ -187,41 +221,59 @@ export function ArenaApp() {
       setAdminOverview(null);
       return;
     }
-    const [groupRows, overview] = await Promise.all([
-      pgCall<OnlineFamilyGroup[]>(
-        cfg, fresh, "mitok_family_groups?select=id,name,invite_code,seat_count,owner_uid,owner_label&order=created_at.desc"
-      ).catch(() => []),
-      fetchAdminFamilyOverview(cfg, fresh),
-    ]);
-    setAdminOverview(overview);
-    const gList = Array.isArray(groupRows) ? groupRows : [];
-    setGroups(gList);
-    const picked = gList.find((g) => g.id === (targetGroupId ?? selectedGroupIdRef.current)) || gList[0] || null;
-    if (picked) {
-      selectedGroupIdRef.current = picked.id;
-      setFamilyDetail(await fetchOnlineFamilyDetail(cfg, fresh, picked));
-    } else {
-      selectedGroupIdRef.current = "";
-      setFamilyDetail(null);
+    try {
+      const [groupRows, overview] = await Promise.all([
+        pgCall<OnlineFamilyGroup[]>(
+          cfg, fresh, "mitok_family_groups?select=id,name,invite_code,seat_count,owner_uid,owner_label&order=created_at.desc"
+        ),
+        fetchAdminFamilyOverview(cfg, fresh).catch(() => null),
+      ]);
+      if (isStale()) return;
+      if (overview !== null) setAdminOverview(overview);
+      const gList = Array.isArray(groupRows) ? groupRows : [];
+      setGroups(gList);
+      const picked = gList.find((g) => g.id === (targetGroupId ?? selectedGroupIdRef.current)) || gList[0] || null;
+      if (picked) {
+        selectedGroupIdRef.current = picked.id;
+        const detail = await fetchOnlineFamilyDetail(cfg, fresh, picked);
+        if (!isStale()) setFamilyDetail(detail);
+      } else {
+        selectedGroupIdRef.current = "";
+        setFamilyDetail(null);
+      }
+    } catch (err) {
+      // 网络瞬断时不清空已加载的家庭车组视图，向上抛出以呈现真实错误提示
+      if (opts?.throwOnError && !isStale()) throw err;
     }
-  }, [cfg, session]);
+  }, [cfg, session, syncRefreshedSession]);
 
   const refreshAll = useCallback(async (activeSession?: ArenaSession | null, targetGroupId?: string, scope: "current" | "both" = "current") => {
     if (!cfg.url || !cfg.anonKey) return;
+    const reqSeq = ++refreshAllSeqRef.current;
     setLoading(true);
     try {
       const activeTab = tabRef.current;
       if (scope === "both") {
-        await Promise.all([refreshArena(activeSession), refreshFamily(activeSession, targetGroupId)]);
+        await Promise.all([
+          refreshArena(activeSession, { throwOnError: true }),
+          refreshFamily(activeSession, targetGroupId, { throwOnError: true }),
+        ]);
       } else if (activeTab === "family") {
-        await refreshFamily(activeSession, targetGroupId);
+        await refreshFamily(activeSession, targetGroupId, { throwOnError: true });
       } else {
-        await refreshArena(activeSession);
+        await refreshArena(activeSession, { throwOnError: true });
+      }
+      if (mountedRef.current && refreshAllSeqRef.current === reqSeq) {
+        setNotice((prev) => (prev?.kind === "err" ? null : prev));
       }
     } catch (err) {
-      setNotice({ kind: "err", text: err instanceof Error ? err.message : "加载失败" });
+      if (mountedRef.current && refreshAllSeqRef.current === reqSeq) {
+        setNotice({ kind: "err", text: err instanceof Error ? err.message : "加载失败" });
+      }
     } finally {
-      setLoading(false);
+      if (mountedRef.current && refreshAllSeqRef.current === reqSeq) {
+        setLoading(false);
+      }
     }
   }, [cfg, refreshArena, refreshFamily]);
 

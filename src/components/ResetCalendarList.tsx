@@ -166,18 +166,20 @@ export interface ResetCalendarListProps {
   rows: ResetPairedRow[];
   loading: boolean;
   nowMs: number;
+  readOnly?: boolean;
   selectedDayKey: string | null;
   onJumpToDay: (tsMs: number, dayKey: string) => void;
   onDeleteReset: (id: string) => Promise<void> | void;
 }
 
 /**
- * 职责：渲染重置记录倒序明细列表，用品牌图标与清晰徽章区分自然重置/提前重置；支持点击行跳转月历定位及 5 秒二次确认删除。
+ * 职责：渲染重置记录倒序明细列表，用品牌图标与清晰徽章区分自然重置/提前重置；支持点击行跳转月历定位及 5 秒二次确认删除（远程只读镜像自动隐藏无效删除按钮）。
  */
 export function ResetCalendarList({
   rows,
   loading,
   nowMs,
+  readOnly = false,
   selectedDayKey,
   onJumpToDay,
   onDeleteReset,
@@ -343,35 +345,37 @@ export function ResetCalendarList({
                       </span>
                     )}
                   </button>
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant={isConfirming ? "destructive" : "ghost"}
-                    aria-label={
-                      isConfirming
-                        ? isShared
-                          ? "确认隐藏公共记录"
-                          : "确认删除记录"
-                        : isShared
-                          ? "隐藏公共记录"
-                          : "删除记录"
-                    }
-                    title={
-                      isConfirming
-                        ? "再次点击确认操作（5 秒后自动取消）"
-                        : isShared
-                          ? "仅本机隐藏此公共记录"
-                          : "删除记录"
-                    }
-                    onClick={() => triggerDelete(reset.id)}
-                    className={
-                      isConfirming
-                        ? "h-7 shrink-0 rounded-md px-2 text-[11px]"
-                        : "h-7 w-7 shrink-0 rounded-md p-0 text-[var(--theme-text-muted)] hover:text-rose-600"
-                    }
-                  >
-                    {isConfirming ? (isShared ? "确认隐藏" : "确认删除") : <Trash2 className="size-3.5" />}
-                  </Button>
+                  {!readOnly && (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant={isConfirming ? "destructive" : "ghost"}
+                      aria-label={
+                        isConfirming
+                          ? isShared
+                            ? "确认隐藏公共记录"
+                            : "确认删除记录"
+                          : isShared
+                            ? "隐藏公共记录"
+                            : "删除记录"
+                      }
+                      title={
+                        isConfirming
+                          ? "再次点击确认操作（5 秒后自动取消）"
+                          : isShared
+                            ? "仅本机隐藏此公共记录"
+                            : "删除记录"
+                      }
+                      onClick={() => triggerDelete(reset.id)}
+                      className={
+                        isConfirming
+                          ? "h-7 shrink-0 rounded-md px-2 text-[11px]"
+                          : "h-7 w-7 shrink-0 rounded-md p-0 text-[var(--theme-text-muted)] hover:text-rose-600"
+                      }
+                    >
+                      {isConfirming ? (isShared ? "确认隐藏" : "确认删除") : <Trash2 className="size-3.5" />}
+                    </Button>
+                  )}
                 </div>
               );
             })}
