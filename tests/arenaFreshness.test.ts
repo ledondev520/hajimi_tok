@@ -182,4 +182,38 @@ describe("computeArenaBoard 7d/today freshness", () => {
     expect(s1.familyKey).toBe(s2.familyKey);
     expect(s1.color).toBe(s2.color);
   });
+
+  it("uses period-accurate today cache/TPS and lifetime cost from model breakdowns instead of leaking weekly columns", () => {
+    const u = mkEntry({
+      user_uid: "u-period",
+      synced_at: "2026-06-21T02:00:00Z",
+      today_tokens: 100_000,
+      today_cost_usd: 3,
+      week_tokens: 1_000_000,
+      week_cost_usd: 20,
+      week_call_count: 50,
+      week_cache_hit_rate: 0.95,
+      week_avg_tps: 90,
+      lifetime_tokens: 9_000_000,
+      lifetime_cache_hit_rate: 0.82,
+      lifetime_avg_tps: 48,
+      today_models: [
+        { m: "Gemini 4 Neon", t: 60_000, c: 2, n: 4, h: 0.5, tps: 30 },
+        { m: "Gemini 4 Helium", t: 40_000, c: 1, n: 2, h: 0.75, tps: 55 },
+      ],
+      lifetime_models: [
+        { m: "Gemini 4 Neon", t: 6_000_000, c: 180, n: 300, h: 0.8, tps: 45 },
+        { m: "Gemini 4 Helium", t: 3_000_000, c: 70, n: 150, h: 0.86, tps: 54 },
+      ],
+    });
+
+    const todayBoard = computeArenaBoard([u], "today", "tokens", "u-period", TODAY);
+    expect(todayBoard.rows[0].cacheHitRate).toBeCloseTo(0.6, 4); // (60k*0.5 + 40k*0.75) / 100k, NOT 0.95 week
+    expect(todayBoard.rows[0].avgTps).toBeCloseTo(40, 2); // (60k*30 + 40k*55) / 100k, NOT 90 week
+    expect(todayBoard.rows[0].callCount).toBe(6);
+
+    const allBoard = computeArenaBoard([u], "all", "tokens", "u-period", TODAY);
+    expect(allBoard.rows[0].costUsd).toBe(250); // 180 + 70 from lifetime_models, NOT 20 week
+    expect(allBoard.rows[0].callCount).toBe(450);
+  });
 });

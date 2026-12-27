@@ -404,4 +404,46 @@ describe("Calibration draft atomic merge, restrained UI, and remote accuracy reg
     expect(dailyTicks24).toBeGreaterThan(0);
     expect(dailyTicks24).toBeLessThan(30); // 两张图合计远少于 48 个拥挤日期刻度
   });
+
+  it("retains final streaming output tokens and zero-prefixed turns in claude-peer-push while invalidating v1 cache", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mitok-claude-stream-"));
+    try {
+      const projDir = path.join(tmpDir, "proj");
+      fs.mkdirSync(projDir, { recursive: true });
+      const jsonlPath = path.join(projDir, "sess-1.jsonl");
+      const nowIso = "2026-12-27T01:00:00.000Z";
+      const lines = [
+        // 首帧为 0 token，不得占坑吞掉后续最终帧
+        JSON.stringify({ sessionId: "sess-1", requestId: "req-zero", timestamp: nowIso, message: { id: "msg-zero", model: "claude-opus-4-6", usage: { input_tokens: 0, output_tokens: 0 } } }),
+        JSON.stringify({ sessionId: "sess-1", requestId: "req-zero", timestamp: "2026-12-27T01:00:02.000Z", message: { id: "msg-zero", model: "claude-opus-4-6", usage: { input_tokens: 500, cache_read_input_tokens: 1000, output_tokens: 2400 } } }),
+        // 流式多帧：首帧 output=1，末帧 output=4200，必须保留最终 4200
+        JSON.stringify({ sessionId: "sess-1", requestId: "req-stream", timestamp: "2026-12-27T01:01:00.000Z", message: { id: "msg-stream", model: "claude-sonnet-4-6", usage: { input_tokens: 300, cache_read_input_tokens: 5000, output_tokens: 1 } } }),
+        JSON.stringify({ sessionId: "sess-1", requestId: "req-stream", timestamp: "2026-12-27T01:01:05.000Z", message: { id: "msg-stream", model: "claude-sonnet-4-6", usage: { input_tokens: 300, cache_read_input_tokens: 5000, output_tokens: 4200 } } }),
+      ];
+      fs.writeFileSync(jsonlPath, `${lines.join("\n")}\n`);
+
+      // 预置旧版 version 1 坏缓存，确认升版至 v2 后自动重扫恢复完整用量
+      const cachePath = path.join(tmpDir, "scan-cache.json");
+      const st = fs.statSync(jsonlPath);
+      fs.writeFileSync(cachePath, JSON.stringify({ version: 1, files: { [jsonlPath]: { sig: `${Math.trunc(st.mtimeMs)}:${st.size}`, records: [] } } }));
+
+      const pushMod = (await import(pathToFileURL(path.resolve("scripts/claude-peer-push.mjs")).href)) as {
+        buildClaudePeerPayload: (opts: Record<string, unknown>) => { payload: { accounts: Array<{ conversations: Array<{ outputTokens: number; steps: Array<{ outputTokens: number }> }> }> } };
+      };
+      const built = pushMod.buildClaudePeerPayload({
+        host: "A",
+        projectDirs: [projDir],
+        cachePath,
+        nowMs: Date.parse("2026-12-27T02:00:00.000Z"),
+      });
+      const conv = built.payload.accounts[0]?.conversations[0];
+      expect(conv?.steps).toHaveLength(2);
+      expect(conv?.steps.map((s) => s.outputTokens)).toEqual([2400, 4200]);
+      expect(conv?.outputTokens).toBe(6600);
+      const nextCache = JSON.parse(fs.readFileSync(cachePath, "utf8")) as { version: number };
+      expect(nextCache.version).toBe(2);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

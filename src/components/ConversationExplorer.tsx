@@ -365,28 +365,18 @@ export const ConversationExplorer = memo(function ConversationExplorer({
   return (
     <Card className="gap-3 py-3.5 sm:py-4">
       <CardHeader className="space-y-2.5 px-3.5 pb-0 sm:px-5">
-        {/* 顶行：标题计数 + 极简线性/加粗图标筛选控件 */}
+        {/* 顶行：标题计数 + 极简线性/加粗图标筛选控件（项目与日期筛选条已统一由顶层 App 展示，此处不再重复挤占 390px 移动端宽度） */}
         <div className="flex items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-2">
-            <CardTitle className="text-[13px] font-semibold tracking-tight text-[var(--theme-text)]">
+            <CardTitle className="shrink-0 whitespace-nowrap text-[13px] font-semibold tracking-tight text-[var(--theme-text)]">
               主会话
             </CardTitle>
             <Badge
               variant="secondary"
-              className="theme-accent-pill h-5 rounded-full border px-2 font-mono text-[11px] font-medium tabular-nums"
+              className="theme-accent-pill h-5 shrink-0 rounded-full border px-2 font-mono text-[11px] font-medium tabular-nums"
             >
               {filteredGroups.length}
             </Badge>
-            {selectedWorkspace && (
-              <button type="button" onClick={() => onWorkspaceChange("")} title="点击清除项目筛选" className="theme-accent-pill inline-flex h-6 max-w-28 cursor-pointer items-center gap-1 rounded-md border px-2 text-[11px] font-medium">
-                <span className="truncate">{selectedWorkspace}</span><X className="size-3 shrink-0" />
-              </button>
-            )}
-            {selectedDay && (
-              <button type="button" onClick={() => onDayChange?.("")} title={`正在筛选 ${selectedDay} 活跃会话，点击清除`} className="theme-accent-pill inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-md border px-2 font-mono text-[11px] font-medium tabular-nums">
-                <span>{selectedDay.slice(5)}</span><X className="size-3 shrink-0" />
-              </button>
-            )}
           </div>
 
           <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">

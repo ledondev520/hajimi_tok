@@ -118,13 +118,29 @@ function walkJsonlFiles(roots) {
   return out.sort();
 }
 
+const CLAUDE_SCAN_CACHE_VERSION = 2;
+
+function mergeBetterClaudeRecord(prev, next) {
+  if (!prev) return next;
+  const pickNext =
+    next.outputTokens !== prev.outputTokens
+      ? next.outputTokens > prev.outputTokens
+      : next.totalTokens !== prev.totalTokens
+        ? next.totalTokens > prev.totalTokens
+        : next.thinkingTokens > prev.thinkingTokens;
+  const winner = pickNext ? next : prev;
+  const mergedThinking = Math.min(winner.outputTokens, Math.max(prev.thinkingTokens, next.thinkingTokens));
+  if (mergedThinking === winner.thinkingTokens) return winner;
+  return { ...winner, thinkingTokens: mergedThinking, responseTokens: Math.max(0, winner.outputTokens - mergedThinking) };
+}
+
 function parseSingleJsonlFile(filePath) {
   const raw = fs.readFileSync(filePath, "utf8");
   const baseName = path.basename(filePath, ".jsonl");
   const isSubagent = filePath.includes(`${path.sep}subagents${path.sep}`);
   const parentFromPath = isSubagent ? path.basename(path.dirname(path.dirname(filePath))) : "";
   const records = [];
-  const seenInFile = new Set();
+  const idxByDedupeKey = new Map();
 
   for (const line of raw.split("\n")) {
     if (!line || !line.includes('"usage"')) continue;
@@ -139,14 +155,6 @@ function parseSingleJsonlFile(filePath) {
     const modelId = String(msg?.model || "").trim();
     if (!isClaudeModelId(modelId)) continue;
 
-    const msgId = typeof msg?.id === "string" ? msg.id : "";
-    const reqId = typeof obj?.requestId === "string" ? obj.requestId : "";
-    const dedupeKey = msgId && reqId ? `${msgId}|${reqId}` : "";
-    if (dedupeKey) {
-      if (seenInFile.has(dedupeKey)) continue;
-      seenInFile.add(dedupeKey);
-    }
-
     const rawInput = toNonNegInt(usage.input_tokens);
     const rawCacheWrite = toNonNegInt(usage.cache_creation_input_tokens);
     const rawCacheRead = toNonNegInt(usage.cache_read_input_tokens);
@@ -156,6 +164,10 @@ function parseSingleJsonlFile(filePath) {
     const inputTokens = rawInput + rawCacheWrite;
     const totalTokens = inputTokens + rawCacheRead + outputTokens;
     if (totalTokens <= 0) continue;
+
+    const msgId = typeof msg?.id === "string" ? msg.id : "";
+    const reqId = typeof obj?.requestId === "string" ? obj.requestId : "";
+    const dedupeKey = msgId && reqId ? `${msgId}|${reqId}` : "";
 
     const { estimatedCostUsd, cacheSavedUsd } = calculateClaudeStepCost(
       modelId,
@@ -168,7 +180,7 @@ function parseSingleJsonlFile(filePath) {
       ? `${parentFromPath || String(obj.sessionId || "sub")}:${baseName}`
       : String(obj.sessionId || baseName);
 
-    records.push({
+    const rec = {
       dedupeKey,
       convId,
       parentConvId: isSubagent ? parentFromPath || String(obj.sessionId || "") : "",
@@ -184,18 +196,28 @@ function parseSingleJsonlFile(filePath) {
       totalTokens,
       estimatedCostUsd,
       cacheSavedUsd,
-    });
+    };
+
+    if (dedupeKey) {
+      const prevIdx = idxByDedupeKey.get(dedupeKey);
+      if (prevIdx !== undefined) {
+        records[prevIdx] = mergeBetterClaudeRecord(records[prevIdx], rec);
+        continue;
+      }
+      idxByDedupeKey.set(dedupeKey, records.length);
+    }
+    records.push(rec);
   }
   return records;
 }
 
 /** 按文件 mtime + size 增量扫描本地 Claude Code JSONL 目录（跳过未改动历史文件，避免重复扫百兆日志） */
 export function scanClaudeProjectsIncremental({ projectDirs, cachePath = "" }) {
-  let prevCache = { version: 1, files: {} };
+  let prevCache = { version: CLAUDE_SCAN_CACHE_VERSION, files: {} };
   if (cachePath && fs.existsSync(cachePath)) {
     try {
       const parsed = JSON.parse(fs.readFileSync(cachePath, "utf8"));
-      if (parsed?.version === 1 && parsed.files && typeof parsed.files === "object") prevCache = parsed;
+      if (parsed?.version === CLAUDE_SCAN_CACHE_VERSION && parsed.files && typeof parsed.files === "object") prevCache = parsed;
     } catch { /* ignore corrupt cache */ }
   }
 
@@ -226,7 +248,7 @@ export function scanClaudeProjectsIncremental({ projectDirs, cachePath = "" }) {
     try {
       fs.mkdirSync(path.dirname(cachePath), { recursive: true, mode: 0o700 });
       const tmp = `${cachePath}.tmp.${process.pid}`;
-      fs.writeFileSync(tmp, JSON.stringify({ version: 1, files: nextFiles }), { mode: 0o600 });
+      fs.writeFileSync(tmp, JSON.stringify({ version: CLAUDE_SCAN_CACHE_VERSION, files: nextFiles }), { mode: 0o600 });
       fs.renameSync(tmp, cachePath);
     } catch { /* ignore cache write failure */ }
   }
@@ -292,15 +314,23 @@ export function buildClaudePeerPayload(opts = {}) {
   ];
 
   const scan = scanClaudeProjectsIncremental({ projectDirs, cachePath: opts.cachePath || "" });
-  const seenGlobal = new Set();
+  const dedupedRecords = [];
+  const globalIdxByKey = new Map();
+  for (const r of scan.records) {
+    if (r.dedupeKey) {
+      const prevIdx = globalIdxByKey.get(r.dedupeKey);
+      if (prevIdx !== undefined) {
+        dedupedRecords[prevIdx] = mergeBetterClaudeRecord(dedupedRecords[prevIdx], r);
+        continue;
+      }
+      globalIdxByKey.set(r.dedupeKey, dedupedRecords.length);
+    }
+    dedupedRecords.push(r);
+  }
   const byConv = new Map();
   let lifetimeTotalTokens = 0;
 
-  for (const r of scan.records) {
-    if (r.dedupeKey) {
-      if (seenGlobal.has(r.dedupeKey)) continue;
-      seenGlobal.add(r.dedupeKey);
-    }
+  for (const r of dedupedRecords) {
     lifetimeTotalTokens += r.totalTokens;
     if (r.tsMs < cutoffMs) continue;
     let bucket = byConv.get(r.convId);
