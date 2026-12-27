@@ -1,6 +1,6 @@
 /**
- * Input: Node 22 内置 http/fs/path/crypto/zlib 模块、./claudePool.mjs、./peerMerge.mjs、./peerStore.mjs、./snapshotOps.mjs、./familyStore.mjs、环境变量（VIEW_PASSWORD/PUSH_TOKEN/COOKIE_SECRET 及可选 ADMIN_PASSWORD/COOKIE_NAME/PEER_LABEL_OVERRIDES/GCS_BUCKET/SNAPSHOT_FILE）、sw.js 与 dist/ 构建产物。
- * Output: 启动带口令门禁、SW 秒开 App Shell、增量快照接收（异步让出事件循环预热热视图入缓存）、实时官方 liveQuota 叠加只读周校准、独立 Claude 订阅池视图隔离直出、服务端副机别名覆写、1~N 人家庭拼车分摊与成员令牌管控及非阻塞双模式持久化（GCP GCS 或 VPS 本地磁盘）的 MiTok 远程看板 HTTP 服务。
+ * Input: Node 22 内置 http/fs/path/crypto/zlib 模块、./claudePool.mjs、./peerMerge.mjs、./peerStore.mjs、./snapshotStorage.mjs、./snapshotOps.mjs、./familyStore.mjs、环境变量（VIEW_PASSWORD/PUSH_TOKEN/COOKIE_SECRET 及可选 ADMIN_PASSWORD/COOKIE_NAME/PEER_LABEL_OVERRIDES/GCS_BUCKET/SNAPSHOT_FILE）、sw.js 与 dist/ 构建产物。
+ * Output: 启动带口令门禁、SW 秒开 App Shell、增量快照接收（条件补写与读回核对、限量缓存）、实时官方 liveQuota 叠加只读周校准、独立 Claude 订阅池视图隔离直出、服务端副机别名覆写、1~N 人家庭拼车分摊与成员令牌管控及非阻塞双模式持久化（GCP GCS 或 VPS 本地磁盘）的 MiTok 远程看板 HTTP 服务。
  * Pos: 可直接部署至 GCP Cloud Run 或任意自有 VPS/Docker 的通用脱敏远程看板服务端模板（deploy/remote-board/server.mjs）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -12,8 +12,9 @@ import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { isClaudeSourceId } from "./claudePool.mjs";
 import { buildEmptyPeerViewShell, createPeerLedgerStore, findPeerConversationDetail, handlePeerLedgerRoute, mergePeerLedgersIntoSources, mergePeerLedgersIntoSummary } from "./peerMerge.mjs";
-import { createAuthLimiter, createWriteQueue, decodeJsonBody, encodeStorageJson, fetchGcsGeneration, gunzipSafe, parseCookies, readBody, readGcsObject, safeDecodeSegment, writeDiskAtomic, writeGcsObject } from "./peerStore.mjs";
+import { createAuthLimiter, createWriteQueue, decodeJsonBody, encodeStorageJson, fetchGcsGeneration, gunzipSafe, parseCookies, readBody, readGcsObject, safeDecodeSegment, writeDiskAtomic } from "./peerStore.mjs";
 import { applyDeltaSnapshot, applySyncLabel, buildPeerScopedViewShell, buildRemotePeerSyncStatuses, buildSyntheticConversationDetail, extractEntryAssetUrls, filterSummaryInMemory, finalizePeerScopedView, formatBeijingTime, optimizeAppHtml, overlayLiveCalibrations, parseSealedWindowBounds, resolveSummaryViewKey, sendCompressedHtml, slimSummaryForWire, stampFullViewRevs } from "./snapshotOps.mjs";
+import { persistSnapshot, createSummaryCache } from "./snapshotStorage.mjs";
 import { createFamilyStore, handleFamilyRoute } from "./familyStore.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -146,9 +147,9 @@ async function readSnapshotFromStorage(useIfNotMatch = false) {
   }
 }
 
-async function writeSnapshotToStorage(gzBuf, expectedGeneration) {
+async function writeSnapshotToStorage(gzBuf, expectedGeneration, deadline) {
   if (GCS_BUCKET) {
-    return writeGcsObject({ bucket: GCS_BUCKET, object: GCS_OBJECT, gzBuf, getGcpToken: getGcpAccessToken, expectedGeneration, timeoutMs: 12_000 });
+    return persistSnapshot({ bucket: GCS_BUCKET, object: GCS_OBJECT, gzBuf, getGcpToken: getGcpAccessToken, expectedGeneration }, deadline);
   }
   return writeDiskAtomic(SNAPSHOT_FILE, gzBuf);
 }
@@ -204,7 +205,7 @@ async function getSnapshot(forceRefresh = false, allowStale = false) {
   return snapshotCache;
 }
 
-const summaryRespCache = new Map();
+const summaryRespCache = createSummaryCache();
 function sendJson(res, status, obj, req = null, extraHeaders = {}) {
   const body = JSON.stringify(obj);
   const headers = { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow", ...extraHeaders };
@@ -219,16 +220,10 @@ function sendJson(res, status, obj, req = null, extraHeaders = {}) {
 
 function sendCachedSummary(res, key, bypass, computeFn, req, extraHeaders) {
   let entry = bypass ? null : summaryRespCache.get(key);
-  if (entry) {
-    summaryRespCache.delete(key);
-    summaryRespCache.set(key, entry);
-  } else {
+  if (!entry) {
     const val = computeFn();
     if (!val) return false;
-    const body = JSON.stringify(val);
-    entry = { body, gz: body.length >= 4096 ? zlib.gzipSync(body, { level: 3 }) : null, totals: val.totals || null };
-    if (summaryRespCache.size >= 128) summaryRespCache.delete(summaryRespCache.keys().next().value);
-    summaryRespCache.set(key, entry);
+    entry = summaryRespCache.put(key, val);
   }
   const useGz = Boolean(entry.gz && /\bgzip\b/i.test(String(req?.headers?.["accept-encoding"] || "")));
   res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow", ...extraHeaders, ...(useGz ? { "Content-Encoding": "gzip", Vary: "Accept-Encoding" } : {}) });
@@ -315,10 +310,7 @@ function scheduleHotViewPrewarm(snap) {
         if (!plan || summaryRespCache.has(plan.etagKey)) continue;
         const payload = computeSummaryPayload(snap, peerState, { ...params, matchedKey: plan.matchedKey, effSource: plan.effSource });
         if (!payload) continue;
-        const body = JSON.stringify(payload);
-        const entry = { body, gz: body.length >= 4096 ? zlib.gzipSync(body, { level: 3 }) : null, totals: payload.totals || null };
-        if (summaryRespCache.size >= 128) summaryRespCache.delete(summaryRespCache.keys().next().value);
-        summaryRespCache.set(plan.etagKey, entry);
+        summaryRespCache.put(plan.etagKey, payload);
         await yieldEventLoop();
       }
     } catch { /* 预热失败不影响主服务 */ }
@@ -500,6 +492,8 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 401, { error: "Unauthorized" });
         return;
       }
+      // Leave room for the response within the 30s request and client deadlines.
+      const deadline = performance.now() + 24_000;
       const rawBuf = await readBody(req, MAX_BODY_BYTES);
       const enc = String(req.headers["content-encoding"] || "").toLowerCase();
       let payload;
@@ -539,7 +533,7 @@ const server = http.createServer(async (req, res) => {
           }
           const encoded = encodeStorageJson(nextSnap);
           if (!encoded.ok) return { status: 413, body: { ok: false, persisted: false, error: encoded.error } };
-          const writeRes = await writeSnapshotToStorage(encoded.gzBuf, attemptGen);
+          const writeRes = await writeSnapshotToStorage(encoded.gzBuf, attemptGen, deadline);
           if (writeRes.preconditionFailed && attempt < 2) continue;
           if (!writeRes.ok) return { status: 503, body: { ok: false, persisted: false, error: "Storage write failed" } };
           snapshotWriteVersion += 1;
@@ -742,5 +736,8 @@ server.headersTimeout = 66_000;
 server.listen(PORT, HOST, () => {
   const mode = GCS_BUCKET ? `gcs://${GCS_BUCKET}/${GCS_OBJECT}` : `disk:${SNAPSHOT_FILE}`;
   console.log(`[mitok-remote] listening on http://${HOST}:${PORT} (${mode})`);
+  // Request-based Cloud Run can suspend startup I/O after listen(). Load
+  // these objects inside their first request, sharing the in-flight reads.
+  if (GCS_BUCKET && process.env.K_SERVICE) return;
   void Promise.all([getSnapshot(false), peerStore.get(false), familyStore.get(false)]).then(([snap]) => scheduleHotViewPrewarm(snap)).catch(() => {});
 });

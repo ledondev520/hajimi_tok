@@ -11,6 +11,7 @@
 - `workspaceNormalize.test.ts`｜git/T3/Swarm 工作树项目归并、未绑定与临时目录合为「临时对话」、空壳会话过滤、T3 归档状态同步与子代理继承、跨源去重与落盘缓存单测
 - `theme.test.ts`｜外观明暗模式规范化、localStorage 持久化回显、跟随系统解析、8 套视觉主题预设（含 Tremor）与旧预设迁移、`index.html` 冷启动 `bgMap` 同步、虚拟 CSS 变量覆盖、平滑贝塞尔曲线路径、按日柱图反筛、重置日历来源标注与家庭车摘要/心跳 SSR 回归单测
 - `blessings.test.ts`｜MiTok Logo 三连击隐藏彩蛋 30 句吉祥话唯一性、无 emoji 校验与洗牌抽签不重复单测
+- `snapshotRecovery.test.ts`｜模拟云端上传超时、迟到写入和多写入者冲突，复验快照版本、写入次数和缓存容量。
 - `remoteBoard.test.ts`｜通用远程看板服务端（`deploy/remote-board/server.mjs` + `peerMerge.mjs` + `peerStore.mjs`）静态图标公开访问、口令门禁、SW 离线壳、全量/增量 gzip 推送、副机双向增量同步（Delta Upsert / Delta Pull）、多机云端直合零双算与 VPS 磁盘持久化集成测试
 - `remoteBoardCr.test.ts`｜远程看板 CR 专项回归单测（300 节点裁切防旧步双算、同 `accountKey` 首源优先、空闲 7d 与副机壳 `quotaWindow` 回填、GCS 412→503 不提前推进 generation、128MiB 持久化上限 413 护栏、畸形 `{}` 拒绝就绪、反代可信 IP 右侧跳提取及 Argon/Carbon 归入 `pool:gemini`）
 - `chartWidth.test.ts`｜图表容器宽度监听（同步测量、`ResizeObserver`、window resize 回退与清理）及 SVG `viewBox` / `max-w-full` 防溢出回归单测

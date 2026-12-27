@@ -1,6 +1,6 @@
 /**
  * Input: Node 22 内置 crypto/fs/path/zlib 模块、./peerLabelOverrides.mjs、./claudePool.mjs 与副机上报的脱敏 PeerLedgerPayload / Delta 载荷。
- * Output: 导出 sanitizePeerId、createPeerLedgerStore、handlePeerLedgerRoute、findPeerConversationDetail、getClientIp、encodeStorageJson 与共享 GCS/磁盘原子存储及安全解压/解码工具。
+ * Output: 导出 sanitizePeerId、createPeerLedgerStore、handlePeerLedgerRoute、findPeerConversationDetail、getClientIp、encodeStorageJson 与可区分写入回执不明的共享 GCS/磁盘原子存储及安全解压/解码工具。
  * Pos: 远程看板副机账本存储与双向增量同步协议层（deploy/remote-board/peerStore.mjs，支持服务端 PEER_LABEL_OVERRIDES 别名覆写、Pi/Claude 独立源 kind 与 claudeQuota 透传及拉取隔离）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -170,7 +170,7 @@ export async function fetchGcsGeneration({ bucket, object, getGcpToken, timeoutM
   }
 }
 
-export async function writeGcsObject({ bucket, object, gzBuf, getGcpToken, expectedGeneration, timeoutMs = 15_000 }) {
+export async function writeGcsObject({ bucket, object, gzBuf, getGcpToken, expectedGeneration, timeoutMs = 15_000, reportUncertain = false }) {
   try {
     const token = await getGcpToken();
     const genQuery = expectedGeneration !== null && expectedGeneration !== undefined && expectedGeneration !== ""
@@ -179,13 +179,15 @@ export async function writeGcsObject({ bucket, object, gzBuf, getGcpToken, expec
     const url = `https://storage.googleapis.com/upload/storage/v1/b/${encodeURIComponent(bucket)}/o?uploadType=media&name=${encodeURIComponent(object)}${genQuery}`;
     const res = await fetch(url, {
       method: "POST",
-      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/gzip" },
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/gzip", ...(reportUncertain ? { Connection: "close" } : {}) },
       body: gzBuf,
       signal: AbortSignal.timeout(timeoutMs),
     });
+    if (!res.ok) await res.body?.cancel().catch(() => {});
     if (res.status === 412) return { ok: false, persisted: false, preconditionFailed: true, generation: null };
     if (!res.ok) throw new Error(`GCS write HTTP ${res.status}`);
     let nextGen = res.headers?.get?.("x-goog-generation") || null;
+    if (nextGen) await res.body?.cancel().catch(() => {});
     if (!nextGen) {
       try {
         const meta = await res.json();
@@ -194,6 +196,9 @@ export async function writeGcsObject({ bucket, object, gzBuf, getGcpToken, expec
     }
     return { ok: true, persisted: true, preconditionFailed: false, generation: nextGen };
   } catch (err) {
+    if (reportUncertain && (err?.name === "TimeoutError" || err?.name === "AbortError" || err?.message === "fetch failed")) {
+      return { ok: false, persisted: false, preconditionFailed: false, generation: null, uncertain: true };
+    }
     console.error("[mitok-storage] GCS write error:", err.message);
     return { ok: false, persisted: false, preconditionFailed: false, generation: null };
   }
