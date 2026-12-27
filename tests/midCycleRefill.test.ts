@@ -12,9 +12,9 @@ import { afterAll, describe, expect, it } from "vitest";
 import { createTelemetryService } from "../server/aggregator";
 import { detectMidCycleRefills, filterContradictedSharedResets } from "../server/aggregatorHelpers";
 import { computeQuotaCycleWindow, resolveQuotaCycleBlocks } from "../server/quotaCycle";
-import { createResetStore } from "../server/resetStore";
+import { createCalibrationStore, createResetStore } from "../server/resetStore";
 import { extractVerifiedEarlyResetReports, reportOfficialResetsToSupabase } from "../server/sharedResetSync";
-import { buildResetCalendarItems, filterCalendarGridItems, resolveResetCalendarItemMeta } from "../src/lib/format";
+import { buildResetCalendarItems, filterCalendarGridItems, resolveResetCalendarItemMeta, resolveWeeklyCalibration } from "../src/lib/format";
 import type { ConversationDetail, QuotaResetEvent, StepUsageRecord } from "../src/types/telemetry";
 
 const tempDirs: string[] = [];
@@ -362,5 +362,99 @@ describe("keepCycleEnd mid-cycle quota refill", () => {
     const normalDropSnap = structuredClone(snap);
     normalDropSnap.summaries["all|7d|pool:gemini"].liveQuota["pool:gemini"].remainingPct = 28.0;
     expect(overlayLiveCalibrations(baseCals, normalDropSnap, { peers: {} }, "all")[calKey].remainingPct).toBe(28.0);
+  });
+
+  it("blocks local auto-calibration +15pp jumps, rejects post-window calibrations, and drops zero-token historical cycles", async () => {
+    const tmp = mkTmp("mitok-cal-zero-");
+    const calStore = createCalibrationStore(path.join(tmp, "calibrations.json"));
+    const calKey = "pool:gemini:2026-12-20T00:53:53.000Z";
+    calStore.set(calKey, {
+      remainingPct: 2.5,
+      calibratedCostUsd: 2180,
+      calibratedTokens: 5_500_000_000,
+      calibratedAt: "2026-12-24T22:00:00.000Z",
+    }, { source: "auto" });
+
+    // 1. 同周期键内 auto 采样跳升 >=15pp（官方中途补满未拆窗前）必须拒覆盖，保留旧校准
+    const afterJump = calStore.set(calKey, {
+      remainingPct: 96.6,
+      calibratedCostUsd: 2676.37,
+      calibratedTokens: 6_858_052_570,
+      calibratedAt: "2026-12-25T01:17:26.607Z",
+    }, { source: "auto" });
+    expect(afterJump[calKey]?.remainingPct).toBe(2.5);
+
+    // 正常下降与手工覆盖（source: "manual"）不受阻断
+    const afterDrop = calStore.set(calKey, {
+      remainingPct: 0.4,
+      calibratedCostUsd: 2184,
+      calibratedTokens: 5_597_000_000,
+      calibratedAt: "2026-12-24T23:50:00.000Z",
+    }, { source: "auto" });
+    expect(afterDrop[calKey]?.remainingPct).toBe(0.4);
+    const afterManual = calStore.set(calKey, {
+      remainingPct: 50,
+      calibratedCostUsd: 1000,
+      calibratedTokens: 2_500_000_000,
+      calibratedAt: "2026-12-24T23:55:00.000Z",
+    }, { source: "manual" });
+    expect(afterManual[calKey]?.remainingPct).toBe(50);
+
+    // 2. 精确命中键若 calibratedAt 晚于被中途重置截断后的 windowEnd，resolveWeeklyCalibration 必须拦截
+    const postWindowMap = {
+      [calKey]: {
+        remainingPct: 96.6,
+        calibratedCostUsd: 2676.37,
+        calibratedTokens: 6_858_052_570,
+        calibratedAt: "2026-12-25T01:17:26.607Z",
+      },
+    };
+    expect(
+      resolveWeeklyCalibration(postWindowMap, "pool:gemini", "2026-12-20T00:53:53.000Z", "2026-12-25T00:00:00.000Z")
+    ).toBeNull();
+    const inWindowMap = {
+      [calKey]: {
+        remainingPct: 0,
+        calibratedCostUsd: 2184.23,
+        calibratedTokens: 5_597_158_147,
+        calibratedAt: "2026-12-24T23:59:59.000Z",
+      },
+    };
+    expect(
+      resolveWeeklyCalibration(inWindowMap, "pool:gemini", "2026-12-20T00:53:53.000Z", "2026-12-25T00:00:00.000Z")?.calibration.remainingPct
+    ).toBe(0);
+
+    // 3. available7dCycles 剔除 totalTokens === 0 的历史空窗，但保留当前 7d（即使为 0）
+    const resets: QuotaResetEvent[] = [
+      { id: "r0", timestamp: "2026-11-18T00:00:00.000Z", pool: "gemini", note: "启用前重置" },
+      { id: "r1", timestamp: "2026-11-21T09:00:00.000Z", pool: "gemini", note: "首次使用期" },
+      { id: "r2", timestamp: "2026-12-03T07:41:50.000Z", pool: "gemini", note: "间隔前" },
+      { id: "r3", timestamp: "2026-12-03T09:34:08.000Z", pool: "claude", note: "间隔后" },
+    ];
+    const convs = [
+      makeConv("c-hist", [makeStep("2026-11-22T01:00:00.000Z", 10, 100_000)]),
+    ];
+    const idleNowMs = Date.parse("2026-12-05T00:00:00.000Z");
+    const winAll = computeQuotaCycleWindow(convs, "", "7d", undefined, idleNowMs, false, resets).quotaWindow;
+    expect(winAll.available7dCycles?.map((c) => [c.isCurrent, c.totalTokens])).toEqual([
+      [true, 0],
+      [false, 100_000],
+    ]);
+
+    // 4. remote-push collectPoolHistoricalWindows 也跳过显式 totalTokens === 0 的历史空窗
+    const { collectPoolHistoricalWindows } = (await import(
+      pathToFileURL(path.resolve(process.cwd(), "scripts/remote-push.mjs")).href
+    )) as { collectPoolHistoricalWindows: (s: unknown, maxPerPool?: number) => string[] };
+    expect(
+      collectPoolHistoricalWindows({
+        quotaWindow: {
+          available7dCycles: [
+            { key: "7d", isCurrent: true, totalTokens: 0 },
+            { key: "window:1:2", isCurrent: false, totalTokens: 0 },
+            { key: "window:3:4", isCurrent: false, totalTokens: 500 },
+          ],
+        },
+      })
+    ).toEqual(["window:3:4"]);
   });
 });

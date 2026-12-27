@@ -592,6 +592,10 @@ export function createCalibrationStore(customPath?: string) {
         if (options?.source === "auto" ? existingMs >= nextMs : existingMs > nextMs) {
           return entries;
         }
+        // 同周期键内自动采样的剩余%大幅跳升（>=15pp）视为官方中途补满，拒绝覆盖该周期已有校准
+        if (options?.source === "auto" && entry.remainingPct - existing.remainingPct >= 15) {
+          return entries;
+        }
       }
       const tombIso = deletedAt[cleanKey];
       if (tombIso) {

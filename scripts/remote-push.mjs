@@ -62,6 +62,7 @@ export function collectPoolHistoricalWindows(summary7d, maxPerPool = MAX_HISTORI
   const seen = new Set();
   for (const c of summary7d?.quotaWindow?.available7dCycles || []) {
     if (!c || c.isCurrent || typeof c.key !== "string" || !c.key.startsWith("window:")) continue;
+    if (typeof c.totalTokens === "number" && c.totalTokens <= 0) continue;
     if (seen.has(c.key)) continue;
     seen.add(c.key);
     out.push(c.key);

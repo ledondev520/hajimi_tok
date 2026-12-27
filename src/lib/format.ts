@@ -183,14 +183,19 @@ export function resolveWeeklyCalibration(
   windowEnd?: string
 ): { key: string; calibration: WeeklyQuotaCalibration } | null {
   if (!poolKey || !windowStart) return null;
-  const exactKey = `${poolKey}:${windowStart}`;
-  if (calibrations[exactKey]) {
-    return { key: exactKey, calibration: calibrations[exactKey] };
-  }
   const startMs = Date.parse(windowStart);
   if (!Number.isFinite(startMs) || startMs <= 0) return null;
   const parsedEnd = windowEnd ? Date.parse(windowEnd) : NaN;
-  const endMs = Number.isFinite(parsedEnd) && parsedEnd > startMs ? parsedEnd : startMs + 7 * 86_400_000;
+  const hasExplicitEnd = Number.isFinite(parsedEnd) && parsedEnd > startMs;
+  const endMs = hasExplicitEnd ? parsedEnd : startMs + 7 * 86_400_000;
+  const exactKey = `${poolKey}:${windowStart}`;
+  if (calibrations[exactKey]) {
+    const exact = calibrations[exactKey];
+    const calAtMs = Date.parse(exact.calibratedAt);
+    if (!hasExplicitEnd || !Number.isFinite(calAtMs) || calAtMs <= endMs) {
+      return { key: exactKey, calibration: exact };
+    }
+  }
   const prefix = `${poolKey}:`;
 
   let best: { key: string; calibration: WeeklyQuotaCalibration; atMs: number } | null = null;

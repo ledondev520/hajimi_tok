@@ -376,7 +376,8 @@ export function computeQuotaCycleWindow(
       endMs: b.endMs,
       totalTokens: b.totalTokens,
       isCurrent: idx === 0,
-    }));
+    }))
+    .filter((opt) => opt.isCurrent || opt.totalTokens > 0);
 
   // 1.2. 提取指定池在目标周期模式下的 [startMs, endMs) 区间
   const rangeForPool = (

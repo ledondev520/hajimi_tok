@@ -507,7 +507,9 @@ export function App() {
 
             <div className="flex w-full items-center gap-1.5 sm:w-auto sm:flex-wrap sm:gap-2">
               {(() => {
-                const availableCycles = summary?.quotaWindow?.available7dCycles ?? [];
+                const availableCycles = (summary?.quotaWindow?.available7dCycles ?? []).filter(
+                  (opt) => opt.isCurrent || opt.totalTokens > 0
+                );
                 const cycleInOptions =
                   cycle === "all" ||
                   (availableCycles.length > 0 ? availableCycles.some((opt) => opt.key === cycle) : cycle === "7d" || cycle === "prev-7d");
