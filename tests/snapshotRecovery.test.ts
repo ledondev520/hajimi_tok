@@ -1,6 +1,6 @@
 /**
  * Input: vitest、Node HTTP 子进程和内存模拟的 GCS 对象版本。
- * Output: 验证快照上传超时的条件补写、迟到回执、并发冲突和缓存上限。
+ * Output: 验证快照上传连续超时的有限条件补写、迟到回执、并发冲突和缓存上限。
  * Pos: tests/snapshotRecovery.test.ts，覆盖远程看板快照写入与内存回归。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -57,7 +57,7 @@ globalThis.fetch = async (url, init) => {
       stored = mode === "other" ? zlib.gzipSync(JSON.stringify({revision:"other", summaries:{}})) : first;
     }
     if (mode === "race" && writes === 2) return new Response(null,{status:412});
-    if (writes === 1 || mode === "twice") timeout();
+    if (writes === 1 || (mode === "twice" && writes === 2) || mode === "persistent") timeout();
     gen = "10"; stored = init.body;
     return Response.json({generation:gen});
   }
@@ -99,7 +99,8 @@ describe("Cloud snapshot timeout", () => {
     ["race", 200, "new", ["write-9", "read-9", "write-9", "read-9"]],
     ["blind", 503, "old", ["write-9", "read-9"]],
     ["other", 503, "old", ["write-9", "read-9"]],
-    ["twice", 503, "old", ["write-9", "read-9", "write-9", "read-9"]],
+    ["twice", 200, "new", ["write-9", "read-9", "write-9", "read-9", "write-9"]],
+    ["persistent", 503, "old", ["write-9", "read-9", "write-9", "read-9", "write-9", "read-9"]],
   ] as const)("handles %s without replaying a different generation", async (mode, status, revision, events) => {
     expect(await start(mode)).toEqual({ status, revision, events });
   });

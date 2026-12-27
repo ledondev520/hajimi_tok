@@ -1,6 +1,6 @@
 /**
  * Input: GCS 快照的原始压缩字节、既有对象版本、写入期限和汇总响应。
- * Output: 条件写入、超时后核对与有容量上限的汇总缓存。
+ * Output: 条件写入、连续超时后逐次核对与有容量上限的汇总缓存。
  * Pos: 远程看板快照持久化和内存管理（deploy/remote-board/snapshotStorage.mjs）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -24,7 +24,7 @@ async function probe({ bucket, object, expectedGeneration, gzBuf, getGcpToken },
   });
   if (expectedGeneration === "0" ? res.status === 404 : res.status === 304) {
     await res.body?.cancel();
-    return null; // The only evidence that permits a second conditional upload.
+    return null; // The only evidence that permits another conditional upload.
   }
   const generation = res.headers.get("x-goog-generation");
   if (res.status !== 200 || !generation || generation === expectedGeneration || !res.body) {
@@ -44,10 +44,17 @@ export async function persistSnapshot(options, deadline) {
   const generation = String(options.expectedGeneration ?? "");
   if (!generation) return failed;
   const params = { ...options, expectedGeneration: generation, reportUncertain: true };
-  for (let attempt = 0; attempt < 2; attempt++) {
+  // Leave time for readback even on the last attempt within the shared request budget.
+  const windows = [6000, 6000, 7000];
+  for (const [attempt, windowMs] of windows.entries()) {
+    if (attempt) {
+      const delay = 100 * attempt + Math.floor(Math.random() * 100);
+      if (deadline - performance.now() <= delay + 1000) break;
+      await new Promise(resolve => setTimeout(resolve, delay));
+    }
     const left = Math.floor(deadline - performance.now());
-    if (left <= 0) return failed;
-    const result = await writeGcsObject({ ...params, timeoutMs: Math.min(left, 8000) });
+    if (left <= 1000) break;
+    const result = await writeGcsObject({ ...params, timeoutMs: Math.min(left - 1000, windowMs) });
     if (result.ok && result.generation) {
       if (attempt) console.info("[mitok-storage] snapshot recovered by conditional retry");
       return result;
@@ -60,7 +67,7 @@ export async function persistSnapshot(options, deadline) {
       console.info("[mitok-storage] snapshot confirmed by readback");
       return confirmed;
     }
-    if (confirmed !== null || attempt || result.ok) break;
+    if (confirmed !== null || !result.uncertain) break;
   }
   console.error("[mitok-storage] snapshot write unconfirmed");
   return failed;
