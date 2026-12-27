@@ -437,6 +437,11 @@ export function createSupabaseFamilyBridge(
       pgFetch(cfg, `mitok_family_members?group_id=eq.${encodeURIComponent(activeGroup.id)}&select=user_uid,display_name,role,weight,action,joined_at`),
       pgFetch(cfg, `mitok_family_usage?group_id=eq.${encodeURIComponent(activeGroup.id)}&cycle_key=eq.7d&pool_key=eq.all&select=*`),
     ]);
+    if (!mRes.ok || !uRes.ok) {
+      const err = (!mRes.ok ? mRes.error : uRes.error) || "同步家庭车数据失败";
+      if (cachedDash && cachedDash.key === dashKey && cachedDash.res.active && cachedDash.res.payload) return { ...cachedDash.res, cloud: { ...cachedDash.res.cloud, error: err } };
+      return { active: false, cloud: buildCloudMeta(cfg, { activeGroupId: activeGroup.id, activeGroupName: activeGroup.name, groups: groupRefs, error: err }) };
+    }
     const memberRows = (Array.isArray(mRes.data) ? mRes.data : []) as Array<{
       user_uid: string; display_name: string; role: "owner" | "member"; weight: number; action: FamilyMemberAction; joined_at: string;
     }>;
@@ -539,23 +544,14 @@ export function createSupabaseFamilyBridge(
       };
       const bSig = JSON.stringify(budgetBase);
       if (bSig !== lastBudgetSig || nowMs - lastBudgetWriteAt > 15 * 60_000 || !fs.existsSync(budgetPath)) {
-        try {
-          writeJsonAtomic(budgetPath, { ...budgetBase, updatedAt: new Date(nowMs).toISOString() });
-          lastBudgetSig = bSig; lastBudgetWriteAt = nowMs;
-        } catch { /* ignore */ }
+        try { writeJsonAtomic(budgetPath, { ...budgetBase, updatedAt: new Date(nowMs).toISOString() }); lastBudgetSig = bSig; lastBudgetWriteAt = nowMs; } catch { /* ignore */ }
       }
     }
-
-    const cloud = buildCloudMeta(cfg, {
-      activeGroupId: activeGroup.id, activeGroupName: activeGroup.name, inviteCode: activeGroup.invite_code,
-      seatCount: activeGroup.seat_count, isGroupOwner: isOwner, groups: groupRefs,
-    });
+    const cloud = buildCloudMeta(cfg, { activeGroupId: activeGroup.id, activeGroupName: activeGroup.name, inviteCode: activeGroup.invite_code, seatCount: activeGroup.seat_count, isGroupOwner: isOwner, groups: groupRefs });
     let latestUsageMs = 0;
     for (const u of usageByUid.values()) if (u.lastSeenMs > latestUsageMs) latestUsageMs = u.lastSeenMs;
     const poolSyncedAt = latestUsageMs > 0 ? new Date(latestUsageMs).toISOString() : "";
-    const estimatedPoolCapUsd = officialPoolUsedPct !== null && officialPoolUsedPct >= 5 && reportedTotalCostUsd > 0
-      ? Math.round(reportedTotalCostUsd / (officialPoolUsedPct / 100))
-      : null;
+    const estimatedPoolCapUsd = officialPoolUsedPct !== null && officialPoolUsedPct >= 5 && reportedTotalCostUsd > 0 ? Math.round(reportedTotalCostUsd / (officialPoolUsedPct / 100)) : null;
     const payload: FamilyDashboardPayload = {
       mode: "local", configured: true, canManage: isOwner, cloud,
       config: {
@@ -593,23 +589,17 @@ export function createSupabaseFamilyBridge(
 
     if (pathname === "/api/family/cloud/config" && (req.method === "PUT" || req.method === "POST")) {
       const body = await readJsonBody(req, 16 * 1024);
-      const rawUrl = String(body.url || "").trim().replace(/\/+$/, "");
-      const anonKey = String(body.anonKey || "").trim();
+      const rawUrl = String(body.url || "").trim().replace(/\/+$/, ""), anonKey = String(body.anonKey || "").trim();
       if (!rawUrl && !anonKey) {
         if (fs.existsSync(configPath)) fs.rmSync(configPath, { force: true });
         clearCloudBudgetSnapshot();
         replyJson(200, { ok: true, cloud: buildCloudMeta(null) });
         return true;
       }
-      if (!isValidSupabaseUrl(rawUrl) || anonKey.length < 20) {
-        replyJson(400, { error: "请填入合法的 Supabase/BaaS 地址与 Anon Key" });
-        return true;
-      }
+      if (!isValidSupabaseUrl(rawUrl) || anonKey.length < 20) { replyJson(400, { error: "请填入合法的 Supabase/BaaS 地址与 Anon Key" }); return true; }
       const prev = loadCfg();
       const nextCfg: SupabaseFamilyLocalConfig = {
-        ...(prev && prev.url === rawUrl ? prev : {}),
-        url: rawUrl,
-        anonKey,
+        ...(prev && prev.url === rawUrl ? prev : {}), url: rawUrl, anonKey,
         authProvider: String(body.authProvider ?? prev?.authProvider ?? "").trim(),
         providerLabel: String(body.providerLabel ?? prev?.providerLabel ?? "云端账号").trim() || "云端账号",
         arenaUrl: String(body.arenaUrl ?? prev?.arenaUrl ?? "").trim(),
@@ -689,6 +679,7 @@ export function createSupabaseFamilyBridge(
     const cfg = rawCfg ? await ensureAccessToken(rawCfg) : null;
     if (!cfg || !cfg.userUid) { replyJson(401, { error: "请先登录云端账号" }); return true; }
 
+    const safeStatus = (s: number) => (s >= 100 && s <= 599 ? s : 502);
     const replyDash = async (forceSync = false) => {
       const state = await getDashboard({ forceSync });
       replyJson(200, state.payload || { ok: true, cloud: state.cloud });
@@ -699,12 +690,13 @@ export function createSupabaseFamilyBridge(
       const body = await readJsonBody(req, 4096);
       const optIn = Boolean(body.optIn), anonymous = body.anonymous !== false, alias = String(body.alias ?? "").trim().slice(0, 32);
       const updated: SupabaseFamilyLocalConfig = { ...cfg, arenaOptIn: optIn, arenaAnonymous: anonymous, arenaAlias: alias };
-      saveCfg(updated);
       if (optIn) {
         const ok = await syncArenaEntry(updated, true, "upsert");
         if (!ok) { replyJson(502, { error: `同步竞技台失败：${lastArenaError || "请确认云端配置与网络"}` }); return true; }
+        saveCfg(updated);
       } else {
-        await pgFetch(updated, `mitok_arena_entries?user_uid=eq.${encodeURIComponent(updated.userUid || "")}`, { method: "DELETE" });
+        const r = await pgFetch(updated, `mitok_arena_entries?user_uid=eq.${encodeURIComponent(updated.userUid || "")}`, { method: "DELETE" });
+        if (!r.ok) { replyJson(safeStatus(r.status), { error: r.error || "退出竞技台失败" }); return true; }
         saveCfg({ ...updated, arenaRowCreated: false });
         lastArenaSyncedAtMs = 0; lastArenaSig = "";
       }
@@ -716,7 +708,7 @@ export function createSupabaseFamilyBridge(
       const name = String(body.name || "家庭拼车").trim().slice(0, 48) || "家庭拼车";
       const ownerName = String(body.displayName || cfg.userLabel || "车主").trim().slice(0, 32);
       const r = await pgFetch(cfg, "rpc/mitok_create_family_group", { method: "POST", body: { p_name: name, p_seat_count: seatCount, p_owner_name: ownerName } });
-      if (!r.ok) { replyJson(r.status, { error: r.error || "创建失败" }); return true; }
+      if (!r.ok) { replyJson(safeStatus(r.status), { error: r.error || "创建失败" }); return true; }
       const created = r.data as { id?: string }; if (created?.id) { cfg.activeGroupId = created.id; saveCfg(cfg); }
       return replyDash(true);
     }
@@ -724,7 +716,7 @@ export function createSupabaseFamilyBridge(
       const body = await readJsonBody(req, 8192), inviteCode = String(body.inviteCode || "").trim().toUpperCase();
       if (!inviteCode) { replyJson(400, { error: "请输入 8 位邀请码" }); return true; }
       const r = await pgFetch(cfg, "rpc/mitok_join_family_group", { method: "POST", body: { p_invite_code: inviteCode, p_display_name: String(body.displayName || cfg.userLabel || "成员").trim().slice(0, 32) } });
-      if (!r.ok) { replyJson(r.status, { error: r.error || "加入失败" }); return true; }
+      if (!r.ok) { replyJson(safeStatus(r.status), { error: r.error || "加入失败" }); return true; }
       const joined = r.data as { id?: string }; if (joined?.id) { cfg.activeGroupId = joined.id; saveCfg(cfg); }
       return replyDash(true);
     }
@@ -747,27 +739,27 @@ export function createSupabaseFamilyBridge(
         method: "POST", prefer: "resolution=merge-duplicates,return=minimal",
         body: { group_id: cfg.activeGroupId, user_uid: cfg.userUid, device_id: "manual-cal", cycle_key: "7d", pool_key: "all", cost_usd: 0, today_cost_usd: 0, total_tokens: 0, call_count: 0, cache_hit_rate: 0, high_context_calls: 0, official_remaining_pct: Math.round(pct * 10) / 10, official_reset_time: null, synced_at: new Date().toISOString() },
       });
-      if (!r.ok) { replyJson(r.status, { error: r.error || "上报余量失败" }); return true; }
+      if (!r.ok) { replyJson(safeStatus(r.status), { error: r.error || "上报余量失败" }); return true; }
       return replyDash(false);
     }
     if (pathname === "/api/family/cloud/rotate-invite" && req.method === "POST") {
       if (!cfg.activeGroupId) { replyJson(400, { error: "未选中家庭组" }); return true; }
       const r = await pgFetch(cfg, "rpc/mitok_rotate_invite_code", { method: "POST", body: { p_group_id: cfg.activeGroupId } });
-      if (!r.ok) { replyJson(r.status, { error: r.error || "重置失败" }); return true; }
+      if (!r.ok) { replyJson(safeStatus(r.status), { error: r.error || "重置失败" }); return true; }
       return replyDash();
     }
     if (pathname === "/api/family/cloud/seats" && req.method === "POST") {
       if (!cfg.activeGroupId) { replyJson(400, { error: "未选中家庭组" }); return true; }
       const seatCount = Math.max(2, Math.min(32, Math.round(Number((await readJsonBody(req, 4096)).seatCount) || 5)));
       const r = await pgFetch(cfg, `mitok_family_groups?id=eq.${encodeURIComponent(cfg.activeGroupId)}`, { method: "PATCH", prefer: "return=minimal", body: { seat_count: seatCount, updated_at: new Date().toISOString() } });
-      if (!r.ok) { replyJson(r.status, { error: r.error || "更新人数失败" }); return true; }
+      if (!r.ok) { replyJson(safeStatus(r.status), { error: r.error || "更新人数失败" }); return true; }
       return replyDash();
     }
     if (pathname === "/api/family/cloud/leave" && req.method === "POST") {
       if (!cfg.activeGroupId) { replyJson(400, { error: "未选中家庭组" }); return true; }
       const del = Boolean((await readJsonBody(req, 4096)).deleteGroup);
       const r = await pgFetch(cfg, del ? `mitok_family_groups?id=eq.${encodeURIComponent(cfg.activeGroupId)}` : `mitok_family_members?group_id=eq.${encodeURIComponent(cfg.activeGroupId)}&user_uid=eq.${encodeURIComponent(cfg.userUid)}`, { method: "DELETE" });
-      if (!r.ok) { replyJson(r.status, { error: r.error || "操作失败" }); return true; }
+      if (!r.ok) { replyJson(safeStatus(r.status), { error: r.error || "操作失败" }); return true; }
       cfg.activeGroupId = undefined; saveCfg(cfg); clearCloudBudgetSnapshot();
       lastSyncedAtMs = 0; lastUsageSig = ""; lastBudgetSig = ""; lastEmptyGroupsAt = 0; return replyDash();
     }
@@ -779,7 +771,7 @@ export function createSupabaseFamilyBridge(
       if (body.weight !== undefined && Number(body.weight) > 0) patch.weight = Math.round(Number(body.weight) * 100) / 100;
       if (Object.keys(patch).length === 0) { replyJson(400, { error: "无有效更新字段" }); return true; }
       const r = await pgFetch(cfg, `mitok_family_members?group_id=eq.${encodeURIComponent(cfg.activeGroupId)}&user_uid=eq.${encodeURIComponent(decodeURIComponent(mAct[1]))}`, { method: "PATCH", prefer: "return=minimal", body: patch });
-      if (!r.ok) { replyJson(r.status, { error: r.error || "更新失败" }); return true; }
+      if (!r.ok) { replyJson(safeStatus(r.status), { error: r.error || "更新失败" }); return true; }
       return replyDash();
     }
     replyJson(404, { error: "Cloud family endpoint not found" }); return true;

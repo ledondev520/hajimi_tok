@@ -7,7 +7,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createResetStore, fetchAndCacheRemoteSharedResets } from "../server/resetStore";
 import { createTelemetryService } from "../server/aggregator";
 import type { ConversationDetail } from "../src/types/telemetry";
@@ -548,15 +548,21 @@ describe("Layer 2: Supabase crowd-sourced reset sync", () => {
       isolated: true, resetsPath, sharedResetsPath: sharedPath, calibrationsPath: calPath, liveQuotaPath: livePath,
       scanner: { scan: () => ({ conversations: [conv], health, version: 1 }) },
     });
-    const summary = svc.getSummary({ cycle: "7d", model: "pool:gemini", nowMs });
-    expect(summary.quotaWindow?.windowStart).toBe(officialStart);
-    expect(summary.liveQuota?.["pool:gemini"]?.remainingPct).toBe(56);
-    const updatedCal = svc.getCalibrations?.()[`pool:gemini:${officialStart}`];
-    expect(updatedCal?.remainingPct).toBe(56);
-    expect(updatedCal?.externalCostUsd).toBe(495);
-    const savedResets = JSON.parse(fs.readFileSync(resetsPath, "utf8")) as Array<{ id: string }>;
-    expect(savedResets.some((r) => r.id === `auto-live:gemini:${officialStart}`)).toBe(true);
-    expect(svc.getResets?.().some((r) => r.id === "crowd:gemini:2026-12-20T23:00:06Z")).toBe(false);
+    vi.useFakeTimers();
+    vi.setSystemTime(nowMs);
+    try {
+      const summary = svc.getSummary({ cycle: "7d", model: "pool:gemini", nowMs });
+      expect(summary.quotaWindow?.windowStart).toBe(officialStart);
+      expect(summary.liveQuota?.["pool:gemini"]?.remainingPct).toBe(56);
+      const updatedCal = svc.getCalibrations?.()[`pool:gemini:${officialStart}`];
+      expect(updatedCal?.remainingPct).toBe(56);
+      expect(updatedCal?.externalCostUsd).toBe(495);
+      const savedResets = JSON.parse(fs.readFileSync(resetsPath, "utf8")) as Array<{ id: string }>;
+      expect(savedResets.some((r) => r.id === `auto-live:gemini:${officialStart}`)).toBe(true);
+      expect(svc.getResets?.().some((r) => r.id === "crowd:gemini:2026-12-20T23:00:06Z")).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("filterContradictedSharedResets keeps fresh post-sample shared resets, local resets, and idle 100% pools", () => {

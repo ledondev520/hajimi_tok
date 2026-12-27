@@ -368,8 +368,13 @@ export const DailyUsageCard = memo(function DailyUsageCard({
   const plotH = CHART_HEIGHT - PAD_TOP - PAD_BOTTOM;
   const baseLineY = PAD_TOP + plotH;
   const slotW = days.length > 0 ? plotW / days.length : plotW;
-  const barW = Math.min(44, Math.max(18, Math.floor(slotW * 0.44)));
-  const backdropW = Math.min(slotW - 6, barW + 22);
+  const maxBarW = Math.max(4, Math.floor(slotW - 3));
+  const barW = Math.min(44, maxBarW, Math.max(Math.min(18, maxBarW), Math.floor(slotW * 0.48)));
+  const barRadius = Math.min(5, Math.max(1.5, Math.floor(barW / 3)));
+  const backdropW = Math.max(barW + 2, Math.min(slotW - 2, barW + 22));
+  const xTickStep = slotW >= 38 ? 1 : Math.max(1, Math.ceil(42 / Math.max(1, slotW)));
+  const shouldShowXTick = (i: number): boolean =>
+    xTickStep === 1 || i === days.length - 1 || (i % xTickStep === 0 && (days.length - 1 - i) * slotW >= 34);
 
   const toSlotCenterX = (i: number): number => PAD_LEFT + slotW * (i + 0.5);
   const toBarHeight = (val: number): number => Math.max(0, (val / niceMax) * plotH);
@@ -482,7 +487,7 @@ export const DailyUsageCard = memo(function DailyUsageCard({
                   const topY = baseLineY - totalH;
                   return (
                     <clipPath key={`clip-${col.day.bucketKey}`} id={`${clipPrefix}-bar-${idx}`}>
-                      <path d={buildTopRoundedRectPath(barX, topY, barW, totalH, 5)} />
+                      <path d={buildTopRoundedRectPath(barX, topY, barW, totalH, barRadius)} />
                     </clipPath>
                   );
                 })}
@@ -596,24 +601,26 @@ export const DailyUsageCard = memo(function DailyUsageCard({
                       </text>
                     )}
 
-                    {/* 底部日期刻度 */}
-                    <text
-                      x={cx}
-                      y={CHART_HEIGHT - 5}
-                      textAnchor="middle"
-                      fill={
-                        isSelected
-                          ? "var(--theme-accent-ink)"
-                          : col.day.isToday || isHovered
-                            ? "var(--theme-text)"
-                            : "var(--theme-chart-axis)"
-                      }
-                      className={`font-mono text-[10px] ${
-                        col.day.isToday || isHovered || isSelected ? "font-semibold" : ""
-                      }`}
-                    >
-                      {col.day.isToday ? "今日" : col.day.label}
-                    </text>
+                    {/* 底部日期刻度（多活跃日时自动间隔抽稀防重叠，7 天视图全显不变） */}
+                    {shouldShowXTick(idx) && (
+                      <text
+                        x={cx}
+                        y={CHART_HEIGHT - 5}
+                        textAnchor="middle"
+                        fill={
+                          isSelected
+                            ? "var(--theme-accent-ink)"
+                            : col.day.isToday || isHovered
+                              ? "var(--theme-text)"
+                              : "var(--theme-chart-axis)"
+                        }
+                        className={`font-mono text-[10px] ${
+                          col.day.isToday || isHovered || isSelected ? "font-semibold" : ""
+                        }`}
+                      >
+                        {col.day.isToday ? "今日" : col.day.label}
+                      </text>
+                    )}
 
                     {/* 全列透明交互热区（支持桌面悬停与移动端触摸点选查看/反筛当日会话） */}
                     <rect

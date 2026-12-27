@@ -1,20 +1,25 @@
 /**
- * Input: node:path、node:url、vitest、react-dom/server、@/lib/calibrationDraft、@/lib/quotaForecast、@/components/{ResetCountdownBadge,KpiWeeklyQuotaBar,ResetCalendarList}、@/components/ui/tooltip 与 deploy/remote-board/snapshotOps.mjs。
- * Output: 验证周校准双框原子草稿合并防互踩、极简单行配额底栏（无多余状态徽章）、60s 顶栏倒计时、远程只读重置日历隐藏删除按钮，以及远程筛选指标重算与 overlayLiveCalibrations 跨账号隔离与 externalCostUsd 保留。
+ * Input: node:fs、node:os、node:path、node:url、vitest、react-dom/server、@/lib/calibrationDraft、@/lib/quotaForecast、@/components/{ResetCountdownBadge,KpiWeeklyQuotaBar,ResetCalendarList,DailyUsageCard,CacheHitRateCard}、@/components/ui/tooltip、deploy/remote-board/snapshotOps.mjs 与 server/supabaseFamily.ts。
+ * Output: 验证周校准防互踩、极简单行配额底栏、60s 顶栏倒计时、远程只读重置日历隐藏删除按钮、远程筛选指标重算与跨账号校准隔离、云端家庭车瞬断保预算与 502 规范返回，以及多活跃日图表自适应柱宽与刻度抽稀。
  * Pos: 边界修复与克制减法专项回归测试套件（tests/stitchUxUpgrades.test.tsx）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import type { QuotaCycleInfo, QuotaResetEvent } from "@/types/telemetry";
+import type { QuotaCycleInfo, QuotaResetEvent, UsageTimeBucket } from "@/types/telemetry";
 import { mergeCalibrationDraftPatch } from "@/lib/calibrationDraft";
 import { computeQuotaBurnForecast } from "@/lib/quotaForecast";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { CacheHitRateCard } from "@/components/CacheHitRateCard";
+import { DailyUsageCard } from "@/components/DailyUsageCard";
 import { KpiWeeklyQuotaBar } from "@/components/KpiWeeklyQuotaBar";
 import { ResetCalendarList } from "@/components/ResetCalendarList";
 import { ResetCountdownBadge } from "@/components/ResetCountdownBadge";
+import { createSupabaseFamilyBridge } from "../server/supabaseFamily";
 
 describe("Calibration draft atomic merge, restrained UI, and remote accuracy regressions", () => {
   it("merges remainingPct and externalCostUsd atomically without clobbering prior pending edits", () => {
@@ -280,5 +285,123 @@ describe("Calibration draft atomic merge, restrained UI, and remote accuracy reg
     expect(overlaid[calKey]?.remainingPct).toBe(55);
     expect(overlaid[calKey]?.calibratedCostUsd).toBe(120);
     expect(overlaid[calKey]?.externalCostUsd).toBe(42.5);
+
+    // 多账号下对 Pi 源或缺失独立视图的未知源绝不回退主账号 all|7d 校准
+    expect(overlayLiveCalibrations({}, snap, peerState, "pi:google-ai-ultra")).toEqual({});
+    expect(overlayLiveCalibrations({}, snap, peerState, "peer:laptop:unknown")).toEqual({});
+  });
+
+  it("preserves prior family budget on transient Supabase errors and returns 502 instead of status 0 on network failures", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mitok-supa-err-"));
+    try {
+      const cfgPath = path.join(tmpDir, "supabase-family.json");
+      const budgetPath = path.join(tmpDir, "family-budget.json");
+      fs.writeFileSync(cfgPath, JSON.stringify({
+        url: "https://demo.supabase.co",
+        anonKey: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.demo-anon-key",
+        accessToken: "valid-token",
+        expiresAtMs: Date.now() + 3600_000,
+        userUid: "u1",
+        userLabel: "Alice",
+        activeGroupId: "g1",
+      }));
+      fs.writeFileSync(budgetPath, JSON.stringify({ usedCostUsd: 88.5, status: "warn" }));
+
+      let failUsage = false;
+      const sync = createSupabaseFamilyBridge(
+        {
+          getSources: () => [],
+          getSummary: () => ({
+            totals: { estimatedCostUsd: 10, todayEstimatedCostUsd: 2, totalTokens: 1000, callCount: 1, cacheHitRate: 0.9 },
+            conversations: [],
+            byModel: [],
+          }) as never,
+          getConversationDetail: () => null,
+        } as never,
+        {
+          configDir: tmpDir,
+          fetchImpl: async (input: string | URL | Request) => {
+            const url = String(input);
+            if (url.includes("mitok_family_groups")) {
+              return new Response(JSON.stringify([{ id: "g1", name: "车队", invite_code: "ABCD1234", seat_count: 2, owner_uid: "u1", owner_label: "Alice" }]), { status: 200 });
+            }
+            if (url.includes("rpc/mitok_create_family_group")) {
+              throw new Error("network down");
+            }
+            if (url.includes("mitok_family_usage")) {
+              if (failUsage) throw new Error("timeout");
+              return new Response(JSON.stringify([{ user_uid: "u1", device_id: "d1", cost_usd: 50, today_cost_usd: 5, total_tokens: 10000, call_count: 5, cache_hit_rate: 0.9, high_context_calls: 0, official_remaining_pct: 60, official_reset_time: null, synced_at: new Date().toISOString() }]), { status: 200 });
+            }
+            if (url.includes("mitok_family_members")) {
+              return new Response(JSON.stringify([{ user_uid: "u1", display_name: "Alice", role: "owner", weight: 1, action: "normal", joined_at: new Date().toISOString() }]), { status: 200 });
+            }
+            return new Response("{}", { status: 200 });
+          },
+        }
+      );
+
+      const okDash = await sync.getDashboard({ forceSync: true });
+      expect(okDash.active).toBe(true);
+      expect(okDash.payload?.members[0]?.costUsd).toBe(50);
+
+      // 瞬断时不得清零成员用量或覆盖本地预算文件
+      failUsage = true;
+      const errDash = await sync.getDashboard({ forceSync: true });
+      expect(errDash.payload?.members[0]?.costUsd).toBe(50);
+      expect(errDash.cloud.error).toContain("timeout");
+      const savedBudget = JSON.parse(fs.readFileSync(budgetPath, "utf8")) as { usedCostUsd: number };
+      expect(savedBudget.usedCostUsd).toBe(50);
+
+      // 网络失败（status=0）必须规范返回 502，不得传 0 导致 HTTP 崩溃
+      let repliedStatus = -1;
+      await sync.handleCloudHttpRoute(
+        { method: "POST" } as never,
+        new URL("http://127.0.0.1:4318/api/family/cloud/groups"),
+        async () => ({ name: "新组", seatCount: 3 }),
+        (code: number) => { repliedStatus = code; }
+      );
+      expect(repliedStatus).toBe(502);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("thins crowded X-axis date ticks and shrinks bars below 18px on 20-day charts without altering 7-day charts", () => {
+    const makeDays = (count: number): UsageTimeBucket[] =>
+      Array.from({ length: count }, (_, i) => {
+        const day = String(i + 1).padStart(2, "0");
+        return {
+          bucketKey: `2026-12-${day}`,
+          label: `12-${day}`,
+          callCount: 10,
+          inputTokens: 1_000_000,
+          cacheReadTokens: 9_000_000,
+          outputTokens: 200_000,
+          thinkingTokens: 50_000,
+          totalTokens: 10_200_000,
+          estimatedCostUsd: 5,
+          models: [{
+            modelName: "Gemini Neon", modelId: "gemini-4-neon", callCount: 10,
+            inputTokens: 1_000_000, cacheReadTokens: 9_000_000, outputTokens: 200_000, totalTokens: 10_200_000, estimatedCostUsd: 5,
+          }],
+        };
+      });
+
+    const html7 = renderToStaticMarkup(
+      <TooltipProvider>
+        <DailyUsageCard dailyTrend={makeDays(7)} callTimeline={[]} byModel={[]} windowKey="60" onWindowKeyChange={() => {}} granularity="7d" manualGranularity hoveredSeq={null} onHoverSeq={() => {}} onSelectConversationId={() => {}} />
+      </TooltipProvider>
+    );
+    expect((html7.match(/>12-0[1-7]</g) || []).length).toBe(7);
+
+    const html24 = renderToStaticMarkup(
+      <TooltipProvider>
+        <DailyUsageCard dailyTrend={makeDays(24)} callTimeline={[]} byModel={[]} windowKey="60" onWindowKeyChange={() => {}} granularity="7d" manualGranularity hoveredSeq={null} onHoverSeq={() => {}} onSelectConversationId={() => {}} />
+        <CacheHitRateCard dailyTrend={makeDays(24)} callTimeline={[]} byModel={[]} windowKey="60" onWindowKeyChange={() => {}} granularity="7d" manualGranularity hoveredSeq={null} onHoverSeq={() => {}} onSelectConversationId={() => {}} />
+      </TooltipProvider>
+    );
+    const dailyTicks24 = (html24.match(/>12-\d{2}</g) || []).length;
+    expect(dailyTicks24).toBeGreaterThan(0);
+    expect(dailyTicks24).toBeLessThan(30); // 两张图合计远少于 48 个拥挤日期刻度
   });
 });

@@ -489,22 +489,28 @@ export const CacheHitRateCard = memo(function CacheHitRateCard({
                   stroke="var(--theme-border-strong)"
                 />
               )}
-              {days.map((d, idx) => {
-                const x = toX(idx);
-                const isHovered = hoveredDayIdx === idx;
-                return (
-                  <text
-                    key={d.bucketKey}
-                    x={x}
-                    y={CHART_HEIGHT - 4}
-                    textAnchor="middle"
-                    fill={d.isToday || isHovered ? "var(--theme-text)" : "var(--theme-chart-axis)"}
-                    className={`font-mono text-[10px] ${d.isToday || isHovered ? "font-semibold" : ""}`}
-                  >
-                    {d.isToday ? "今日" : d.label}
-                  </text>
-                );
-              })}
+              {(() => {
+                const stepPx = days.length > 1 ? plotW / (days.length - 1) : plotW;
+                const xTickStep = stepPx >= 38 ? 1 : Math.max(1, Math.ceil(42 / Math.max(1, stepPx)));
+                return days.map((d, idx) => {
+                  const show = xTickStep === 1 || idx === days.length - 1 || (idx % xTickStep === 0 && (days.length - 1 - idx) * stepPx >= 34);
+                  if (!show) return null;
+                  const x = toX(idx);
+                  const isHovered = hoveredDayIdx === idx;
+                  return (
+                    <text
+                      key={d.bucketKey}
+                      x={x}
+                      y={CHART_HEIGHT - 4}
+                      textAnchor="middle"
+                      fill={d.isToday || isHovered ? "var(--theme-text)" : "var(--theme-chart-axis)"}
+                      className={`font-mono text-[10px] ${d.isToday || isHovered ? "font-semibold" : ""}`}
+                    >
+                      {d.isToday ? "今日" : d.label}
+                    </text>
+                  );
+                });
+              })()}
 
               {/* 整体日缓存率平滑渐变面积 + 虚线 */}
               {overallArea && <path d={overallArea} fill="url(#cache-rate-overall-grad)" />}

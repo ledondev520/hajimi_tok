@@ -596,7 +596,9 @@ const server = http.createServer(async (req, res) => {
     if (pathname === "/api/resets") {
       const snap = await getSnapshot(false);
       if (req.method === "GET") {
-        sendJson(res, 200, snap?.resets?.[sourceParam] || snap?.resets?.all || { resets: [] }, req);
+        const allowFallbackAll = sourceParam === "all" || (Array.isArray(snap?.sources) && snap.sources.length <= 1 && snap.sources[0]?.id === sourceParam);
+        const payload = snap?.resets?.[sourceParam] || (allowFallbackAll ? snap?.resets?.all : null) || { resets: [] };
+        sendJson(res, 200, payload, req);
         return;
       }
       sendJson(res, 403, { error: "远程看板为只读镜像，请在本机修改重置记录" }, req);
@@ -610,7 +612,8 @@ const server = http.createServer(async (req, res) => {
 
     if (pathname === "/api/calibrations") {
       const [snap, peerState] = await Promise.all([getSnapshot(false), peerStore.get(false, true)]);
-      const rawEntries = (snap?.calibrations?.[sourceParam] || snap?.calibrations?.all || {}).calibrations || {};
+      const allowFallbackAll = sourceParam === "all" || (Array.isArray(snap?.sources) && snap.sources.length <= 1 && snap.sources[0]?.id === sourceParam);
+      const rawEntries = (snap?.calibrations?.[sourceParam] || (allowFallbackAll ? snap?.calibrations?.all : null) || {}).calibrations || {};
       const curEntries = overlayLiveCalibrations(rawEntries, snap, peerState, sourceParam);
       if (req.method === "GET") {
         sendJson(res, 200, { calibrations: curEntries, initialized: true, readOnly: true }, req);

@@ -698,7 +698,7 @@ export function sendCompressedHtml(res, status, html, extraHeaders = {}, req = n
 /** 将当前 7d 实时官方 liveQuota 叠加到远程只读校准表（按账号源严格隔离副机采样并保留既有 externalCostUsd，防止跨账号串扰与另端补录丢失） */
 export function overlayLiveCalibrations(baseEntries, snap, peerState, sourceParam = "all") {
   const out = { ...(baseEntries && typeof baseEntries === "object" ? baseEntries : {}) };
-  if (!snap?.summaries || isClaudeSourceId(sourceParam)) return out;
+  if (!snap?.summaries || isClaudeSourceId(sourceParam) || sourceParam.startsWith("pi:") || sourceParam.includes(":pi:")) return out;
   const sources = Array.isArray(snap.sources) ? snap.sources : [];
   const allowAllSource = sourceParam !== "all" || sources.length <= 1;
   if (!allowAllSource) return out;
@@ -706,7 +706,9 @@ export function overlayLiveCalibrations(baseEntries, snap, peerState, sourcePara
   const effectiveSource = sourceParam !== "all" ? sourceParam : (sources.length === 1 ? sources[0]?.id || "" : "");
   const peers = peerState?.peers && typeof peerState.peers === "object" ? Object.values(peerState.peers) : [];
   for (const poolKey of ["pool:gemini", "pool:claude"]) {
-    const viewKey = resolveSummaryViewKey(snap.summaries, sourceParam, "7d", poolKey);
+    const viewKey = sourceParam !== "all" && sources.length > 1
+      ? (snap.summaries[`${sourceParam}|7d|${poolKey}`] ? `${sourceParam}|7d|${poolKey}` : snap.summaries[`${sourceParam}|7d|`] ? `${sourceParam}|7d|` : null)
+      : resolveSummaryViewKey(snap.summaries, sourceParam, "7d", poolKey);
     const view = viewKey ? snap.summaries[viewKey] : null;
     const qw = view?.quotaWindow;
     if (!qw || qw.mode !== "7d" || qw.isIdleReset || !qw.windowStart) continue;

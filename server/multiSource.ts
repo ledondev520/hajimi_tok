@@ -415,11 +415,10 @@ function buildMultiSourceProvider(
     scanner: mergedScanner,
   });
 
-  const resolveMutableEntry = (sourceId?: string): SourceEntry => {
+  const resolveMutableEntry = (sourceId?: string): SourceEntry | null => {
     const trimmed = sourceId?.trim();
     if (trimmed && trimmed !== "all") {
-      const hit = entryById.get(trimmed);
-      if (hit) return hit;
+      return entryById.get(trimmed) ?? null;
     }
     // 无参重置/校准绝不落到 Pi 源：优先 native，其次最新切号原生账号，再其次首个非 Pi 源
     const nativeHit = entryById.get("native");
@@ -432,6 +431,11 @@ function buildMultiSourceProvider(
       if (activeNative) return activeNative;
     }
     return entries.find((e) => e.meta.kind !== "pi") ?? entries[0];
+  };
+  const requireMutableEntry = (sourceId?: string): SourceEntry => {
+    const hit = resolveMutableEntry(sourceId);
+    if (!hit) throw new Error(`未找到数据源：${sourceId?.trim() || "unknown"}`);
+    return hit;
   };
 
   // 多源组合响应缓存：数据版本、重置/校准代际与 live-quota 文件指纹均未变时直接复用同一对象引用（让 HTTP 层 ETag/gzip 零序列化命中）
@@ -699,11 +703,11 @@ function buildMultiSourceProvider(
     },
 
     getResets(source?: string) {
-      return resolveMutableEntry(source).provider.getResets?.() ?? [];
+      return resolveMutableEntry(source)?.provider.getResets?.() ?? [];
     },
 
     addReset(input, source?: string) {
-      const target = resolveMutableEntry(source).provider;
+      const target = requireMutableEntry(source).provider;
       if (!target.addReset) throw new Error("当前数据源未启用重置记录存储");
       const res = target.addReset(input);
       invalidateMultiCache();
@@ -711,7 +715,7 @@ function buildMultiSourceProvider(
     },
 
     deleteReset(id: string, source?: string) {
-      const target = resolveMutableEntry(source).provider;
+      const target = requireMutableEntry(source).provider;
       if (!target.deleteReset) throw new Error("当前数据源未启用重置记录存储");
       const res = target.deleteReset(id);
       invalidateMultiCache();
@@ -719,21 +723,21 @@ function buildMultiSourceProvider(
     },
 
     getCalibrations(source?: string) {
-      return resolveMutableEntry(source).provider.getCalibrations?.() ?? {};
+      return resolveMutableEntry(source)?.provider.getCalibrations?.() ?? {};
     },
 
     getCalibrationsState(source?: string) {
-      const target = resolveMutableEntry(source).provider;
-      if (target.getCalibrationsState) return target.getCalibrationsState();
+      const target = resolveMutableEntry(source)?.provider;
+      if (target?.getCalibrationsState) return target.getCalibrationsState();
       return { ok: true as const, calibrations: {}, initialized: false };
     },
 
     isCalibrationsInitialized(source?: string) {
-      return resolveMutableEntry(source).provider.isCalibrationsInitialized?.() ?? false;
+      return resolveMutableEntry(source)?.provider.isCalibrationsInitialized?.() ?? false;
     },
 
     setCalibration(key, value, opts, sourceId?: string) {
-      const target = resolveMutableEntry(sourceId).provider;
+      const target = requireMutableEntry(sourceId).provider;
       if (!target.setCalibration) throw new Error("当前数据源未启用周校准存储");
       const res = target.setCalibration(key, value, opts);
       invalidateMultiCache();
@@ -741,7 +745,7 @@ function buildMultiSourceProvider(
     },
 
     migrateCalibrationsBatch(entriesMap, sourceId?: string) {
-      const target = resolveMutableEntry(sourceId).provider;
+      const target = requireMutableEntry(sourceId).provider;
       if (!target.migrateCalibrationsBatch) throw new Error("当前数据源未启用周校准批量迁移");
       const res = target.migrateCalibrationsBatch(entriesMap);
       invalidateMultiCache();
@@ -749,7 +753,7 @@ function buildMultiSourceProvider(
     },
 
     deleteCalibration(key, deletedAt, sourceId?: string) {
-      const target = resolveMutableEntry(sourceId).provider;
+      const target = requireMutableEntry(sourceId).provider;
       if (!target.deleteCalibration) throw new Error("当前数据源未启用周校准存储");
       const res = target.deleteCalibration(key, deletedAt);
       invalidateMultiCache();
