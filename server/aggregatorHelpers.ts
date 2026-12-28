@@ -1,7 +1,7 @@
 /**
  * Input: node:fs、node:os、node:path、./adapter、./quotaCycle、../src/lib/cacheTtl 与 ../src/types/telemetry 类型契约。
  * Output: 导出 CachedRawTtl、RAW_TTL_CACHE、getLiveQuotaFileSig、toLocalBucketKeys、stripSteps、projectConversationSteps、computePrevCycleComparison、applyQuotaExhaustionToLiveQuota、filterContradictedSharedResets 与 detectMidCycleRefills。
- * Pos: 服务端聚合计算辅助层，提供 TTL 缓存引用表、15 分钟日桶键缓存、轻量列表剥离、跨周期单步精确投影、紧邻上周期环比汇总、官方配额耗尽报错归零校准、被实时配额证伪的共识重置过滤及同到期中途补满检测（server/aggregatorHelpers.ts）。
+ * Pos: 服务端聚合计算辅助层，提供 TTL 缓存引用表、15 分钟日桶键缓存、轻量列表剥离、跨周期单步精确投影、紧邻上周期环比汇总、官方配额耗尽报错归零校准、被实时配额或已证实 7d 官方锚点对证伪的共识重置过滤及同到期中途补满检测（server/aggregatorHelpers.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import fs from "node:fs";
@@ -281,7 +281,7 @@ export function applyQuotaExhaustionToLiveQuota(
 const SEVEN_DAYS_MS = 7 * 86_400_000;
 const SHARED_RESET_JITTER_MS = 30 * 60_000;
 
-/** 过滤被本机未过期官方 live-quota 证伪的公共/共识重置（时间落在官方周期起点 +30m 之后且 <= 本次采样时刻） */
+/** 过滤被本机未过期官方 live-quota 或已证实 7d 官方锚点对证伪的公共/共识重置（保留 keepCycleEnd 中途重置） */
 export function filterContradictedSharedResets(
   resets: QuotaResetEvent[],
   liveQuota: Record<string, LivePoolQuotaSnapshot>,
@@ -289,23 +289,47 @@ export function filterContradictedSharedResets(
 ): QuotaResetEvent[] {
   if (resets.length === 0) return resets;
   const bounds: Partial<Record<"gemini" | "claude", { startMs: number; sampledMs: number }>> = {};
+  const spansByPool: Record<"gemini" | "claude", Array<{ start: number; end: number }>> = { gemini: [], claude: [] };
   for (const [poolKey, pool] of [["pool:gemini", "gemini"], ["pool:claude", "claude"]] as const) {
     const snap = liveQuota[poolKey];
-    if (!snap?.resetTime || !Number.isFinite(snap.remainingPct) || snap.remainingPct >= 100) continue;
-    const resetMs = Date.parse(snap.resetTime);
-    const sampledMs = Date.parse(snap.updatedAt);
-    if (!Number.isFinite(resetMs) || !Number.isFinite(sampledMs)) continue;
-    if (resetMs <= nowMs || resetMs - nowMs > SEVEN_DAYS_MS + 600_000) continue;
-    const startMs = resetMs - SEVEN_DAYS_MS;
-    if (startMs > 0 && sampledMs >= startMs) bounds[pool] = { startMs, sampledMs };
+    let liveStartMs = 0;
+    if (snap?.resetTime && Number.isFinite(snap.remainingPct) && snap.remainingPct < 100) {
+      const resetMs = Date.parse(snap.resetTime);
+      const sampledMs = Date.parse(snap.updatedAt);
+      if (Number.isFinite(resetMs) && Number.isFinite(sampledMs) && resetMs > nowMs && resetMs - nowMs <= SEVEN_DAYS_MS + 600_000) {
+        const startMs = resetMs - SEVEN_DAYS_MS;
+        if (startMs > 0) {
+          liveStartMs = startMs;
+          if (sampledMs >= startMs) bounds[pool] = { startMs, sampledMs };
+        }
+      }
+    }
+    const anchors: number[] = [];
+    for (const r of resets) {
+      if (r.source !== "local" || !r.id.startsWith("auto-live:") || r.keepCycleEnd || (r.pool !== pool && r.pool !== "all")) continue;
+      const ms = Date.parse(r.timestamp);
+      if (Number.isFinite(ms) && ms > 0) anchors.push(ms);
+    }
+    if (liveStartMs > 0) anchors.push(liveStartMs);
+    anchors.sort((a, b) => a - b);
+    const deduped: number[] = [];
+    for (const ms of anchors) {
+      if (deduped.length === 0 || ms - deduped[deduped.length - 1] > SHARED_RESET_JITTER_MS) deduped.push(ms);
+    }
+    for (let i = 1; i < deduped.length; i++) {
+      if (Math.abs((deduped[i] - deduped[i - 1]) - SEVEN_DAYS_MS) <= SHARED_RESET_JITTER_MS) {
+        spansByPool[pool].push({ start: deduped[i - 1] + SHARED_RESET_JITTER_MS, end: deduped[i] - SHARED_RESET_JITTER_MS });
+      }
+    }
   }
-  if (!bounds.gemini && !bounds.claude) return resets;
+  if (!bounds.gemini && !bounds.claude && spansByPool.gemini.length === 0 && spansByPool.claude.length === 0) return resets;
   return resets.filter((r) => {
     if (r.source !== "shared" || r.keepCycleEnd || (r.pool !== "gemini" && r.pool !== "claude")) return true;
-    const bound = bounds[r.pool];
-    if (!bound) return true;
     const tsMs = Date.parse(r.timestamp);
-    return !(Number.isFinite(tsMs) && tsMs > bound.startMs + SHARED_RESET_JITTER_MS && tsMs <= bound.sampledMs);
+    if (!Number.isFinite(tsMs)) return true;
+    const bound = bounds[r.pool];
+    if (bound && tsMs > bound.startMs + SHARED_RESET_JITTER_MS && tsMs <= bound.sampledMs) return false;
+    return !spansByPool[r.pool].some((sp) => tsMs > sp.start && tsMs < sp.end);
   });
 }
 

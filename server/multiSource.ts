@@ -13,6 +13,7 @@ import type {
   DataSourceInfo,
   ModelPriceRate,
   QuotaCycleMode,
+  QuotaCycleOption,
   TelemetryFilterOptions,
   TelemetryProvider,
 } from "../src/types/telemetry";
@@ -51,6 +52,14 @@ import { discoverDisabledLocalDataDirs, discoverLocalDataSources, type Discovere
 export interface MultiSourceServiceOptions
   extends TelemetryServiceOptions, Omit<DiscoverSourcesOptions, "t3UserdataDir"> {
   sources?: DiscoveredDataSource[]; // 可选显式数据源列表（供单测注入）
+}
+
+/** 合并主力账号周列表与全局更早非零历史周（避免重复与零值空账期） */
+function mergeAllAvailable7dCycles(lead?: QuotaCycleOption[], merged?: QuotaCycleOption[]): QuotaCycleOption[] | undefined {
+  if (!lead?.length) return merged;
+  const earliestLead = lead[lead.length - 1].startMs;
+  const earlier = (merged ?? []).filter((c) => !c.isCurrent && c.totalTokens > 0 && c.endMs <= earliestLead + 60_000);
+  return [...lead, ...earlier];
 }
 
 /** 统计当前视图下有实际消耗的各副机会话数（用于隐藏无数据的空副机徽标） */
@@ -604,9 +613,18 @@ function buildMultiSourceProvider(
         }
         activePerSourceWindowOverride = perSourceWindowOverride;
         const mergedRaw = mergedProvider.getSummary({ ...baseOpts, perSourceWindowOverride });
-        const soleNonPi = nonPiEntries.length === 1 ? perEntry.find((x) => x.entry.meta.kind !== "pi")?.sum : undefined;
+        const nonPiPerEntry = perEntry.filter((x) => x.entry.meta.kind !== "pi");
+        const soleNonPi = nonPiPerEntry.length === 1 ? nonPiPerEntry[0].sum : undefined;
+        const activeNonPi = soleNonPi
+          ? [nonPiPerEntry[0]]
+          : nonPiPerEntry.filter((x) => x.sum.totals.totalTokens > 0 || x.sum.totals.callCount > 0 || Boolean(x.sum.liveQuota && Object.keys(x.sum.liveQuota).length > 0));
+        const leadNonPi = soleNonPi ?? (activeNonPi.length === 1 ? activeNonPi[0].sum : undefined);
         const hasActivePi = perEntry.some((x) => x.entry.meta.kind === "pi" && (x.sum.totals.totalTokens > 0 || x.sum.totals.callCount > 0));
-        const baseQw = soleNonPi?.quotaWindow ?? mergedRaw.quotaWindow;
+        const baseQw = soleNonPi?.quotaWindow
+          ? soleNonPi.quotaWindow
+          : leadNonPi?.quotaWindow
+            ? { ...leadNonPi.quotaWindow, available7dCycles: mergeAllAvailable7dCycles(leadNonPi.quotaWindow.available7dCycles, mergedRaw.quotaWindow?.available7dCycles) }
+            : mergedRaw.quotaWindow;
         payload = {
           ...mergedRaw,
           ...(baseQw ? { quotaWindow: { ...baseQw, active7dTokens: sumActive7d, active5hTokens: sumActive5h } } : {}),
@@ -645,7 +663,19 @@ function buildMultiSourceProvider(
             perSourceFilter = { ...baseOpts, cycle: `window:${startMs}:${endMs}` as QuotaCycleMode };
           }
         }
-        sources = buildSourcesList(perSourceFilter);
+        const perEntry = entries.map((entry) => ({
+          entry,
+          sum: entry.provider.getSummary({ ...perSourceFilter, source: undefined, nodeLimit: 0 }),
+        }));
+        if (activeSource === "all" && nonPiEntries.length > 1 && payload.quotaWindow) {
+          const liveNonPi = perEntry.filter((x) => x.entry.meta.kind !== "pi" && x.sum.liveQuota && Object.keys(x.sum.liveQuota).length > 0);
+          if (liveNonPi.length === 1 && liveNonPi[0].sum.quotaWindow?.available7dCycles?.length) {
+            payload = { ...payload, quotaWindow: { ...payload.quotaWindow, available7dCycles: mergeAllAvailable7dCycles(liveNonPi[0].sum.quotaWindow.available7dCycles, payload.quotaWindow.available7dCycles) } };
+          }
+        }
+        sources = perEntry
+          .map(({ entry, sum }) => buildSourceInfo(entry, sum, getCachedWeeklyQuota(entry, baseOpts.nowMs), getThirdPartyQuotaForEntry(entry, baseOpts.nowMs)))
+          .sort(compareSources);
       }
       const lt = readLifetimePatch(mergedScanner.scan(false).conversations, { matchAll: true });
       const peerRefConvs = baseOpts.peer

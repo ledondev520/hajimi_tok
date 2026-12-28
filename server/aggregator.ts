@@ -132,8 +132,9 @@ export function createTelemetryService(
           const priorResets = curResets.filter((r) => Date.parse(r.timestamp) < cycleStartMs - 18 * 3_600_000);
           const win = computeQuotaCycleWindow(allDetails, poolKey, "7d", undefined, cycleStartMs - 1000, useEnvAnchors, priorResets).quotaWindow;
           if (!win.isIdleReset && win.windowStart) {
-            const ws = Date.parse(win.windowStart);
-            if (Number.isFinite(ws) && ws > 0 && ws < cycleStartMs && hasPoolStepInRange(poolKey, ws, cycleStartMs)) {
+            const ws = Date.parse(win.windowStart), we = win.windowEnd ? Date.parse(win.windowEnd) : Number.NaN;
+            const cutShort = !Number.isFinite(we) || we - cycleStartMs >= 6 * 3_600_000;
+            if (Number.isFinite(ws) && ws > 0 && ws < cycleStartMs && cutShort && hasPoolStepInRange(poolKey, ws, cycleStartMs)) {
               activePoolWindowStarts[poolName] = ws;
             }
           }

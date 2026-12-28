@@ -1,7 +1,7 @@
 /**
- * Input: vitest、node:fs、node:os、node:path、node:url、server/quotaCycle.ts、server/aggregatorHelpers.ts、server/aggregator.ts、server/resetStore.ts、server/sharedResetSync.ts、deploy/remote-board/{peerMerge,snapshotOps}.mjs 与 src/lib/format.ts。
- * Output: 验证同到期中途重置（keepCycleEnd: true）的周期切分继承、共识过滤保护、+15pp 自动补满检测与墓碑、聚合层 liveQuota/校准隔离、日历双轨继承展示、Supabase 共建 RPC 载荷及远端副机直合裁剪与校准防倒跳。
- * Pos: 同到期中途重置/补满全链路自动化回归测试（tests/midCycleRefill.test.ts）。
+ * Input: vitest、node:fs、node:os、node:path、node:url、server/quotaCycle.ts、server/aggregatorHelpers.ts、server/aggregator.ts、server/multiSource.ts、server/resetStore.ts、server/sharedResetSync.ts、deploy/remote-board/{peerMerge,snapshotOps}.mjs 与 src/lib/format.ts。
+ * Output: 验证同到期中途重置（keepCycleEnd: true）及周期准确性全链路：周期终点继承、零值历史周过滤、共识过滤保护与已证实 7d 锚点对屏蔽历史共识、+15pp 自动补满检测与墓碑、补满后自然到期防误标提前重置及旧误标自愈、聚合层 liveQuota/校准隔离、日历双轨继承展示、Supabase 共建 RPC 载荷、多源单活跃账号 all 视图对齐及远端副机直合裁剪与校准防倒跳。
+ * Pos: 同到期中途重置/补满与周期准确性全链路自动化回归测试（tests/midCycleRefill.test.ts）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import fs from "node:fs";
@@ -11,6 +11,7 @@ import { pathToFileURL } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
 import { createTelemetryService } from "../server/aggregator";
 import { detectMidCycleRefills, filterContradictedSharedResets } from "../server/aggregatorHelpers";
+import { createMultiSourceTelemetryService } from "../server/multiSource";
 import { computeQuotaCycleWindow, resolveQuotaCycleBlocks } from "../server/quotaCycle";
 import { createCalibrationStore, createResetStore } from "../server/resetStore";
 import { extractVerifiedEarlyResetReports, reportOfficialResetsToSupabase } from "../server/sharedResetSync";
@@ -456,5 +457,139 @@ describe("keepCycleEnd mid-cycle quota refill", () => {
         },
       })
     ).toEqual(["window:3:4"]);
+  });
+
+  it("suppresses contradicted non-keepCycleEnd shared resets inside proven 7d local auto-live pairs even after rollover", () => {
+    const nowMs = Date.parse("2026-12-27T01:00:00.000Z");
+    const resets: QuotaResetEvent[] = [
+      { id: "auto-live:gemini:2026-12-20T00:46:14.000Z", timestamp: "2026-12-20T00:46:14.000Z", pool: "gemini", note: "", source: "local" },
+      { id: "crowd:gemini:2026-12-20T23:00:06Z", timestamp: "2026-12-20T23:00:06.000Z", pool: "gemini", note: "", source: "shared" },
+      { id: "shared-2026-12-25-gemini", timestamp: "2026-12-25T00:00:00.000Z", pool: "gemini", note: "", source: "shared", keepCycleEnd: true },
+      { id: "crowd:gemini:2026-12-26T21:51:21Z", timestamp: "2026-12-26T21:51:21.000Z", pool: "gemini", note: "", source: "shared" },
+      { id: "auto-live:gemini:2026-12-27T00:46:14.000Z", timestamp: "2026-12-27T00:46:14.000Z", pool: "gemini", note: "", source: "local" },
+    ];
+    const filtered = filterContradictedSharedResets(
+      resets,
+      { "pool:gemini": { remainingPct: 99.5, resetTime: "2027-01-03T00:46:14.000Z", updatedAt: new Date(nowMs).toISOString() } },
+      nowMs
+    );
+    expect(filtered.map((r) => r.id)).toEqual([
+      "auto-live:gemini:2026-12-20T00:46:14.000Z",
+      "shared-2026-12-25-gemini",
+      "auto-live:gemini:2026-12-27T00:46:14.000Z",
+    ]);
+  });
+
+  it("prevents natural 7d rollover after keepCycleEnd from reporting early reset, self-heals corrupted entries, and persists anchor over foreign shared reset", () => {
+    const tmp = mkTmp("mitok-rollover-");
+    const nowMs = Date.parse("2026-12-27T01:00:00.000Z");
+    const convs = [
+      makeConv("c-1", [
+        makeStep("2026-12-21T02:00:00.000Z", 50, 200_000_000),
+        makeStep("2026-12-25T00:30:00.000Z", 120, 450_000_000),
+        makeStep("2026-12-27T00:50:00.000Z", 2, 1_000_000),
+      ]),
+    ];
+    const health = { dataDir: tmp, exists: true, summaryDbAvailable: true, conversationDbCount: 1, transcriptCount: 0, sqliteReadMode: "wal-readonly" as const, scanDurationMs: 1, scannedAt: new Date(nowMs).toISOString(), warnings: [] };
+    const sharedPath = path.join(tmp, "shared.json");
+    fs.writeFileSync(sharedPath, JSON.stringify([
+      { id: "crowd-bad", timestamp: "2026-12-20T23:00:06.000Z", pool: "gemini", note: "共识" },
+      { id: "shared-refill", timestamp: "2026-12-25T00:00:00.000Z", pool: "gemini", note: "中途重置", keepCycleEnd: true },
+    ]));
+    const livePath = path.join(tmp, "live-quota.json");
+    fs.writeFileSync(livePath, JSON.stringify({
+      updatedAt: new Date(nowMs).toISOString(),
+      pools: { "pool:gemini": { remainingPct: 99.5, resetTime: "2027-01-03T00:46:14.000Z", updatedAt: new Date(nowMs).toISOString() } },
+    }));
+
+    // 1. 全新自然到期（未落盘 12-27 锚点）：因 7d 内有外来共识重置，须落盘自然锚点但绝不带 prevTimestamp
+    const resetsFresh = path.join(tmp, "resets-fresh.json");
+    fs.writeFileSync(resetsFresh, JSON.stringify([
+      { id: "auto-live:gemini:2026-12-20T00:46:14.000Z", timestamp: "2026-12-20T00:46:14.000Z", pool: "gemini", note: "官方重置" },
+    ]));
+    const svcFresh = createTelemetryService(tmp, undefined, {
+      isolated: true, resetsPath: resetsFresh, sharedResetsPath: sharedPath, liveQuotaPath: livePath,
+      scanner: { scan: () => ({ conversations: convs, health, version: 1 }) },
+    });
+    const sumFresh = svcFresh.getSummary({ cycle: "7d", model: "pool:gemini", nowMs });
+    expect(sumFresh.quotaWindow?.windowStart).toBe("2026-12-27T00:46:14.000Z");
+    const savedFresh = JSON.parse(fs.readFileSync(resetsFresh, "utf8")) as Array<{ id: string; note: string; prevTimestamp?: string }>;
+    const freshDec27 = savedFresh.find((r) => r.id === "auto-live:gemini:2026-12-27T00:46:14.000Z");
+    expect(freshDec27?.note).toBe("官方周周期重置（自动检测）");
+    expect(freshDec27?.prevTimestamp).toBeUndefined();
+    expect(extractVerifiedEarlyResetReports(savedFresh, nowMs)).toEqual([]);
+
+    // 2. 已落盘的旧误标条目：自动清除 prevTimestamp 并修正文案为自然周周期重置
+    const resetsCorrupt = path.join(tmp, "resets-corrupt.json");
+    fs.writeFileSync(resetsCorrupt, JSON.stringify([
+      { id: "auto-live:gemini:2026-12-20T00:46:14.000Z", timestamp: "2026-12-20T00:46:14.000Z", pool: "gemini", note: "官方重置" },
+      { id: "auto-live:gemini:2026-12-27T00:46:14.000Z", timestamp: "2026-12-27T00:46:14.000Z", pool: "gemini", note: "官方提前重置（自动检测）", prevTimestamp: "2026-12-25T00:00:00.000Z" },
+    ]));
+    const svcCorrupt = createTelemetryService(tmp, undefined, {
+      isolated: true, resetsPath: resetsCorrupt, sharedResetsPath: sharedPath, liveQuotaPath: livePath,
+      scanner: { scan: () => ({ conversations: convs, health, version: 1 }) },
+    });
+    svcCorrupt.getSummary({ cycle: "7d", model: "pool:gemini", nowMs });
+    const savedCorrupt = JSON.parse(fs.readFileSync(resetsCorrupt, "utf8")) as Array<{ id: string; note: string; prevTimestamp?: string }>;
+    const healedDec27 = savedCorrupt.find((r) => r.id === "auto-live:gemini:2026-12-27T00:46:14.000Z");
+    expect(healedDec27?.note).toBe("官方周周期重置（自动检测）");
+    expect(healedDec27?.prevTimestamp).toBeUndefined();
+    expect(extractVerifiedEarlyResetReports(savedCorrupt, nowMs)).toEqual([]);
+  });
+
+  it("aligns source=all quotaWindow to the sole active non-Pi account and merges earlier non-zero historical cycles", () => {
+    const tmp = mkTmp("mitok-ms-align-");
+    const oldDir = path.join(tmp, "old");
+    const activeDir = path.join(tmp, "active");
+    const oldState = path.join(tmp, "state-old");
+    const activeState = path.join(tmp, "state-active");
+    const sharedPath = path.join(tmp, "shared.json");
+    const seedTranscript = (root: string, convId: string, ts: string, input: number, output: number) => {
+      const logDir = path.join(root, "brain", convId, ".system_generated", "logs");
+      fs.mkdirSync(logDir, { recursive: true });
+      fs.writeFileSync(path.join(logDir, "transcript.jsonl"), [
+        JSON.stringify({ step_index: 0, type: "USER_INPUT", created_at: ts, content: "changed setting `Model Selection` from None to Gemini 4 Neon (High)." }),
+        JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", created_at: ts, input_tokens: input, cache_read_tokens: 0, output_tokens: output }),
+      ].join("\n"), "utf8");
+    };
+    seedTranscript(oldDir, "c-old", "2026-11-28T02:00:00.000Z", 50_000, 1_000);
+    seedTranscript(activeDir, "c-prev", "2026-12-21T02:00:00.000Z", 20_000, 500);
+    seedTranscript(activeDir, "c-refill", "2026-12-25T02:00:00.000Z", 40_000, 500);
+    seedTranscript(activeDir, "c-cur", "2026-12-27T01:00:00.000Z", 3_000, 200);
+    fs.mkdirSync(activeState, { recursive: true });
+    fs.mkdirSync(oldState, { recursive: true });
+    fs.writeFileSync(sharedPath, JSON.stringify([
+      { id: "s-nov26", timestamp: "2026-11-26T07:04:48.000Z", pool: "gemini", note: "旧重置" },
+      { id: "s-crowd-20", timestamp: "2026-12-20T23:00:06.000Z", pool: "gemini", note: "外来共识" },
+      { id: "s-refill", timestamp: "2026-12-25T00:00:00.000Z", pool: "gemini", note: "中途重置", keepCycleEnd: true },
+    ]));
+    fs.writeFileSync(path.join(activeState, "resets.json"), JSON.stringify([
+      { id: "auto-live:gemini:2026-12-20T00:46:14.000Z", timestamp: "2026-12-20T00:46:14.000Z", pool: "gemini", note: "官方重置" },
+      { id: "auto-live:gemini:2026-12-27T00:46:14.000Z", timestamp: "2026-12-27T00:46:14.000Z", pool: "gemini", note: "官方周周期重置（自动检测）" },
+    ]));
+    const nowMs = Date.parse("2026-12-27T02:00:00.000Z");
+    const livePath = path.join(activeState, "live-quota.json");
+    fs.writeFileSync(livePath, JSON.stringify({
+      updatedAt: new Date(nowMs).toISOString(),
+      pools: { "pool:gemini": { remainingPct: 99, resetTime: "2027-01-03T00:46:14.000Z", updatedAt: new Date(nowMs).toISOString() } },
+    }));
+    const ms = createMultiSourceTelemetryService(undefined, undefined, {
+      homeDir: tmp,
+      t3UserdataDir: path.join(tmp, "no-t3"),
+      stateRootDir: path.join(tmp, "state-root"),
+      sharedResetsPath: sharedPath,
+      sources: [
+        { id: "native:old", label: "old", kind: "native", dataDir: oldDir, stateDir: oldState },
+        { id: "native:active", label: "active", kind: "native", dataDir: activeDir, stateDir: activeState, liveQuotaPath: livePath },
+      ],
+    });
+    const all7d = ms.getSummary({ source: "all", cycle: "7d", model: "pool:gemini", nowMs });
+    expect(all7d.quotaWindow?.windowStart).toBe("2026-12-27T00:46:14.000Z");
+    expect(all7d.quotaWindow?.windowEnd).toBe("2027-01-03T00:46:14.000Z");
+    const cycleTotals = (all7d.quotaWindow?.available7dCycles ?? []).map((c) => c.totalTokens);
+    expect(cycleTotals).toEqual([3_200, 40_500, 20_500, 51_000]);
+    expect(all7d.quotaWindow?.available7dCycles?.slice(1).every((c) => c.totalTokens > 0)).toBe(true);
+    const allHist = ms.getSummary({ source: "all", cycle: "all", model: "pool:gemini", nowMs });
+    expect((allHist.quotaWindow?.available7dCycles ?? []).map((c) => c.totalTokens)).toEqual([3_200, 40_500, 20_500, 51_000]);
   });
 });

@@ -33,5 +33,5 @@
 - `arenaFreshness.test.ts`｜竞技台 `本周 7d` / `今日` 榜单过期快照清零（含缓存率/TPS 排序防抢榜、历史累计保留、7d 精确边界）、`Gemini 4 X` / `Gemini X` / `group/auto-` 模型规范名合并与 `schema.sql` 多机周汇总 7 天窗口回归单测
 - `externalCalibration.test.tsx`｜另端消耗美元（`externalCostUsd`）周满额反算（含本机为 0 纯美元模式）、服务端校验与 `source: "auto"` 采样保值、实时配额叠加与 `KpiWeeklyQuotaBar` 输入/展示回归单测
 - `nativeMultiAccount.test.ts`｜原生 Antigravity 单目录多账号自动分账集成测试（单号零变化、CLI 日志增量与 >120 份二分回填、`app_storage.json` 仲裁、跨会话与中途换号按步切片合并及耗尽事件隔离、`legacyStateOwnerEmail` 锁定与 `live-quota.json` 归档镜像、5s 热重绑、Hook 探针、`native:<hash>` 官方配额刷新、`peer-push` 脱敏拆源与 T3+原生混合归并）
-- `midCycleRefill.test.ts`｜同到期中途重置（`keepCycleEnd`）全链路回归测试（周期终点继承、防 `filterContradictedSharedResets` 误删、`+15pp` 自动补满检测与墓碑尊重、新校准隔离、重置日历继承单条即将到期标记、Supabase `p_keep_cycle_end` 上报/解析及远端 `peerMerge` 窗口裁剪 / `overlayLiveCalibrations` 防倒跳覆盖）
+- `midCycleRefill.test.ts`｜同到期中途重置（`keepCycleEnd`）与周期准确性回归测试（周期终点继承、零值历史周过滤与自动校准跳升拒覆盖、防 `filterContradictedSharedResets` 误删与已证实 7d 锚点对屏蔽历史共识、`+15pp` 自动补满检测与墓碑尊重、补满后自然到期防误标提前重置及旧误标自愈、新校准隔离、重置日历继承单条即将到期标记、Supabase `p_keep_cycle_end` 上报/解析、多源单活跃账号 `all` 视图窗口对齐与历史周合并及远端 `peerMerge` 窗口裁剪 / `overlayLiveCalibrations` 防倒跳覆盖）
 - `stitchUxUpgrades.test.tsx`｜周校准防互踩、极简单行配额底栏、60s 顶栏倒计时、远程只读重置日历隐藏删除按钮、远程筛选重算与跨账号校准隔离、云端家庭车瞬断保预算与 502 返回及多活跃日图表防重叠回归测试

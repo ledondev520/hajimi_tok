@@ -317,6 +317,10 @@ export function createResetStore(
         if (!Number.isFinite(resetMs) || resetMs <= nowMs || resetMs - nowMs > SEVEN_DAYS_MS + 600_000) continue;
         const cycleStartMs = resetMs - SEVEN_DAYS_MS;
         if (cycleStartMs <= 0 || cycleStartMs > nowMs + 60_000) continue;
+        const matchesNaturalLocalCycle = localRaw.some(
+          (r) => !r.dismissed && !r.keepCycleEnd && (r.pool === pool || r.pool === "all") &&
+            Math.abs(Date.parse(r.timestamp) + SEVEN_DAYS_MS - cycleStartMs) <= AUTO_RESET_JITTER_MS
+        );
 
         const computedActiveStartMs = activePoolWindowStarts?.[pool] ?? 0;
         const verifiedPrevMs =
@@ -326,19 +330,25 @@ export function createResetStore(
         const verifiedGapMs = verifiedPrevMs > 0 ? cycleStartMs - verifiedPrevMs : 0;
         // 仅当本机旧活跃周期有真实消耗（非新增用户）且在 3h~6d18h 被提前打断（非自然 7d 到期）时，标记 prevTimestamp 供共建上报
         const verifiedPrevIso =
-          verifiedGapMs >= EARLY_RESET_MIN_GAP_MS && verifiedGapMs <= EARLY_RESET_MAX_GAP_MS
+          !matchesNaturalLocalCycle && verifiedGapMs >= EARLY_RESET_MIN_GAP_MS && verifiedGapMs <= EARLY_RESET_MAX_GAP_MS
             ? new Date(verifiedPrevMs).toISOString()
             : undefined;
 
-        // 仅对本机已有条目与墓碑做 ±30 分钟去重；若旧版本落盘的 auto-live 条目缺少 prevTimestamp 则就地补齐以便补报
+        // 仅对本机已有条目与墓碑做 ±30 分钟去重；若旧版本落盘的 auto-live 条目误标提前重置则自愈，缺 prevTimestamp 则补齐
         const nearLocalIdx = localRaw.findIndex(
           (r) => (r.pool === pool || r.pool === "all") && Math.abs(Date.parse(r.timestamp) - cycleStartMs) <= AUTO_RESET_JITTER_MS
         );
         if (nearLocalIdx !== -1) {
           const hit = localRaw[nearLocalIdx];
-          if (!hit.dismissed && hit.id.startsWith(AUTO_LIVE_ID_PREFIX) && !hit.prevTimestamp && verifiedPrevIso) {
-            localRaw[nearLocalIdx] = { ...hit, prevTimestamp: verifiedPrevIso };
-            changed = true;
+          if (!hit.dismissed && hit.id.startsWith(AUTO_LIVE_ID_PREFIX)) {
+            if (matchesNaturalLocalCycle && (hit.prevTimestamp || hit.note === "官方提前重置（自动检测）")) {
+              const { prevTimestamp: _drop, ...clean } = hit;
+              localRaw[nearLocalIdx] = { ...clean, note: "官方周周期重置（自动检测）" };
+              changed = true;
+            } else if (!matchesNaturalLocalCycle && !hit.prevTimestamp && verifiedPrevIso) {
+              localRaw[nearLocalIdx] = { ...hit, prevTimestamp: verifiedPrevIso };
+              changed = true;
+            }
           }
           continue;
         }
@@ -357,16 +367,18 @@ export function createResetStore(
           const sampledMs = Date.parse(snap.updatedAt);
           let latestActiveMs = 0;
           for (const r of merged) {
-            if (r.pool !== pool && r.pool !== "all") continue;
+            if (r.keepCycleEnd || (r.pool !== pool && r.pool !== "all")) continue;
             const t = Date.parse(r.timestamp);
             if (r.source === "shared" && Number.isFinite(sampledMs) && t > cycleStartMs + AUTO_RESET_JITTER_MS && t <= sampledMs) continue;
             if (t <= nowMs + 60_000 && t > latestActiveMs) latestActiveMs = t;
           }
           const effectiveAnchorMs = verifiedPrevMs > latestActiveMs ? verifiedPrevMs : latestActiveMs;
           if (effectiveAnchorMs > 0 && cycleStartMs <= effectiveAnchorMs + AUTO_RESET_JITTER_MS) continue;
-          const isEarly = effectiveAnchorMs > 0 && cycleStartMs < effectiveAnchorMs + SEVEN_DAYS_MS - AUTO_RESET_JITTER_MS;
-          // 已有旧重置且已自然到期超过 7 天时通常跳过冗余锚点；若跨端先触发导致本机窗口晚于官方起点 >1h 则补写对齐
-          if (effectiveAnchorMs > 0 && !isEarly && !naturalDriftPools?.has(pool)) continue;
+          const isEarly = !matchesNaturalLocalCycle && effectiveAnchorMs > 0 && cycleStartMs < effectiveAnchorMs + SEVEN_DAYS_MS - AUTO_RESET_JITTER_MS;
+          const hasForeignSharedInPrior7d = matchesNaturalLocalCycle && shared.some(
+            (s) => s.pool === pool && !s.keepCycleEnd && Date.parse(s.timestamp) > cycleStartMs - SEVEN_DAYS_MS + AUTO_RESET_JITTER_MS && Date.parse(s.timestamp) < cycleStartMs - AUTO_RESET_JITTER_MS
+          );
+          if (effectiveAnchorMs > 0 && !isEarly && !naturalDriftPools?.has(pool) && !hasForeignSharedInPrior7d) continue;
           note = isEarly ? "官方提前重置（自动检测）" : "官方周周期重置（自动检测）";
         }
         const entry: StoredLocalResetEvent = {
