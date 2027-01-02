@@ -390,6 +390,48 @@ describe("independent Claude accounts isolation & A/B separation", () => {
     expect(cost.estimatedCostUsd).toBeGreaterThan(0);
     expect(cost.cacheSavedUsd).toBeGreaterThan(0);
 
+    // Real session titles & project basename extraction: custom-title > summary > first user prompt > fallback
+    const titledDir = makeTmpDir("mitok-claude-titles-");
+    const titledProj = path.join(titledDir, "projects", "-root-pay");
+    fs.mkdirSync(titledProj, { recursive: true });
+    const usageLine = (sid: string, reqId: string, cwd = "/root/pay-service") =>
+      JSON.stringify({
+        type: "assistant",
+        sessionId: sid,
+        requestId: reqId,
+        cwd,
+        timestamp: "2026-12-13T07:55:00.000Z",
+        message: { id: `m-${reqId}`, model: "claude-opus-5-5", usage: { input_tokens: 1000, output_tokens: 200 } },
+      });
+    // s1: custom-title wins over summary and first user prompt
+    fs.writeFileSync(
+      path.join(titledProj, "s1.jsonl"),
+      [
+        JSON.stringify({ type: "user", sessionId: "s1", cwd: "/root/pay-service", message: { content: "<system-reminder>ignore</system-reminder> 修复支付回调" } }),
+        JSON.stringify({ type: "summary", sessionId: "s1", summary: "自动摘要标题" }),
+        JSON.stringify({ type: "custom-title", sessionId: "s1", customTitle: "支付回调排查" }),
+        usageLine("s1", "r1"),
+      ].join("\n") + "\n"
+    );
+    // s2: first user prompt (XML stripped) when no custom-title/summary
+    fs.writeFileSync(
+      path.join(titledProj, "s2.jsonl"),
+      [
+        JSON.stringify({ type: "user", sessionId: "s2", cwd: "/root/web-app", message: { content: [{ type: "text", text: "<command-name>/clear</command-name> 优化首页加载速度\n减少白屏" }] } }),
+        usageLine("s2", "r2", "/root/web-app"),
+      ].join("\n") + "\n"
+    );
+    const titledRes = buildClaudePeerPayload({ host: "A", projectDirs: [path.join(titledDir, "projects")], cachePath: path.join(titledDir, "c.json"), nowMs });
+    const titledConvs = titledRes.payload.accounts[0].conversations as Array<{ conversationId: string; title: string; workspaceName: string }>;
+    const byId = new Map(titledConvs.map((c) => [c.conversationId, c]));
+    expect(byId.get("claude-a:s1")?.title).toBe("支付回调排查");
+    expect(byId.get("claude-a:s1")?.workspaceName).toBe("pay-service");
+    expect(byId.get("claude-a:s2")?.title).toBe("优化首页加载速度 减少白屏");
+    expect(byId.get("claude-a:s2")?.workspaceName).toBe("web-app");
+    // Opt-in anonymizeTitles restores anonymous placeholder
+    const anonRes = buildClaudePeerPayload({ host: "A", projectDirs: [path.join(titledDir, "projects")], cachePath: path.join(titledDir, "c.json"), anonymizeTitles: true, nowMs });
+    expect(anonRes.payload.accounts[0].conversations.every((c: { title: string }) => c.title.startsWith("Claude A 会话 ("))).toBe(true);
+
     // Cache TTL helper handles empty & valid steps
     expect(computeClaudePoolCacheTtl([])).toBeUndefined();
     const card = buildClaudePoolSummaryCard({ peers: { "claude-b": first.payload } }, { qwMode: "7d", nowMs });

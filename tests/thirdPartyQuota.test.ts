@@ -181,6 +181,21 @@ describe("Third-party Google AI Ultra pool $200 cap & 429 rate-limit detection",
     });
     expect(recovered.limitReached).toBe(false);
     expect(recovered.rateLimit429Count).toBe(1);
+
+    // 明确的月度额度用尽 429（如 Google monthly allowance）在同周期内无 24h 后新成功调用时持续保持触顶
+    const monthlyHit = computeThirdPartyQuotaStatus({
+      sourceConversations: [makeCostConv("c5", NOW_MS - 10 * 24 * HOUR, 192.75)],
+      rateLimit429Events: [
+        {
+          timestamp: new Date(NOW_MS - 10 * 24 * HOUR + 5_000).toISOString(),
+          message: "429 You've reached your monthly Google AI Ultra allowance in third-party apps.",
+        },
+      ],
+      nowMs: NOW_MS,
+    });
+    expect(monthlyHit.limitReached).toBe(true);
+    expect(monthlyHit.limitReason).toBe("429");
+    expect(monthlyHit.remainingPct).toBe(0);
   });
 
   it("determines 20x ($200) vs 5x ($60) directly from official weekly full-quota projection", () => {

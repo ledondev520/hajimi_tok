@@ -460,7 +460,8 @@ export function createPiTelemetryScanner(
         if (fileEvents.length > 0) rateLimit429Events.push(...fileEvents);
         if (!detail) continue;
         transcriptCount++;
-        if (diskCache) diskEntries.set(file, { fingerprint: sig, detail, readMode: "none" });
+        // 含 429 限流报错的会话不写入磁盘快照，确保服务重启冷启动后必重扫并保留完整 429 触顶记录
+        if (diskCache && fileEvents.length === 0) diskEntries.set(file, { fingerprint: sig, detail, readMode: "none" });
         const prev = conversationsById.get(detail.conversationId);
         if (!prev || isRicherDetail(detail, prev)) conversationsById.set(detail.conversationId, detail);
       }

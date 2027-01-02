@@ -15,6 +15,7 @@ export const DEFAULT_THIRD_PARTY_WINDOW_START = "2026-12-10T00:00:00.000Z"; // �
 export const DEFAULT_THIRD_PARTY_WINDOW_END = "2027-01-09T23:59:59.999Z"; // 独立固定周期终点
 const ACTIVE_429_STICKY_MS = 24 * 3_600_000; // 429 触顶后 24 小时内保持触顶告警态（之后若有新成功调用则自动解除）
 const HTTP_429_WORD_RE = /\b429\b/;
+const MONTHLY_ALLOWANCE_429_RE = /\bmonthly\b[^.\n]*(?:\ballowance\b|\blimit\b|\bquota\b)/i;
 
 /** 解析生效的第三方池美元上限（优先显式参数，其次环境变量 MITOK_THIRD_PARTY_CAP_USD，默认 20x 200 USD） */
 export function resolveThirdPartyCapUsd(overrideCapUsd?: number): number {
@@ -220,9 +221,15 @@ export function computeThirdPartyQuotaStatus(params: {
   const usedUsd = Math.round(poolStats.costUsd * 10000) / 10000;
   const sourceUsedUsd = Math.round(sourceStats.costUsd * 10000) / 10000;
   const capReached = usedUsd >= capUsd;
+  const isMonthlyAllowance429 = Boolean(
+    latest429Event?.message &&
+      MONTHLY_ALLOWANCE_429_RE.test(latest429Event.message) &&
+      poolStats.latestSuccessMs <= latest429Ms + ACTIVE_429_STICKY_MS
+  );
   const is429Active = Boolean(
     latest429Event &&
       (latest429Ms >= poolStats.latestSuccessMs ||
+        isMonthlyAllowance429 ||
         (nowMs >= latest429Ms && nowMs - latest429Ms <= ACTIVE_429_STICKY_MS))
   );
   const limitReached = capReached || is429Active;

@@ -422,7 +422,7 @@ describe("Calibration draft atomic merge, restrained UI, and remote accuracy reg
       ];
       fs.writeFileSync(jsonlPath, `${lines.join("\n")}\n`);
 
-      // 预置旧版 version 1 坏缓存，确认升版至 v2 后自动重扫恢复完整用量
+      // 预置旧版 version 1 坏缓存，确认升版至最新缓存版本后自动重扫恢复完整用量
       const cachePath = path.join(tmpDir, "scan-cache.json");
       const st = fs.statSync(jsonlPath);
       fs.writeFileSync(cachePath, JSON.stringify({ version: 1, files: { [jsonlPath]: { sig: `${Math.trunc(st.mtimeMs)}:${st.size}`, records: [] } } }));
@@ -441,7 +441,7 @@ describe("Calibration draft atomic merge, restrained UI, and remote accuracy reg
       expect(conv?.steps.map((s) => s.outputTokens)).toEqual([2400, 4200]);
       expect(conv?.outputTokens).toBe(6600);
       const nextCache = JSON.parse(fs.readFileSync(cachePath, "utf8")) as { version: number };
-      expect(nextCache.version).toBe(2);
+      expect(nextCache.version).toBe(3);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

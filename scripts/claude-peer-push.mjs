@@ -1,6 +1,6 @@
 /**
- * Input: Node 20+ 内置模块、环境变量（MITOK_CLOUD_URL/MITOK_PUSH_TOKEN/HOST_LABEL/CLAUDE_PROJECTS_DIRS/CLAUDE_USAGE_LATEST/CLAUDE_LIMIT_STATE/CLAUDE_SCAN_CACHE/CLAUDE_PUSH_STATE/CLAUDE_MAX_DAYS）与本地 Claude Code JSONL 会话日志。
- * Output: 导出 parseResetTimeIso、normalizeClaudeModelName、calculateClaudeStepCost、scanClaudeProjectsIncremental、buildClaudePeerPayload 与 runClaudePeerPush；零第三方依赖增量扫描 ~/.claude/projects JSONL 与官方 5h/7d 限额快照，脱敏 gzip 增量推送至 MiTok Cloud Run /api/peer-ledger（按主机拆分为独立 claude:<host> 账号，不混入 Antigravity/Gemini 池）。
+ * Input: Node 20+ 内置模块、环境变量（MITOK_CLOUD_URL/MITOK_PUSH_TOKEN/HOST_LABEL/CLAUDE_PROJECTS_DIRS/CLAUDE_USAGE_LATEST/CLAUDE_LIMIT_STATE/CLAUDE_SCAN_CACHE/CLAUDE_PUSH_STATE/CLAUDE_MAX_DAYS/CLAUDE_ANONYMIZE_TITLES）与本地 Claude Code JSONL 会话日志及可选 sessions-index.json。
+ * Output: 导出 cleanClaudeTitle、parseResetTimeIso、normalizeClaudeModelName、calculateClaudeStepCost、scanClaudeProjectsIncremental、buildClaudePeerPayload 与 runClaudePeerPush；零第三方依赖增量扫描 ~/.claude/projects JSONL、提取真实会话名与项目短名并附带官方 5h/7d 限额快照，gzip 增量推送至 MiTok Cloud Run /api/peer-ledger（按主机拆分为独立 claude:<host> 账号，不混入 Antigravity/Gemini 池）。
  * Pos: 独立 Claude 订阅机器（A / B VPS）轻量化增量采集与 Cloud Run 上报脚本（scripts/claude-peer-push.mjs，兼容 Node 20+ 与 Node 22）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -118,7 +118,68 @@ function walkJsonlFiles(roots) {
   return out.sort();
 }
 
-const CLAUDE_SCAN_CACHE_VERSION = 2;
+const CLAUDE_SCAN_CACHE_VERSION = 3;
+const STRIP_XML_BLOCK_RE = /<(?:system-reminder|command-message|command-name|command-args|local-command-stdout|local-command-caveat|ide_opened_file|ide_selection|user-prompt-submit-hook|antml:[\w-]+)[^>]*>[\s\S]*?<\/(?:system-reminder|command-message|command-name|command-args|local-command-stdout|local-command-caveat|ide_opened_file|ide_selection|user-prompt-submit-hook|antml:[\w-]+)>/gi;
+const GENERIC_DIR_NAMES = new Set(["", ".", "..", "/", "root", "home", "users", "tmp", "var", "opt", "workspace", "workspaces"]);
+
+/** 清洗 Claude Code 会话标题/首句提问：剥离系统注入 XML 标签、压平换行并截断至紧凑长度 */
+export function cleanClaudeTitle(raw, maxLen = 80) {
+  if (typeof raw !== "string" || !raw) return "";
+  const cleaned = raw
+    .replace(STRIP_XML_BLOCK_RE, " ")
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned || /^caveat:\s*the messages below/i.test(cleaned) || /^warmup$/i.test(cleaned)) return "";
+  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1).trimEnd()}…` : cleaned;
+}
+
+function extractUserPromptText(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  const parts = [];
+  for (const block of content) {
+    if (typeof block === "string") parts.push(block);
+    else if (block && typeof block === "object" && block.type === "text" && typeof block.text === "string") {
+      parts.push(block.text);
+    }
+  }
+  return parts.join(" ");
+}
+
+function extractProjectBasename(cwd) {
+  if (typeof cwd !== "string" || !cwd.trim()) return "";
+  const trimmed = cwd.trim().replace(/[\\/]+$/, "");
+  if (!trimmed) return "";
+  const idx = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  const base = (idx >= 0 ? trimmed.slice(idx + 1) : trimmed).trim();
+  if (!base || GENERIC_DIR_NAMES.has(base.toLowerCase())) return "";
+  return base.slice(0, 48);
+}
+
+function readSessionsIndexMap(dirPath, cache) {
+  if (cache.has(dirPath)) return cache.get(dirPath);
+  const map = new Map();
+  const idxPath = path.join(dirPath, "sessions-index.json");
+  if (fs.existsSync(idxPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(idxPath, "utf8"));
+      const entries = Array.isArray(parsed?.entries) ? parsed.entries : Array.isArray(parsed) ? parsed : [];
+      for (const e of entries) {
+        const sid = typeof e?.sessionId === "string" ? e.sessionId.trim() : "";
+        if (!sid) continue;
+        map.set(sid, {
+          customTitle: cleanClaudeTitle(e.customTitle || e.title || ""),
+          summary: cleanClaudeTitle(e.summary || ""),
+          firstPrompt: cleanClaudeTitle(e.firstPrompt || ""),
+          projectName: extractProjectBasename(e.projectPath || e.cwd || ""),
+        });
+      }
+    } catch { /* ignore malformed sessions-index.json */ }
+  }
+  cache.set(dirPath, map);
+  return map;
+}
 
 function mergeBetterClaudeRecord(prev, next) {
   if (!prev) return next;
@@ -141,14 +202,56 @@ function parseSingleJsonlFile(filePath) {
   const parentFromPath = isSubagent ? path.basename(path.dirname(path.dirname(filePath))) : "";
   const records = [];
   const idxByDedupeKey = new Map();
+  let detectedConvId = isSubagent ? `${parentFromPath || "sub"}:${baseName}` : baseName;
+  let customTitle = "";
+  let summary = "";
+  let firstPrompt = "";
+  let agentName = "";
+  let projectName = "";
 
   for (const line of raw.split("\n")) {
-    if (!line || !line.includes('"usage"')) continue;
+    if (!line) continue;
+    const hasUsage = line.includes('"usage"');
+    const hasMeta =
+      line.includes('"custom-title"') ||
+      line.includes('"summary"') ||
+      line.includes('"agent-name"') ||
+      line.includes('"user"') ||
+      (!projectName && line.includes('"cwd"'));
+    if (!hasUsage && !hasMeta) continue;
     let obj;
     try { obj = JSON.parse(line); } catch { continue; }
-    const msg = obj?.message;
+    if (!obj || typeof obj !== "object") continue;
+
+    if (!isSubagent && typeof obj.sessionId === "string" && obj.sessionId.trim()) {
+      detectedConvId = obj.sessionId.trim();
+    } else if (isSubagent && (parentFromPath || (typeof obj.sessionId === "string" && obj.sessionId.trim()))) {
+      detectedConvId = `${parentFromPath || String(obj.sessionId).trim()}:${baseName}`;
+    }
+    if (!projectName && typeof obj.cwd === "string") {
+      projectName = extractProjectBasename(obj.cwd);
+    }
+    if (obj.type === "custom-title") {
+      const ct = cleanClaudeTitle(obj.customTitle || obj.title || "");
+      if (ct) customTitle = ct;
+    } else if (obj.type === "summary") {
+      const sm = cleanClaudeTitle(obj.summary || "");
+      if (sm) summary = sm;
+    } else if (obj.type === "agent-name") {
+      const an = cleanClaudeTitle(obj.agentName || obj.name || "", 48);
+      if (an) agentName = an;
+    } else if (!firstPrompt && obj.type === "user" && !obj.isMeta && !obj.isCompactSummary) {
+      const fp = cleanClaudeTitle(extractUserPromptText(obj.message?.content));
+      if (fp) firstPrompt = fp;
+    }
+    if (!agentName && typeof obj.agentName === "string") {
+      agentName = cleanClaudeTitle(obj.agentName, 48);
+    }
+
+    if (!hasUsage) continue;
+    const msg = obj.message;
     const usage = msg?.usage;
-    const tsRaw = obj?.timestamp;
+    const tsRaw = obj.timestamp;
     if (!usage || typeof usage !== "object" || typeof tsRaw !== "string") continue;
     const tsMs = Date.parse(tsRaw);
     if (!Number.isFinite(tsMs)) continue;
@@ -166,7 +269,7 @@ function parseSingleJsonlFile(filePath) {
     if (totalTokens <= 0) continue;
 
     const msgId = typeof msg?.id === "string" ? msg.id : "";
-    const reqId = typeof obj?.requestId === "string" ? obj.requestId : "";
+    const reqId = typeof obj.requestId === "string" ? obj.requestId : "";
     const dedupeKey = msgId && reqId ? `${msgId}|${reqId}` : "";
 
     const { estimatedCostUsd, cacheSavedUsd } = calculateClaudeStepCost(
@@ -208,7 +311,8 @@ function parseSingleJsonlFile(filePath) {
     }
     records.push(rec);
   }
-  return records;
+  const meta = { convId: detectedConvId, customTitle, summary, firstPrompt, agentName, projectName };
+  return { records, meta };
 }
 
 /** 按文件 mtime + size 增量扫描本地 Claude Code JSONL 目录（跳过未改动历史文件，避免重复扫百兆日志） */
@@ -224,8 +328,22 @@ export function scanClaudeProjectsIncremental({ projectDirs, cachePath = "" }) {
   const files = walkJsonlFiles(projectDirs);
   const nextFiles = {};
   const allRecords = [];
+  const metaByConv = new Map();
+  const dirIndexCache = new Map();
   let parsedFiles = 0;
   let cacheHits = 0;
+
+  const mergeMeta = (convId, incoming) => {
+    if (!convId || !incoming) return;
+    const prev = metaByConv.get(convId) || { customTitle: "", summary: "", firstPrompt: "", agentName: "", projectName: "" };
+    metaByConv.set(convId, {
+      customTitle: incoming.customTitle || prev.customTitle,
+      summary: incoming.summary || prev.summary,
+      firstPrompt: prev.firstPrompt || incoming.firstPrompt,
+      agentName: incoming.agentName || prev.agentName,
+      projectName: prev.projectName || incoming.projectName,
+    });
+  };
 
   for (const fp of files) {
     let st;
@@ -233,14 +351,36 @@ export function scanClaudeProjectsIncremental({ projectDirs, cachePath = "" }) {
     const sig = `${Math.trunc(st.mtimeMs)}:${st.size}`;
     const hit = prevCache.files[fp];
     let recs;
+    let meta;
     if (hit && hit.sig === sig && Array.isArray(hit.records)) {
       recs = hit.records;
+      meta = hit.meta || null;
       cacheHits += 1;
     } else {
-      try { recs = parseSingleJsonlFile(fp); } catch { recs = []; }
+      try {
+        const res = parseSingleJsonlFile(fp);
+        recs = res.records;
+        meta = res.meta;
+      } catch {
+        recs = [];
+        meta = null;
+      }
       parsedFiles += 1;
     }
-    nextFiles[fp] = { sig, records: recs };
+    nextFiles[fp] = { sig, records: recs, ...(meta ? { meta } : {}) };
+    if (meta?.convId) mergeMeta(meta.convId, meta);
+    const idxMap = readSessionsIndexMap(path.dirname(fp), dirIndexCache);
+    const baseSid = meta?.convId || path.basename(fp, ".jsonl");
+    const idxMeta = idxMap.get(baseSid);
+    if (idxMeta) {
+      mergeMeta(baseSid, {
+        customTitle: meta?.customTitle || idxMeta.customTitle,
+        summary: meta?.summary || idxMeta.summary,
+        firstPrompt: meta?.firstPrompt || idxMeta.firstPrompt,
+        agentName: meta?.agentName || "",
+        projectName: meta?.projectName || idxMeta.projectName,
+      });
+    }
     for (const r of recs) allRecords.push(r);
   }
 
@@ -253,7 +393,7 @@ export function scanClaudeProjectsIncremental({ projectDirs, cachePath = "" }) {
     } catch { /* ignore cache write failure */ }
   }
 
-  return { records: allRecords, totalFiles: files.length, parsedFiles, cacheHits };
+  return { records: allRecords, metaByConv, totalFiles: files.length, parsedFiles, cacheHits };
 }
 
 function readJsonSafe(filePath) {
@@ -346,6 +486,9 @@ export function buildClaudePeerPayload(opts = {}) {
     if (b.parentConvId) subCounts.set(b.parentConvId, (subCounts.get(b.parentConvId) || 0) + 1);
   }
 
+  const anonymizeTitles =
+    opts.anonymizeTitles ??
+    (process.env.CLAUDE_ANONYMIZE_TITLES === "1" || process.env.CLAUDE_ANONYMIZE_TITLES === "true");
   const conversations = [];
   for (const b of byConv.values()) {
     b.steps.sort((a, c) => a.tsMs - c.tsMs);
@@ -391,16 +534,29 @@ export function buildClaudePeerPayload(opts = {}) {
     const promptSum = inputTokens + cacheReadTokens;
     const shortId = b.convId.replace(/[^a-zA-Z0-9]/g, "").slice(0, 6) || "000000";
     const lastStep = steps[steps.length - 1];
+    const meta = scan.metaByConv?.get(b.convId);
+    const parentMeta = b.parentConvId ? scan.metaByConv?.get(b.parentConvId) : null;
+    const fallbackTitle = `${label} ${b.parentConvId ? "子代理" : "会话"} (${shortId})`;
+    const resolvedTitle = anonymizeTitles
+      ? fallbackTitle
+      : meta?.customTitle ||
+        meta?.summary ||
+        meta?.firstPrompt ||
+        (b.parentConvId && meta?.agentName ? `${meta.agentName} (${shortId})` : "") ||
+        fallbackTitle;
+    const resolvedWs = anonymizeTitles
+      ? label
+      : meta?.projectName || parentMeta?.projectName || label;
     conversations.push({
       conversationId: `claude-${host.toLowerCase()}:${b.convId}`,
-      title: `${label} ${b.parentConvId ? "子代理" : "会话"} (${shortId})`,
+      title: resolvedTitle,
       firstPromptPreview: "",
       workspaceUri: "",
-      workspaceName: label,
+      workspaceName: resolvedWs,
       workspacePath: "",
       parentConversationId: b.parentConvId ? `claude-${host.toLowerCase()}:${b.parentConvId}` : "",
       nestingDepth: b.parentConvId ? 1 : 0,
-      agentName: "",
+      agentName: anonymizeTitles ? "" : meta?.agentName || "",
       archived: false,
       status: "completed",
       createdAt: steps[0].timestamp,

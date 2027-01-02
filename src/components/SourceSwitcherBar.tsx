@@ -29,6 +29,7 @@ export interface SourceSwitcherBarProps {
 const SOURCE_ALIAS_STORAGE_KEY = "mitok_source_aliases_v1";
 const SOURCE_EMAIL_VISIBLE_KEY = "mitok_source_show_email_v1";
 const SOURCE_SHOW_EXHAUSTED_PI_KEY = "mitok_show_exhausted_pi_v1";
+const SOURCE_HIDDEN_PI_IDS_KEY = "mitok_hidden_pi_ids_v1";
 export const SOURCE_PREFS_EVENT = "mitok-source-prefs-changed";
 
 /** 对邮箱执行隐私打码（如 alice123456@example.com -> al***@example.com） */
@@ -89,6 +90,22 @@ function readStoredShowExhaustedPi(): boolean {
 function writeStoredShowExhaustedPi(next: boolean): void {
   if (typeof window === "undefined") return;
   try { window.localStorage.setItem(SOURCE_SHOW_EXHAUSTED_PI_KEY, next ? "1" : "0"); } catch { /* ignore */ }
+}
+
+function readStoredHiddenPiIds(): string[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const parsed: unknown = JSON.parse(window.localStorage.getItem(SOURCE_HIDDEN_PI_IDS_KEY) || "[]");
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((x): x is string => typeof x === "string" && x.trim().length > 0);
+  } catch {
+    return [];
+  }
+}
+
+function writeStoredHiddenPiIds(ids: string[]): void {
+  if (typeof window === "undefined") return;
+  try { window.localStorage.setItem(SOURCE_HIDDEN_PI_IDS_KEY, JSON.stringify(ids)); } catch { /* ignore */ }
 }
 
 /** 将周剩余百分比格式化为紧凑文本（整数去 .0，小数保留 1 位） */
@@ -190,6 +207,7 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
   const [aliases, setAliases] = useState<Record<string, string>>(() => readStoredSourceAliases());
   const [showEmail, setShowEmail] = useState<boolean>(() => readStoredShowEmail());
   const [showExhaustedPi, setShowExhaustedPi] = useState<boolean>(() => readStoredShowExhaustedPi());
+  const [hiddenPiIds, setHiddenPiIds] = useState<string[]>(() => readStoredHiddenPiIds());
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftName, setDraftName] = useState("");
   const railTrackRef = useRef<HTMLDivElement | null>(null);
@@ -226,15 +244,16 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
   const activeModelKey = (activeModel || "").trim();
   const hasTraffic = (s: DataSourceInfo) =>
     s.totalTokens > 0 || s.callCount > 0 || s.estimatedCostUsd > 0;
-  const isExhaustedPi = (s: DataSourceInfo) =>
-    s.kind === "pi" && Boolean(s.thirdPartyQuota?.limitReached);
+  const hiddenPiSet = new Set(hiddenPiIds);
+  const isSuppressedPi = (s: DataSourceInfo) =>
+    s.kind === "pi" && (Boolean(s.thirdPartyQuota?.limitReached) || hiddenPiSet.has(s.id));
   const allSources = sources || [];
-  const exhaustedPiRelevant = activeModelKey !== "pool:claude"
-    ? allSources.filter((s) => isExhaustedPi(s))
+  const suppressedPiRelevant = activeModelKey !== "pool:claude"
+    ? allSources.filter((s) => isSuppressedPi(s))
     : [];
   const visibleSources = allSources.filter((s) => {
     if (s.id === activeSource) return true;
-    if (isExhaustedPi(s) && !showExhaustedPi) return false;
+    if (isSuppressedPi(s) && !showExhaustedPi) return false;
     if (!activeModelKey) return true;
     if (activeModelKey === "pool:claude") {
       return s.kind === "claude" || hasTraffic(s) || Boolean(s.weeklyQuota?.claude);
@@ -245,7 +264,7 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
     }
     return hasTraffic(s);
   });
-  const hiddenExhaustedPiCount = exhaustedPiRelevant.filter((s) => !visibleSources.includes(s)).length;
+  const hiddenPiCount = suppressedPiRelevant.filter((s) => !visibleSources.includes(s)).length;
   const hasMultiSources = Boolean(visibleSources.length > 1 || (activeSource && activeSource !== "all" && visibleSources.length > 0));
   const hasPeers = peerStatuses.length > 0;
   if (!hasMultiSources && !hasPeers) return null;
@@ -256,6 +275,22 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
       writeStoredShowExhaustedPi(next);
       return next;
     });
+  };
+
+  const toggleHidePiSource = (sourceId: string) => {
+    const currentlyHidden = hiddenPiSet.has(sourceId);
+    const next = currentlyHidden
+      ? hiddenPiIds.filter((id) => id !== sourceId)
+      : [...hiddenPiIds, sourceId];
+    setHiddenPiIds(next);
+    writeStoredHiddenPiIds(next);
+    if (!currentlyHidden) {
+      if (showExhaustedPi) {
+        setShowExhaustedPi(false);
+        writeStoredShowExhaustedPi(false);
+      }
+      if (activeSource === sourceId) onSelectSource("all");
+    }
   };
 
   const toggleShowEmail = () => {
@@ -452,6 +487,19 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
                 </span>
               )}
             </button>
+            {src.kind === "pi" && (
+              <button
+                type="button"
+                aria-label={hiddenPiSet.has(src.id) ? `恢复显示 ${displayLabel}` : `隐藏 ${displayLabel}`}
+                title={hiddenPiSet.has(src.id) ? "恢复常显该 Pi 池" : "隐藏该 Pi 池（可在右侧随时展开）"}
+                onClick={() => toggleHidePiSource(src.id)}
+                className={`inline-flex size-4 shrink-0 cursor-pointer items-center justify-center rounded text-[var(--theme-text-muted)] transition-opacity hover:bg-[var(--theme-surface)] hover:text-[var(--theme-text)] ${
+                  active || hiddenPiSet.has(src.id) ? "opacity-75 hover:opacity-100" : "opacity-55 hover:opacity-100"
+                }`}
+              >
+                {hiddenPiSet.has(src.id) ? <Eye className="size-2.5" /> : <EyeOff className="size-2.5" />}
+              </button>
+            )}
             <button
               type="button"
               aria-label={`修改 ${displayLabel} 名称`}
@@ -594,21 +642,21 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
           {claudeSources.map(renderSourcePill)}
         </div>
 
-        {(hiddenExhaustedPiCount > 0 || (showExhaustedPi && exhaustedPiRelevant.length > 0)) && (
+        {(hiddenPiCount > 0 || (showExhaustedPi && suppressedPiRelevant.length > 0)) && (
           <Tooltip>
             <TooltipTrigger asChild>
               <button
                 type="button"
                 aria-pressed={showExhaustedPi}
-                aria-label={showExhaustedPi ? "隐藏已用完的 Pi 池" : `显示 ${hiddenExhaustedPiCount} 个已用完的 Pi 池`}
+                aria-label={showExhaustedPi ? "隐藏已折叠的 Pi 池" : `显示 ${hiddenPiCount} 个已隐藏的 Pi 池`}
                 onClick={toggleShowExhaustedPi}
                 className="inline-flex h-7 shrink-0 cursor-pointer items-center rounded-lg border border-transparent px-1.5 font-mono text-[10px] text-[var(--theme-text-muted)] transition-colors hover:border-[var(--theme-border)] hover:bg-[var(--theme-surface-elevated)] hover:text-[var(--theme-text)]"
               >
-                {showExhaustedPi ? "隐已用完" : `+${hiddenExhaustedPiCount}`}
+                {showExhaustedPi ? "隐Pi" : `+${hiddenPiCount}`}
               </button>
             </TooltipTrigger>
             <TooltipContent className="text-[11px]">
-              {showExhaustedPi ? "点击重新隐藏已用完的 Pi 池" : `已隐藏 ${hiddenExhaustedPiCount} 个已用完的 Pi 池（点击展开查看）`}
+              {showExhaustedPi ? "点击重新隐藏已折叠的 Pi 池" : `已隐藏 ${hiddenPiCount} 个 Pi 池（点击展开查看）`}
             </TooltipContent>
           </Tooltip>
         )}

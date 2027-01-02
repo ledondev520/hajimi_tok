@@ -287,9 +287,9 @@ describe("Exhausted Pi pool hiding & host/peer device switcher", () => {
     );
     expect(allHtml).not.toContain("Pi Ultra");
     expect(allHtml).toContain("+1");
-    expect(allHtml).toContain("显示 1 个已用完的 Pi 池");
+    expect(allHtml).toContain("显示 1 个已隐藏的 Pi 池");
 
-    // 仍有剩余额度的 Pi 池自动正常显示
+    // 仍有剩余额度的 Pi 池自动正常显示，并自带一键手动隐藏按钮
     const activePiHtml = renderToStaticMarkup(
       React.createElement(
         TooltipProvider,
@@ -304,6 +304,7 @@ describe("Exhausted Pi pool hiding & host/peer device switcher", () => {
     );
     expect(activePiHtml).toContain("Pi Ultra");
     expect(activePiHtml).toContain("80%");
+    expect(activePiHtml).toContain("隐藏 Pi Ultra");
 
     // 单看本机视角时，全部胶囊回显合集金额且本机胶囊高亮带退出按钮
     const localActiveHtml = renderToStaticMarkup(
