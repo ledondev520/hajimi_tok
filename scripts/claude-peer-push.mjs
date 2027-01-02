@@ -669,7 +669,7 @@ export async function runClaudePeerPush({ dryRun = false } = {}) {
   }
 
   let bodyObj = payload;
-  if (prevState && prevState.remoteUrl === remoteUrl && prevState.revision && prevState.index) {
+  if (prevState && prevState.remoteUrl === remoteUrl && prevState.sourceId === acc.sourceId && prevState.revision && prevState.index) {
     const prevIdx = prevState.index;
     const upsert = [];
     for (const c of acc.conversations) {
@@ -724,7 +724,7 @@ export async function runClaudePeerPush({ dryRun = false } = {}) {
   try {
     fs.mkdirSync(path.dirname(statePath), { recursive: true, mode: 0o700 });
     const tmp = `${statePath}.tmp.${process.pid}`;
-    fs.writeFileSync(tmp, JSON.stringify({ remoteUrl, revision: payload.revision, syncedAt: payload.syncedAt, index: nextIdx }), { mode: 0o600 });
+    fs.writeFileSync(tmp, JSON.stringify({ remoteUrl, sourceId: acc.sourceId, revision: payload.revision, syncedAt: payload.syncedAt, index: nextIdx }), { mode: 0o600 });
     fs.renameSync(tmp, statePath);
   } catch { /* ignore state write error */ }
 
