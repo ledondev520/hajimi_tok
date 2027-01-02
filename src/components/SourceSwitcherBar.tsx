@@ -515,12 +515,11 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
             <div className="space-y-0.5 border-t border-white/15 pt-1 font-mono text-[10px] opacity-90">
               {claudeQ?.accounts?.length ? (
                 claudeQ.accounts.map((acc) => {
-                  const sP = computeClaudeWindowProjection(acc.sessionRemainingPct, acc.sessionWindowCostUsd, acc.sessionWindowTokens);
                   const wP = computeClaudeWindowProjection(acc.weekRemainingPct, acc.weekWindowCostUsd, acc.weekWindowTokens);
                   return (
                     <div key={acc.host}>
                       {claudeQ.accounts.length > 1 ? `${acc.label}：` : ""}5h 余 {acc.sessionRemainingPct !== null ? formatQuotaPct(acc.sessionRemainingPct) : "--"}
-                      {sP ? ` (满≈${formatUsd(sP.fullCostUsd)})` : ""} · 7d 余 {acc.weekRemainingPct !== null ? formatQuotaPct(acc.weekRemainingPct) : "--"}
+                      {acc.sessionResetsAt ? ` (${formatDateTime(acc.sessionResetsAt).slice(6, 11)})` : ""} · 7d 余 {acc.weekRemainingPct !== null ? formatQuotaPct(acc.weekRemainingPct) : "--"}
                       {wP ? ` (满≈${formatUsd(wP.fullCostUsd)})` : ""}
                     </div>
                   );

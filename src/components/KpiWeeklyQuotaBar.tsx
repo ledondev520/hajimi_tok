@@ -1,6 +1,6 @@
 /**
  * Input: 周配额校准控制态、可选燃尽预测（QuotaBurnForecast，仅悬浮明细展示）、第三方池上限状态（ThirdPartyQuotaStatus）、独立 Claude 双窗口限额状态（ClaudePoolQuotaStatus）、反算满额结果、@/lib/format、@/lib/quotaForecast 格式化函数及 UI 基础组件。
- * Output: 导出 WowDeltaPill、KpiWeeklyQuotaBar、KpiThirdPartyQuotaBar、KpiClaudeQuotaBar（展示独立 Claude 账号 5h+7d 双窗口剩余进度、5h/7d 预计满额反算与重置倒计时/触顶状态）及 formatThirdPartyWindowLabel。
+ * Output: 导出 WowDeltaPill、KpiWeeklyQuotaBar、KpiThirdPartyQuotaBar、KpiClaudeQuotaBar（展示独立 Claude 账号 5h+7d 双窗口剩余进度、7d 周预计满额反算与重置倒计时/触顶状态）及 formatThirdPartyWindowLabel。
  * Pos: KpiCards 配套子视图层（src/components/KpiWeeklyQuotaBar.tsx），承载周期环比徽标与极简克制的单行配额底栏（含可选另端美元消耗补录），保持 KpiCards 布局紧凑齐平。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -351,7 +351,7 @@ function fmtResetHint(iso?: string): string {
   return diff > 0 ? `${formatCycleCountdown(diff)}后` : formatDateTime(iso).slice(0, 11);
 }
 
-/** 独立 Claude 账号官方 5h + 7d 双窗口剩余、5h/7d 预计满额反算与重置底栏（单账号直显重置倒计时，多账号保留逐账号明细） */
+/** 独立 Claude 账号官方 5h + 7d 双窗口剩余、7d 周预计满额反算与重置底栏（单账号直显重置倒计时，多账号保留逐账号明细） */
 export function KpiClaudeQuotaBar({ quota }: { quota: ClaudePoolQuotaStatus }) {
   const sRem = quota.sessionRemainingPct;
   const wRem = quota.weekRemainingPct;
@@ -360,52 +360,32 @@ export function KpiClaudeQuotaBar({ quota }: { quota: ClaudePoolQuotaStatus }) {
   const sResetHint = fmtResetHint(quota.earliestSessionResetAt);
   const wResetHint = fmtResetHint(quota.earliestWeekResetAt);
   const singleAcc = quota.accounts.length === 1 ? quota.accounts[0] : null;
-  const sessionProj = computeClaudeWindowProjection(sRem, quota.sessionWindowCostUsd, quota.sessionWindowTokens);
   const weekProj = computeClaudeWindowProjection(wRem, quota.weekWindowCostUsd, quota.weekWindowTokens);
-  const hasProjection = Boolean(sessionProj || weekProj);
   const barTitle = singleAcc
     ? singleAcc.label.toLowerCase().startsWith("claude")
       ? singleAcc.label
       : `Claude ${singleAcc.label}`
     : "Claude 池";
 
-  const projectionNode = hasProjection ? (
+  const projectionNode = weekProj ? (
     <Tooltip>
       <TooltipTrigger asChild>
-        <span className="inline-flex min-w-0 cursor-default flex-wrap items-center gap-1 font-mono text-[10.5px] font-medium text-amber-700 tabular-nums dark:text-amber-300 sm:text-[11px]">
-          <span>满额</span>
-          {sessionProj && <span>5h ≈ {formatUsd(sessionProj.fullCostUsd)}</span>}
-          {sessionProj && weekProj && <span className="opacity-45">·</span>}
-          {weekProj && <span>7d ≈ {formatUsd(weekProj.fullCostUsd)}</span>}
+        <span className="inline-flex min-w-0 cursor-default items-center gap-1 font-mono text-[10.5px] font-medium text-amber-700 tabular-nums dark:text-amber-300 sm:text-[11px]">
+          满额 ≈ {formatUsd(weekProj.fullCostUsd)}
         </span>
       </TooltipTrigger>
-      <TooltipContent className="max-w-xs space-y-1.5 p-2.5 text-[11px] tabular-nums">
-        <div className="font-medium">按官方剩余比例与窗口实耗反算预计满额</div>
-        {sessionProj && (
-          <div className="space-y-0.5 font-mono text-[10.5px]">
-            <div>
-              5h 满额 ≈ {formatUsd(sessionProj.fullCostUsd)}
-              {sessionProj.fullTokens > 0 ? ` · ${formatTokens(sessionProj.fullTokens)}` : ""}
-            </div>
-            <div className="opacity-85">
-              当前 5h 已用 {formatUsd(sessionProj.windowCostUsd)} ({sessionProj.usedPct}%) · 预计余{" "}
-              {formatUsd(sessionProj.remainingCostUsd)}
-            </div>
-          </div>
-        )}
-        {weekProj && (
-          <div className="space-y-0.5 font-mono text-[10.5px]">
-            <div>
-              7d 满额 ≈ {formatUsd(weekProj.fullCostUsd)}
-              {weekProj.fullTokens > 0 ? ` · ${formatTokens(weekProj.fullTokens)}` : ""}
-            </div>
-            <div className="opacity-85">
-              当前 7d 已用 {formatUsd(weekProj.windowCostUsd)} ({weekProj.usedPct}%) · 预计余{" "}
-              {formatUsd(weekProj.remainingCostUsd)}
-            </div>
-          </div>
-        )}
-        {(sessionProj?.lowSample || weekProj?.lowSample) && (
+      <TooltipContent className="max-w-xs space-y-1 p-2.5 text-[11px] tabular-nums">
+        <div className="font-medium">
+          按官方 7d 周剩 {fmtClaudePct(wRem)} 反算（已用 {weekProj.usedPct}%）
+        </div>
+        <div className="font-mono text-[10.5px]">
+          100% 周满额 ≈ {formatUsd(weekProj.fullCostUsd)}
+          {weekProj.fullTokens > 0 ? ` · ${formatTokens(weekProj.fullTokens)} tokens` : ""}
+        </div>
+        <div className="font-mono text-[10.5px] opacity-85">
+          当前 7d 已用 {formatUsd(weekProj.windowCostUsd)} · 预计余 {formatUsd(weekProj.remainingCostUsd)}
+        </div>
+        {weekProj.lowSample && (
           <div className="border-t border-white/15 pt-1 text-[10px] opacity-75">
             注：已用比例 &lt;5% 时受官方整数百分比取整影响，估值波动会偏大
           </div>
@@ -435,12 +415,6 @@ export function KpiClaudeQuotaBar({ quota }: { quota: ClaudePoolQuotaStatus }) {
           </TooltipTrigger>
           <TooltipContent className="space-y-1 p-2.5 text-[11px] tabular-nums">
             <div className="font-medium">{singleAcc ? "当前 5h 窗口" : "合并 5h 窗口"}：余 {fmtClaudePct(sRem)}（已用 {fmtClaudePct(quota.sessionUsedPct)}）</div>
-            {sessionProj && (
-              <div className="font-mono text-[10.5px] opacity-90">
-                预计满额 ≈ {formatUsd(sessionProj.fullCostUsd)}
-                {sessionProj.fullTokens > 0 ? ` · ${formatTokens(sessionProj.fullTokens)}` : ""}（已耗 {formatUsd(sessionProj.windowCostUsd)}）
-              </div>
-            )}
             {quota.earliestSessionResetAt && (
               <div className="font-mono text-[10.5px] opacity-85">重置时间：{formatDateTime(quota.earliestSessionResetAt)}</div>
             )}
@@ -462,7 +436,7 @@ export function KpiClaudeQuotaBar({ quota }: { quota: ClaudePoolQuotaStatus }) {
             <div className="font-medium">{singleAcc ? "当前 7d 窗口" : "合并 7d 窗口"}：余 {fmtClaudePct(wRem)}（已用 {fmtClaudePct(quota.weekUsedPct)}）</div>
             {weekProj && (
               <div className="font-mono text-[10.5px] opacity-90">
-                预计满额 ≈ {formatUsd(weekProj.fullCostUsd)}
+                周满额 ≈ {formatUsd(weekProj.fullCostUsd)}
                 {weekProj.fullTokens > 0 ? ` · ${formatTokens(weekProj.fullTokens)}` : ""}（已耗 {formatUsd(weekProj.windowCostUsd)}）
               </div>
             )}
@@ -525,7 +499,6 @@ export function KpiClaudeQuotaBar({ quota }: { quota: ClaudePoolQuotaStatus }) {
           <div className="flex flex-wrap items-center gap-1.5">
             {quota.accounts.map((acc) => {
               const hit = Boolean(acc.limitHit);
-              const accSProj = computeClaudeWindowProjection(acc.sessionRemainingPct, acc.sessionWindowCostUsd, acc.sessionWindowTokens);
               const accWProj = computeClaudeWindowProjection(acc.weekRemainingPct, acc.weekWindowCostUsd, acc.weekWindowTokens);
               return (
                 <Tooltip key={acc.host}>
@@ -558,7 +531,6 @@ export function KpiClaudeQuotaBar({ quota }: { quota: ClaudePoolQuotaStatus }) {
                     </div>
                     <div className="font-mono text-[10.5px]">
                       5h：余 {fmtClaudePct(acc.sessionRemainingPct)}（已用 {fmtClaudePct(acc.sessionUsedPct)}）
-                      {accSProj ? ` · 满 ≈ ${formatUsd(accSProj.fullCostUsd)}` : ""}
                       {acc.sessionResetsAt ? ` · 重置 ${formatDateTime(acc.sessionResetsAt).slice(0, 11)}` : ""}
                     </div>
                     <div className="font-mono text-[10.5px]">

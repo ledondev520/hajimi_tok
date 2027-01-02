@@ -154,13 +154,12 @@ describe("Claude 5h + 7d estimated full quota", () => {
     expect(q.weekWindowCostUsd).toBeCloseTo(38.72, 4);
     expect(q.weekWindowTokens).toBe(26_370_000);
 
-    // 3. KpiClaudeQuotaBar 直显 5h 与 7d 预计满额
+    // 3. KpiClaudeQuotaBar 仅直显 7d 周预计满额（不显示 5h 满额）
     const html = renderToStaticMarkup(
       React.createElement(TooltipProvider, null, React.createElement(KpiClaudeQuotaBar, { quota: q }))
     );
-    expect(html).toContain("满额");
-    expect(html).toContain("5h ≈ $72.67");
-    expect(html).toContain("7d ≈ $193.60");
+    expect(html).toContain("满额 ≈ $193.60");
+    expect(html).not.toContain("5h ≈");
   });
 });
 
