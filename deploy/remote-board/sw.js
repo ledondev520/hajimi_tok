@@ -1,12 +1,12 @@
 /**
  * Input: 浏览器 Service Worker 生命周期事件、CacheStorage API 与服务端注入的 __MITOK_BUILD_ID__ / __MITOK_PRECACHE_ASSETS__。
- * Output: 为 MiTok 远程看板提供原子后台预热（install 预拉新版入口 JS/CSS 与主页壳，彻底消除发版后首次打开白屏）、App Shell 秒开（SWR）与跨版本持久静态指纹资产缓存（mitok-assets-v1，ignoreVary 命中），绝不缓存 /api/* 隐私接口。
+ * Output: 为 MiTok 远程看板提供原子后台预热（install 预拉新版入口 JS/CSS 与主页壳，彻底消除发版后首次打开白屏）、App Shell 秒开（SWR）与跨版本持久静态指纹资产缓存（mitok-assets-v2，ignoreVary 命中），绝不缓存 /api/* 隐私接口。
  * Pos: 远程只读看板前端离线壳 Service Worker（deploy/remote-board/sw.js），消除手机端重复打开与发版后首次冷开白屏。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 const CACHE_PREFIX = "mitok-shell-";
 const HISTORY_CACHE_PREFIX = "mitok-history-";
-const ASSET_CACHE_NAME = "mitok-assets-v1";
+const ASSET_CACHE_NAME = "mitok-assets-v2";
 const MAX_ASSET_ENTRIES = 64;
 const CACHE_NAME = `${CACHE_PREFIX}__MITOK_BUILD_ID__`;
 const PRECACHE_ASSETS = __MITOK_PRECACHE_ASSETS__;

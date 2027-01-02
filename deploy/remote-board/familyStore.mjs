@@ -67,8 +67,9 @@ export function createFamilyStore({ gcsBucket, gcsObject = "family-config.json.g
       });
     }
     try {
-      const buf = fs.readFileSync(diskFile);
-      return { ok: true, empty: false, data: JSON.parse(gunzipSafe(buf).toString("utf8")), generation: null };
+      const buf = await fs.promises.readFile(diskFile);
+      const raw = await gunzipSafe(buf);
+      return { ok: true, empty: false, data: JSON.parse(raw.toString("utf8")), generation: null };
     } catch (err) {
       if (err?.code === "ENOENT") return { ok: true, empty: true, data: null, generation: null };
       console.error("[mitok-family] Disk read error:", err.message);
@@ -119,7 +120,7 @@ export function createFamilyStore({ gcsBucket, gcsObject = "family-config.json.g
         } catch (err) {
           return { ok: false, status: 400, error: err instanceof Error ? err.message : String(err) };
         }
-        const encoded = encodeStorageJson(next);
+        const encoded = await encodeStorageJson(next);
         if (!encoded.ok) return { ok: false, status: 413, error: encoded.error };
         let attemptGen = generation;
         if (gcsBucket && (attemptGen === null || attempt > 0)) {
@@ -226,7 +227,7 @@ export async function handleFamilyRoute(req, res, pathname, url, deps) {
       const rawBuf = await readBody(req, maxBodyBytes);
       let payload;
       try {
-        payload = decodeJsonBody(rawBuf, String(req.headers["content-encoding"] || "").toLowerCase());
+        payload = await decodeJsonBody(rawBuf, String(req.headers["content-encoding"] || "").toLowerCase());
       } catch {
         sendJson(res, 400, { error: "Invalid peer ledger JSON" }, req);
         return true;

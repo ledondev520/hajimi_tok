@@ -1,6 +1,6 @@
 /**
  * Input: Node 22 内置 crypto/fs/path/zlib 模块、./peerLabelOverrides.mjs、./claudePool.mjs 与副机上报的脱敏 PeerLedgerPayload / Delta 载荷。
- * Output: 导出 sanitizePeerId、createPeerLedgerStore、handlePeerLedgerRoute、findPeerConversationDetail、getClientIp、encodeStorageJson 与可区分写入回执不明的共享 GCS/磁盘原子存储及安全解压/解码工具。
+ * Output: 导出 sanitizePeerId、createPeerLedgerStore、handlePeerLedgerRoute、findPeerConversationDetail、getClientIp、encodeStorageJson 与可区分写入回执不明的共享 GCS/磁盘原子存储及异步安全解压/解码工具。
  * Pos: 远程看板副机账本存储与双向增量同步协议层（deploy/remote-board/peerStore.mjs，支持服务端 PEER_LABEL_OVERRIDES 别名覆写、Pi/Claude 独立源 kind 与 claudeQuota 透传及拉取隔离）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -15,21 +15,39 @@ const PEER_TTL_MS = 120_000;
 export const MAX_NETWORK_GUNZIP_BYTES = 64 * 1024 * 1024;
 export const MAX_STORAGE_JSON_BYTES = 128 * 1024 * 1024;
 
-export function gunzipSafe(buf, maxBytes = MAX_STORAGE_JSON_BYTES) {
-  return buf[0] === 0x1f && buf[1] === 0x8b ? zlib.gunzipSync(buf, { maxOutputLength: maxBytes }) : buf;
+export function gzipAsync(input, options = {}) {
+  return new Promise((resolve, reject) => {
+    zlib.gzip(input, options, (err, output) => {
+      if (err) reject(err);
+      else resolve(output);
+    });
+  });
 }
 
-export function decodeJsonBody(buf, enc = "") {
-  const raw = enc === "gzip" ? zlib.gunzipSync(buf, { maxOutputLength: MAX_NETWORK_GUNZIP_BYTES }) : buf;
+function gunzipAsync(input, options = {}) {
+  return new Promise((resolve, reject) => {
+    zlib.gunzip(input, options, (err, output) => {
+      if (err) reject(err);
+      else resolve(output);
+    });
+  });
+}
+
+export async function gunzipSafe(buf, maxBytes = MAX_STORAGE_JSON_BYTES) {
+  return buf[0] === 0x1f && buf[1] === 0x8b ? gunzipAsync(buf, { maxOutputLength: maxBytes }) : buf;
+}
+
+export async function decodeJsonBody(buf, enc = "") {
+  const raw = enc === "gzip" ? await gunzipAsync(buf, { maxOutputLength: MAX_NETWORK_GUNZIP_BYTES }) : buf;
   return JSON.parse(raw.toString("utf8"));
 }
 
-export function encodeStorageJson(value, maxBytes = MAX_STORAGE_JSON_BYTES) {
+export async function encodeStorageJson(value, maxBytes = MAX_STORAGE_JSON_BYTES) {
   const json = JSON.stringify(value);
   if (Buffer.byteLength(json, "utf8") > maxBytes) {
     return { ok: false, status: 413, persisted: false, error: "Merged state exceeds storage size limit" };
   }
-  return { ok: true, gzBuf: zlib.gzipSync(json, { level: 3 }) };
+  return { ok: true, gzBuf: await gzipAsync(json, { level: 3 }) };
 }
 
 export function safeDecodeSegment(raw) {
@@ -123,15 +141,15 @@ export function createWriteQueue() {
   };
 }
 
-export function writeDiskAtomic(filePath, buf) {
+export async function writeDiskAtomic(filePath, buf) {
   const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(3).toString("hex")}`;
   try {
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    fs.writeFileSync(tmp, buf, { mode: 0o600 });
-    fs.renameSync(tmp, filePath);
+    await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
+    await fs.promises.writeFile(tmp, buf, { mode: 0o600 });
+    await fs.promises.rename(tmp, filePath);
     return { ok: true, persisted: true, preconditionFailed: false, generation: null };
   } catch (err) {
-    try { fs.unlinkSync(tmp); } catch {}
+    try { await fs.promises.unlink(tmp); } catch {}
     console.error("[mitok-storage] Disk write error:", err.message);
     return { ok: false, persisted: false, preconditionFailed: false, generation: null };
   }
@@ -148,7 +166,8 @@ export async function readGcsObject({ bucket, object, getGcpToken, ifGenerationN
     if (!res.ok) throw new Error(`GCS read HTTP ${res.status}`);
     const gen = res.headers?.get?.("x-goog-generation") ?? null;
     const buf = Buffer.from(await res.arrayBuffer());
-    return { ok: true, empty: false, data: JSON.parse(gunzipSafe(buf).toString("utf8")), generation: gen };
+    const raw = await gunzipSafe(buf);
+    return { ok: true, empty: false, data: JSON.parse(raw.toString("utf8")), generation: gen };
   } catch (err) {
     console.error("[mitok-storage] GCS read error:", err.message);
     return { ok: false, empty: false, data: null, generation: null };
@@ -420,7 +439,7 @@ export async function handlePeerLedgerRoute(req, res, pathname, peerStore, { ext
     const enc = String(req.headers["content-encoding"] || "").toLowerCase();
     let payload;
     try {
-      payload = decodeJsonBody(rawBuf, enc);
+      payload = await decodeJsonBody(rawBuf, enc);
     } catch {
       sendJson(res, 400, { error: "Invalid peer ledger JSON" });
       return true;
@@ -491,8 +510,9 @@ export function createPeerLedgerStore({
     }
     if (!diskFile) return { ok: true, empty: true, data: null, generation: null };
     try {
-      const buf = fs.readFileSync(diskFile);
-      const parsed = JSON.parse(gunzipSafe(buf).toString("utf8"));
+      const buf = await fs.promises.readFile(diskFile);
+      const raw = await gunzipSafe(buf);
+      const parsed = JSON.parse(raw.toString("utf8"));
       if (!isValidPeerStoreData(parsed)) {
         console.error("[mitok-peer] Invalid peer store schema on disk");
         return { ok: false, empty: false, data: null, generation: null, error: "Invalid peer store schema" };
@@ -506,7 +526,7 @@ export function createPeerLedgerStore({
   }
 
   async function writeToStorage(state, expectedGeneration) {
-    const encoded = encodeStorageJson(state, maxStorageBytes);
+    const encoded = await encodeStorageJson(state, maxStorageBytes);
     if (!encoded.ok) return { ...encoded, preconditionFailed: false, generation: null };
     if (gcsBucket && getGcpToken) {
       return writeGcsObject({ bucket: gcsBucket, object: gcsObject, gzBuf: encoded.gzBuf, getGcpToken, expectedGeneration });

@@ -105,7 +105,8 @@ export function createTelemetryScanner(
   const archivedHistory = new Map<string, ConversationDetail>(); // 已删会话永久历史（避免清理磁盘后 token 统计掉数）
   let diskCacheLoaded = false; // 是否已从磁盘加载冷启动快照
   let hasDiskCacheSeed = false; // 是否已存在可用的磁盘缓存种子（决定首次建档后走异步防抖落盘）
-  const SCAN_TTL_MS = 4000; // 短时扫描结果复用窗口（4s），避免单次多源汇总或切池期间重复 stat/SQLite 阻塞
+  const _envScanTtl = Number(process.env.MITOK_SCAN_TTL_MS);
+  const SCAN_TTL_MS = Number.isFinite(_envScanTtl) && _envScanTtl >= 1000 ? _envScanTtl : 4000; // 短时扫描结果复用窗口（默认 4s，可经 MITOK_SCAN_TTL_MS 调大以防多源推送重复扫盘）
   let scanVersion = 0; // 数据实际变更版本号，供聚合层安全命中结果缓存
   let lastScanAt = 0; // 上次完整增量扫描的时间戳
   let lastSnapshot: TelemetryScanSnapshot | null = null;

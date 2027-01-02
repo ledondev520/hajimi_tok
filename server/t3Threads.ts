@@ -32,7 +32,8 @@ const NATIVE_THREAD_ID_RE = /native-thread:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-
 const PROVIDER_DRIVER_RE = /^provider-thread:provider:([^:]+):/i;
 const FORK_RUN_ORDINAL_RE = /:ordinal:(\d+)$/;
 const MAX_SNAPSHOT_COPY_BYTES = 32 * 1024 * 1024; // 仅对 <=32MB 的小型无 -shm WAL 库回退临时拷贝，避免复制数百 MB statev2.sqlite 阻塞事件循环
-const WAL_CHURN_DEDUP_MS = 2500; // 同一次多源扫描突发内复用刚加载的索引，防止 T3 持续写 WAL 导致同请求反复重查
+const _envWalDedup = Number(process.env.MITOK_WAL_DEDUP_MS);
+const WAL_CHURN_DEDUP_MS = Number.isFinite(_envWalDedup) && _envWalDedup >= 500 ? _envWalDedup : 2500; // 同一次多源扫描突发内复用刚加载的索引（可经 MITOK_WAL_DEDUP_MS 调大）
 
 interface ParsedThreadMeta {
   threadId: string;

@@ -1,6 +1,6 @@
 /**
  * Input: Node 22 内置 crypto/fs/path/zlib、./modelPools.mjs、./claudePool.mjs、主快照视图对象、增量补丁 payload、副机账本状态、筛选参数与目标会话 ID。
- * Output: 导出 formatBeijingTime、applyViewPatch、applyDeltaSnapshot、applySyncLabel、stampFullViewRevs、parseSealedWindowBounds、resolveSummaryViewKey、getPeerConvIndex、buildEmptyPeerViewShell、buildPeerCyclesAndActive、buildPeerScopedViewShell、finalizePeerScopedView、filterSummaryInMemory、slimSummaryForWire、optimizeAppHtml、extractEntryAssetUrls、sendCompressedHtml、overlayLiveCalibrations、buildRemotePeerSyncStatuses 与 buildSyntheticConversationDetail。
+ * Output: 导出 formatBeijingTime、applyViewPatch、applyDeltaSnapshot、applySyncLabel、stampFullViewRevs、parseSealedWindowBounds、resolveSummaryViewKey、getPeerConvIndex、buildEmptyPeerViewShell、buildPeerCyclesAndActive、buildPeerScopedViewShell、finalizePeerScopedView、filterSummaryInMemory、collapseConversationsForWire、slimSummaryForWire、optimizeAppHtml、extractEntryAssetUrls、sendCompressedHtml、overlayLiveCalibrations、buildRemotePeerSyncStatuses 与 buildSyntheticConversationDetail。
  * Pos: 远程只读镜像的纯函数快照增量合并、单视图指纹、副机步时间戳预索引、副机/独立 Claude 池视图壳构造、内存筛选、轻量 HTML 压缩直出、实时周校准叠加、副机健康状态汇总（隔离独立 Claude 池）与合成详情模块（deploy/remote-board/snapshotOps.mjs）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -8,6 +8,8 @@ import crypto from "node:crypto";
 import zlib from "node:zlib";
 import { isClaudeOnlyPeer, isClaudePeerAcc, isClaudeSourceId } from "./claudePool.mjs";
 import { matchesModelQuery } from "./modelPools.mjs";
+import { collapseConversationsForWire } from "./summaryWire.mjs";
+export { collapseConversationsForWire };
 
 const SEALED_WINDOW_RE = /^window:(\d+):(\d+)$/;
 const SEALED_GRACE_MS = 5 * 60_000;
@@ -416,11 +418,12 @@ export function filterSummaryInMemory(base, workspace, search, includeArchived, 
   return out;
 }
 
-/** 响应出网前剥离前端零引用死字段与子代理/空 cacheTtl（保持桌面/移动端视觉 100% 无损，显著压缩网络载荷） */
+/** 响应出网前折叠子代理并剥离前端零引用死字段与空 cacheTtl（保持主会话数值与详情按需读取不变） */
 export function slimSummaryForWire(summary) {
   if (!summary || typeof summary !== "object") return summary;
-  const slimConvs = Array.isArray(summary.conversations)
-    ? summary.conversations.map((c) => {
+  const collapsedConvs = collapseConversationsForWire(summary.conversations);
+  const slimConvs = Array.isArray(collapsedConvs)
+    ? collapsedConvs.map((c) => {
         if (!c || typeof c !== "object") return c;
         const {
           workspaceUri: _wu,
@@ -443,6 +446,16 @@ export function slimSummaryForWire(summary) {
         return { ...rest, cacheTtl: compactTtl };
       })
     : summary.conversations;
+  for (const key of ["estimatedCostUsd", "cacheSavedUsd"]) {
+    const target = Number(summary.totals?.[key]);
+    if (!Number.isFinite(target) || !Array.isArray(slimConvs) || slimConvs.length === 0) continue;
+    const lastIndex = slimConvs.length - 1;
+    const sumBeforeLast = slimConvs.slice(0, lastIndex).reduce((acc, c) => acc + (Number(c?.[key]) || 0), 0);
+    const reconciledLast = target - sumBeforeLast;
+    if (slimConvs[lastIndex] && typeof slimConvs[lastIndex] === "object" && Number(slimConvs[lastIndex][key]) !== reconciledLast) {
+      slimConvs[lastIndex][key] = reconciledLast;
+    }
+  }
   const slimTimeline = Array.isArray(summary.callTimeline)
     ? summary.callTimeline.map((n) => {
         if (!n || typeof n !== "object") return n;
@@ -650,7 +663,16 @@ export function extractEntryAssetUrls(rawHtml) {
 }
 
 /** 按客户端 Accept-Encoding 以 Brotli/Gzip 压缩并缓存 HTML 响应 */
-export function sendCompressedHtml(res, status, html, extraHeaders = {}, req = null, htmlCache = null, cacheKey = "") {
+function compressAsync(method, input, options) {
+  return new Promise((resolve, reject) => {
+    zlib[method](input, options, (err, output) => {
+      if (err) reject(err);
+      else resolve(output);
+    });
+  });
+}
+
+export async function sendCompressedHtml(res, status, html, extraHeaders = {}, req = null, htmlCache = null, cacheKey = "") {
   const baseHeaders = { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", ...extraHeaders };
   const ae = String(req?.headers?.["accept-encoding"] || "");
   const wantBr = /\bbr\b/i.test(ae);
@@ -663,13 +685,13 @@ export function sendCompressedHtml(res, status, html, extraHeaders = {}, req = n
       htmlCache.set(cacheKey, hit);
     }
     if (wantBr) {
-      if (!hit.br) hit.br = zlib.brotliCompressSync(hit.raw, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } });
+      if (!hit.br) hit.br = await compressAsync("brotliCompress", hit.raw, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } });
       res.writeHead(status, { ...baseHeaders, "Content-Encoding": "br", Vary: "Accept-Encoding", "Content-Length": String(hit.br.length) });
       res.end(hit.br);
       return;
     }
     if (wantGz) {
-      if (!hit.gz) hit.gz = zlib.gzipSync(hit.raw, { level: 4 });
+      if (!hit.gz) hit.gz = await compressAsync("gzip", hit.raw, { level: 4 });
       res.writeHead(status, { ...baseHeaders, "Content-Encoding": "gzip", Vary: "Accept-Encoding", "Content-Length": String(hit.gz.length) });
       res.end(hit.gz);
       return;
@@ -680,13 +702,13 @@ export function sendCompressedHtml(res, status, html, extraHeaders = {}, req = n
   }
   const raw = Buffer.from(html, "utf8");
   if (wantBr && raw.length >= 1024) {
-    const br = zlib.brotliCompressSync(raw, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } });
+    const br = await compressAsync("brotliCompress", raw, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 4 } });
     res.writeHead(status, { ...baseHeaders, "Content-Encoding": "br", Vary: "Accept-Encoding", "Content-Length": String(br.length) });
     res.end(br);
     return;
   }
   if (wantGz && raw.length >= 1024) {
-    const gz = zlib.gzipSync(raw, { level: 4 });
+    const gz = await compressAsync("gzip", raw, { level: 4 });
     res.writeHead(status, { ...baseHeaders, "Content-Encoding": "gzip", Vary: "Accept-Encoding", "Content-Length": String(gz.length) });
     res.end(gz);
     return;

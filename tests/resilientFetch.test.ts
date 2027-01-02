@@ -72,6 +72,23 @@ describe("resilientFetch", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
+  it("uses a 12 second default attempt timeout for cold-start mobile requests", async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchMock = vi.fn<typeof fetch>((_input, init) => new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")));
+      }));
+      const pending = fetchWithRetry("/api/summary", { signal: undefined }, { retryDelaysMs: [], fetchImpl: fetchMock });
+      const rejected = expect(pending).rejects.toThrow("Fetch timeout");
+      await vi.advanceTimersByTimeAsync(11_999);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      await rejected;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("surfaces error only after all retries are exhausted", async () => {
     const fetchMock = vi.fn<typeof fetch>().mockRejectedValue(new TypeError("Load failed"));
 

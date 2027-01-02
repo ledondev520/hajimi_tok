@@ -24,7 +24,8 @@ export const OMP_GOOGLE_AI_ULTRA_SOURCE_ID = "pi:omp";
 export const OMP_GOOGLE_AI_ULTRA_LABEL = "omp · Google AI Ultra";
 
 const PROVIDER_PREFIX_RE = /^google-ai-ultra\//i; // 模型 ID 可选 provider 前缀
-const SCAN_TTL_MS = 4000; // 短时扫描结果复用窗口（4s），避免多源汇总期间重复读盘
+const _envPiScanTtl = Number(process.env.MITOK_SCAN_TTL_MS);
+const SCAN_TTL_MS = Number.isFinite(_envPiScanTtl) && _envPiScanTtl >= 1000 ? _envPiScanTtl : 4000; // 短时扫描结果复用窗口（默认 4s，可经 MITOK_SCAN_TTL_MS 调大）
 
 /** 解析默认 Pi 会话账本根目录（~/.pi/agent/sessions） */
 export function resolveDefaultPiSessionsDir(homeDir: string = os.homedir()): string {

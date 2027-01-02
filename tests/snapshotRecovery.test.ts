@@ -109,7 +109,7 @@ describe("Cloud snapshot timeout", () => {
 type Store = {
   createSummaryCache(limit?: number): {
     get: (key: string) => { body: Buffer } | undefined;
-    put: (key: string, data: unknown) => { body: Buffer; gz: Buffer | null };
+    put: (key: string, data: unknown) => Promise<{ body: Buffer; gz: Buffer | null }>;
     has: (key: string) => boolean;
   };
   persistSnapshot(options: Record<string, unknown>, deadline: number): Promise<{ok:boolean; generation:string|null}>;
@@ -122,20 +122,20 @@ describe("Summary memory and generation bounds", () => {
   it("charges both response encodings, updates LRU and serves oversized views without caching", async () => {
     const { createSummaryCache } = await loadStore();
     const cache = createSummaryCache(12);
-    cache.put("a", "abcd");
-    cache.put("b", "二");
+    await cache.put("a", "abcd");
+    await cache.put("b", "二");
     expect(cache.get("a")?.body.toString()).toBe('"abcd"');
-    cache.put("c", "efgh");
+    await cache.put("c", "efgh");
     expect(cache.has("b")).toBe(false);
     expect(cache.has("a")).toBe(true);
-    expect(cache.put("c", "oversize entry").body.length).toBeGreaterThan(12);
+    expect((await cache.put("c", "oversize entry")).body.length).toBeGreaterThan(12);
     expect(cache.has("c")).toBe(false);
     const large = createSummaryCache(4100);
-    const reply = large.put("compressed", "x".repeat(4096));
+    const reply = await large.put("compressed", "x".repeat(4096));
     expect(reply.gz).toBeTruthy();
     expect(large.has("compressed")).toBe(false);
     const many = createSummaryCache();
-    for (let i = 0; i < 129; i++) many.put(String(i), i);
+    for (let i = 0; i < 129; i++) await many.put(String(i), i);
     expect(many.has("0")).toBe(false);
     expect(many.has("1")).toBe(true);
   });

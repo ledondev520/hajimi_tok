@@ -7,7 +7,7 @@
 
 const RETRYABLE_HTTP_STATUS = new Set([502, 503, 504]);
 const DEFAULT_RETRY_DELAYS_MS = [300, 900];
-const DEFAULT_TIMEOUT_MS = 6_000;
+const DEFAULT_TIMEOUT_MS = 12_000;
 
 /** fetchWithRetry 配置项 */
 export interface ResilientFetchOptions {

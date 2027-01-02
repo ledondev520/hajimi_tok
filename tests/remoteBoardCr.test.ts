@@ -508,7 +508,7 @@ globalThis.fetch = async (input, init) => {
     const ps = (await import(PEER_STORE_URL)) as {
       MAX_NETWORK_GUNZIP_BYTES: number;
       MAX_STORAGE_JSON_BYTES: number;
-      encodeStorageJson: (v: unknown, maxBytes?: number) => { ok: boolean; status?: number; persisted?: boolean; error?: string };
+      encodeStorageJson: (v: unknown, maxBytes?: number) => Promise<{ ok: boolean; status?: number; persisted?: boolean; error?: string }>;
       createPeerLedgerStore: (opts: Record<string, unknown>) => {
         get: (f?: boolean) => Promise<{ peers: Record<string, unknown> }>;
         upsert: (p: Record<string, unknown>) => Promise<Record<string, unknown>>;
@@ -516,7 +516,7 @@ globalThis.fetch = async (input, init) => {
     };
     expect(ps.MAX_NETWORK_GUNZIP_BYTES).toBe(64 * 1024 * 1024);
     expect(ps.MAX_STORAGE_JSON_BYTES).toBe(128 * 1024 * 1024);
-    expect(ps.encodeStorageJson({ big: "x".repeat(200) }, 100)).toEqual({
+    await expect(ps.encodeStorageJson({ big: "x".repeat(200) }, 100)).resolves.toEqual({
       ok: false,
       status: 413,
       persisted: false,

@@ -12,7 +12,7 @@ import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { isClaudeSourceId } from "./claudePool.mjs";
 import { buildEmptyPeerViewShell, createPeerLedgerStore, findPeerConversationDetail, handlePeerLedgerRoute, mergePeerLedgersIntoSources, mergePeerLedgersIntoSummary } from "./peerMerge.mjs";
-import { createAuthLimiter, createWriteQueue, decodeJsonBody, encodeStorageJson, fetchGcsGeneration, gunzipSafe, parseCookies, readBody, readGcsObject, safeDecodeSegment, writeDiskAtomic } from "./peerStore.mjs";
+import { createAuthLimiter, createWriteQueue, decodeJsonBody, encodeStorageJson, fetchGcsGeneration, gunzipSafe, gzipAsync, parseCookies, readBody, readGcsObject, safeDecodeSegment, writeDiskAtomic } from "./peerStore.mjs";
 import { applyDeltaSnapshot, applySyncLabel, buildPeerScopedViewShell, buildRemotePeerSyncStatuses, buildSyntheticConversationDetail, extractEntryAssetUrls, filterSummaryInMemory, finalizePeerScopedView, formatBeijingTime, optimizeAppHtml, overlayLiveCalibrations, parseSealedWindowBounds, resolveSummaryViewKey, sendCompressedHtml, slimSummaryForWire, stampFullViewRevs } from "./snapshotOps.mjs";
 import { persistSnapshot, createSummaryCache } from "./snapshotStorage.mjs";
 import { createFamilyStore, handleFamilyRoute } from "./familyStore.mjs";
@@ -138,8 +138,9 @@ async function readSnapshotFromStorage(useIfNotMatch = false) {
     });
   }
   try {
-    const buf = fs.readFileSync(SNAPSHOT_FILE);
-    return { ok: true, empty: false, data: JSON.parse(gunzipSafe(buf).toString("utf8")), generation: null };
+    const buf = await fs.promises.readFile(SNAPSHOT_FILE);
+    const raw = await gunzipSafe(buf);
+    return { ok: true, empty: false, data: JSON.parse(raw.toString("utf8")), generation: null };
   } catch (err) {
     if (err?.code === "ENOENT") return { ok: true, empty: true, data: null, generation: null };
     console.error("[mitok-remote] Disk read error:", err.message);
@@ -206,24 +207,34 @@ async function getSnapshot(forceRefresh = false, allowStale = false) {
 }
 
 const summaryRespCache = createSummaryCache();
+function invalidateSummaryCache() {
+  summaryRespCache.clear();
+}
 function sendJson(res, status, obj, req = null, extraHeaders = {}) {
-  const body = JSON.stringify(obj);
+  const body = Buffer.from(JSON.stringify(obj), "utf8");
   const headers = { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow", ...extraHeaders };
   if (body.length >= 4096 && /\bgzip\b/i.test(String(req?.headers?.["accept-encoding"] || ""))) {
-    res.writeHead(status, { ...headers, "Content-Encoding": "gzip", Vary: "Accept-Encoding" });
-    res.end(zlib.gzipSync(body, { level: 3 }));
+    void gzipAsync(body, { level: 3 }).then((gz) => {
+      if (res.writableEnded) return;
+      res.writeHead(status, { ...headers, "Content-Encoding": "gzip", Vary: "Accept-Encoding", "Content-Length": String(gz.length) });
+      res.end(gz);
+    }).catch(() => {
+      if (res.writableEnded) return;
+      res.writeHead(status, { ...headers, "Content-Length": String(body.length) });
+      res.end(body);
+    });
     return;
   }
-  res.writeHead(status, headers);
+  res.writeHead(status, { ...headers, "Content-Length": String(body.length) });
   res.end(body);
 }
 
-function sendCachedSummary(res, key, bypass, computeFn, req, extraHeaders) {
+async function sendCachedSummary(res, key, bypass, computeFn, req, extraHeaders) {
   let entry = bypass ? null : summaryRespCache.get(key);
   if (!entry) {
     const val = computeFn();
     if (!val) return false;
-    entry = summaryRespCache.put(key, val);
+    entry = await summaryRespCache.put(key, val);
   }
   const useGz = Boolean(entry.gz && /\bgzip\b/i.test(String(req?.headers?.["accept-encoding"] || "")));
   res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow", ...extraHeaders, ...(useGz ? { "Content-Encoding": "gzip", Vary: "Accept-Encoding" } : {}) });
@@ -310,7 +321,7 @@ function scheduleHotViewPrewarm(snap) {
         if (!plan || summaryRespCache.has(plan.etagKey)) continue;
         const payload = computeSummaryPayload(snap, peerState, { ...params, matchedKey: plan.matchedKey, effSource: plan.effSource });
         if (!payload) continue;
-        summaryRespCache.put(plan.etagKey, payload);
+        await summaryRespCache.put(plan.etagKey, payload);
         await yieldEventLoop();
       }
     } catch { /* 预热失败不影响主服务 */ }
@@ -318,13 +329,22 @@ function scheduleHotViewPrewarm(snap) {
 }
 
 const htmlRespCache = new Map();
-const sendHtml = (res, status, html, extraHeaders = {}, req = null, cacheKey = "") =>
+const sendHtml = async (res, status, html, extraHeaders = {}, req = null, cacheKey = "") =>
   sendCompressedHtml(res, status, html, extraHeaders, req, htmlRespCache, cacheKey);
 
 const COMPRESSIBLE_EXTS = new Set([".js", ".mjs", ".css", ".svg", ".json"]);
 const distAssetCache = new Map();
 
-function serveDistFile(rel, cacheControl, req, res) {
+function compressAssetAsync(method, input, options) {
+  return new Promise((resolve, reject) => {
+    zlib[method](input, options, (err, output) => {
+      if (err) reject(err);
+      else resolve(output);
+    });
+  });
+}
+
+async function serveDistFile(rel, cacheControl, req, res) {
   if (rel.includes("..") || rel.includes("\0")) {
     sendJson(res, 404, { error: "Not found" });
     return;
@@ -347,9 +367,15 @@ function serveDistFile(rel, cacheControl, req, res) {
     cached = {
       sig,
       raw,
-      gz: compressible ? zlib.gzipSync(raw, { level: 6 }) : null,
-      br: compressible ? zlib.brotliCompressSync(raw, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } }) : null,
+      gz: null,
+      br: null,
     };
+    if (compressible) {
+      [cached.gz, cached.br] = await Promise.all([
+        compressAssetAsync("gzip", raw, { level: 6 }),
+        compressAssetAsync("brotliCompress", raw, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 5 } }),
+      ]);
+    }
     if (distAssetCache.size >= 64) distAssetCache.delete(distAssetCache.keys().next().value);
     distAssetCache.set(abs, cached);
   }
@@ -412,12 +438,12 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (PUBLIC_ROOT_PNG_RE.test(pathname) && isGetOrHead) {
-      serveDistFile(pathname.slice(1), "public, max-age=86400", req, res);
+      await serveDistFile(pathname.slice(1), "public, max-age=86400", req, res);
       return;
     }
 
     if (pathname.startsWith("/assets/") && isGetOrHead) {
-      serveDistFile(pathname.replace(/^\/+/, ""), "public, max-age=31536000, immutable", req, res);
+      await serveDistFile(pathname.replace(/^\/+/, ""), "public, max-age=31536000, immutable", req, res);
       return;
     }
 
@@ -431,7 +457,7 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       authLimiter.fail(ip);
-      sendHtml(res, 401, LOGIN_HTML);
+      await sendHtml(res, 401, LOGIN_HTML);
       return;
     }
 
@@ -471,7 +497,10 @@ const server = http.createServer(async (req, res) => {
     if (await handlePeerLedgerRoute(req, res, pathname, peerStore, {
       extractToken: extractPushToken, isTokenValid: (t) => safeEqual(t, PUSH_TOKEN), readBody: (r) => readBody(r, MAX_BODY_BYTES), sendJson,
     })) {
-      if (pathname === "/api/peer-ledger" && req.method === "POST" && res.statusCode === 200) scheduleHotViewPrewarm(snapshotCache);
+      if (pathname === "/api/peer-ledger" && req.method === "POST" && res.statusCode === 200) {
+        invalidateSummaryCache();
+        scheduleHotViewPrewarm(snapshotCache);
+      }
       return;
     }
 
@@ -498,7 +527,7 @@ const server = http.createServer(async (req, res) => {
       const enc = String(req.headers["content-encoding"] || "").toLowerCase();
       let payload;
       try {
-        payload = decodeJsonBody(rawBuf, enc);
+        payload = await decodeJsonBody(rawBuf, enc);
       } catch {
         sendJson(res, 400, { error: "Invalid JSON payload" });
         return;
@@ -531,7 +560,7 @@ const server = http.createServer(async (req, res) => {
             applySyncLabel(nextSnap);
             stampFullViewRevs(nextSnap);
           }
-          const encoded = encodeStorageJson(nextSnap);
+          const encoded = await encodeStorageJson(nextSnap);
           if (!encoded.ok) return { status: 413, body: { ok: false, persisted: false, error: encoded.error } };
           const writeRes = await writeSnapshotToStorage(encoded.gzBuf, attemptGen, deadline);
           if (writeRes.preconditionFailed && attempt < 2) continue;
@@ -540,6 +569,7 @@ const server = http.createServer(async (req, res) => {
           snapshotCache = nextSnap;
           snapshotGeneration = writeRes.generation ?? attemptGen;
           snapshotLoadedAt = Date.now();
+          invalidateSummaryCache();
           return {
             status: 200,
             prewarmSnap: nextSnap,
@@ -557,12 +587,12 @@ const server = http.createServer(async (req, res) => {
 
     if (!isAuthed(req)) {
       if (pathname.startsWith("/api/")) sendJson(res, 401, { error: "Unauthorized" });
-      else sendHtml(res, 200, LOGIN_HTML, {}, req, "login");
+      else await sendHtml(res, 200, LOGIN_HTML, {}, req, "login");
       return;
     }
 
     if ((pathname === "/" || pathname === "/calendar") && req.method === "GET") {
-      sendHtml(res, 200, APP_HTML, { "X-Mitok-App": "1", "X-Hamiji-Build": BUILD_ID }, req, `base:${BUILD_ID}`);
+      await sendHtml(res, 200, APP_HTML, { "X-Mitok-App": "1", "X-Hamiji-Build": BUILD_ID }, req, `base:${BUILD_ID}`);
       return;
     }
 
@@ -630,6 +660,7 @@ const server = http.createServer(async (req, res) => {
               merged[key] = { remainingPct: Math.round(rem * 10) / 10, calibratedCostUsd: cost, calibratedTokens: tok, calibratedAt: new Date(atMs).toISOString() };
             }
           }
+          invalidateSummaryCache();
           sendJson(res, 200, { calibrations: merged, initialized: true, readOnly: true }, req);
           return;
         }
@@ -701,7 +732,7 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
-      const served = sendCachedSummary(res, plan.etagKey, forceRefresh, () => computeSummaryPayload(snap, peerState, { ...summaryParams, effSource: plan.effSource }), req, { ETag: plan.etag, "X-Hamiji-Build": BUILD_ID });
+      const served = await sendCachedSummary(res, plan.etagKey, forceRefresh, () => computeSummaryPayload(snap, peerState, { ...summaryParams, effSource: plan.effSource }), req, { ETag: plan.etag, "X-Hamiji-Build": BUILD_ID });
       if (!served) sendJson(res, 404, { error: "Summary view not found" }, req);
       return;
     }

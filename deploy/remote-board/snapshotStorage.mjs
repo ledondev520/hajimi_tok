@@ -4,8 +4,7 @@
  * Pos: 远程看板快照持久化和内存管理（deploy/remote-board/snapshotStorage.mjs）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
-import zlib from "node:zlib";
-import { writeGcsObject } from "./peerStore.mjs";
+import { gzipAsync, writeGcsObject } from "./peerStore.mjs";
 
 const failed = { ok: false, persisted: false, preconditionFailed: false, generation: null };
 
@@ -94,9 +93,9 @@ export function createSummaryCache(maxBytes = 12 * 1024 * 1024) {
       }
       return entry;
     },
-    put(key, value) {
+    async put(key, value) {
       const body = Buffer.from(JSON.stringify(value));
-      const gz = body.length >= 4096 ? zlib.gzipSync(body, { level: 3 }) : null;
+      const gz = body.length >= 4096 ? await gzipAsync(body, { level: 3 }) : null;
       const entry = { body, gz };
       const size = body.length + (gz?.length ?? 0);
       remove(key);
@@ -105,6 +104,10 @@ export function createSummaryCache(maxBytes = 12 * 1024 * 1024) {
       entries.set(key, entry);
       used += size;
       return entry;
+    },
+    clear() {
+      entries.clear();
+      used = 0;
     },
   };
 }
