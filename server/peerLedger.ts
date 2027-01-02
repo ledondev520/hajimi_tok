@@ -1,6 +1,6 @@
 /**
  * Input: node:crypto、node:fs、node:os、node:path、node:zlib 与 ../src/types/telemetry 领域类型契约（含 DataSourceKind 与 ClaudeAccountQuotaSnapshot）。
- * Output: 导出 hashAccountEmail、sanitizePeerId、isPiPeerAccount、isClaudePeerAccount、sanitizeConversationForPeer、resolvePeersDir、writePeerLedgersToDir、getPeerFilesSignature、readPeerLiveQuotaSnapshots、readPeerLifetimeExtraTokens、readPeerSyncStatuses、buildLifetimeSummaryPatch 与 createPeerLedgerScanner，支撑多机脱敏账本 gzip 读写、单次解析共享缓存、同步健康状态与本机/同步/停用历史拆解（Pi 与独立 Claude 订阅副机账号严格隔离，绝不混入 Antigravity 源与全部汇总）。
+ * Output: 导出 hashAccountEmail、sanitizePeerId、isPiPeerAccount、isClaudePeerAccount、sanitizeConversationForPeer、resolvePeersDir、writePeerLedgersToDir、getPeerFilesSignature、readPeerLiveQuotaSnapshots、readPeerLifetimeExtraTokens、collectActiveDeviceStats、readPeerSyncStatuses、buildLifetimeSummaryPatch 与 createPeerLedgerScanner，支撑多机脱敏账本 gzip 读写、单次解析共享缓存、同步健康状态、本机/副机消耗统计与成就累计拆解（Pi 与独立 Claude 订阅副机账号严格隔离，绝不混入 Antigravity 源与全部汇总）。
  * Pos: 服务端跨机同步脱敏账本层（server/peerLedger.ts），按匿名邮箱单向哈希归并副机（如公司 Mac）的纯统计会话明细，零正文、零本地路径、零明文邮箱泄露。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -15,6 +15,7 @@ import type {
   DataSourceHealth,
   DataSourceInfo,
   DataSourceKind,
+  HostDeviceSummary,
   LifetimeTokenBreakdown,
   LivePoolQuotaSnapshot,
   PeerSyncStatus,
@@ -365,11 +366,53 @@ export function readPeerLifetimeExtraTokens(peersDir: string | null, match: Peer
 const PEER_ONLINE_MAX_AGE_MS = 30 * 60_000; // <=30 分钟视为在线
 const PEER_STALE_MAX_AGE_MS = 6 * 3_600_000; // <=6 小时视为同步滞后，超过视为离线
 
-/** 读取 peersDir 中全部副机的同步状态摘要（复用共享文件解析缓存，零额外 IO；传入 activePeerCounts 时仅保留当前筛选视图下有数据的副机） */
+/** 单个副机在当前筛选视图下的会话数、总 Token 与等效成本聚合 */
+export interface ActivePeerViewStats {
+  count: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+}
+
+/** 统计当前视图下各副机与本机（宿主主机）的在窗会话数、总 Token 与等效成本（用于隐藏空副机徽标并拆显本机/副机消耗） */
+export function collectActiveDeviceStats(
+  conversations: Array<{ peerId?: string; totalTokens?: number; callCount?: number; estimatedCostUsd?: number }>
+): { peerStats: Map<string, ActivePeerViewStats>; hostDevice: HostDeviceSummary } {
+  const peerStats = new Map<string, ActivePeerViewStats>();
+  let hostCount = 0;
+  let hostTokens = 0;
+  let hostCost = 0;
+  for (const c of conversations) {
+    const tok = Number(c.totalTokens) || 0;
+    const calls = Number(c.callCount) || 0;
+    if (tok <= 0 && calls <= 0) continue;
+    const cost = Number(c.estimatedCostUsd) || 0;
+    if (!c.peerId) {
+      hostCount += 1;
+      hostTokens += tok;
+      hostCost += cost;
+      continue;
+    }
+    const cur = peerStats.get(c.peerId) ?? { count: 0, totalTokens: 0, estimatedCostUsd: 0 };
+    cur.count += 1;
+    cur.totalTokens += tok;
+    cur.estimatedCostUsd += cost;
+    peerStats.set(c.peerId, cur);
+  }
+  return {
+    peerStats,
+    hostDevice: {
+      conversationCount: hostCount,
+      totalTokens: hostTokens,
+      estimatedCostUsd: Math.round(hostCost * 10000) / 10000,
+    },
+  };
+}
+
+/** 读取 peersDir 中全部副机的同步状态摘要（复用共享文件解析缓存，零额外 IO；传入 activePeerStats 时仅保留当前筛选视图下有数据的副机并透出成本/Token） */
 export function readPeerSyncStatuses(
   peersDir: string | null,
   nowMs = Date.now(),
-  activePeerCounts?: ReadonlyMap<string, number>
+  activePeerStats?: ReadonlyMap<string, number | ActivePeerViewStats>
 ): PeerSyncStatus[] {
   if (!peersDir) return [];
   const { files } = listPeerFilesSignature(peersDir);
@@ -380,7 +423,9 @@ export function readPeerSyncStatuses(
     if (!parsed) continue;
     if (parsed.accounts.length > 0 && parsed.accounts.every((acc) => isClaudePeerAccount(acc))) continue;
     const peerId = sanitizePeerId(parsed.peerId || peerFileStem(path.basename(file.path)));
-    if (activePeerCounts && (activePeerCounts.get(peerId) ?? 0) <= 0) continue;
+    const rawStat = activePeerStats?.get(peerId);
+    const activeCount = typeof rawStat === "number" ? rawStat : rawStat?.count ?? 0;
+    if (activePeerStats && activeCount <= 0) continue;
     const syncedAt = typeof parsed.syncedAt === "string" ? parsed.syncedAt : "";
     const syncedMs = Date.parse(syncedAt);
     const ageMs = Number.isFinite(syncedMs) ? Math.max(0, nowMs - syncedMs) : Number.MAX_SAFE_INTEGER;
@@ -394,7 +439,8 @@ export function readPeerSyncStatuses(
         hasLifetimeBaseline = true;
       }
     }
-    if (activePeerCounts) conversationCount = activePeerCounts.get(peerId) ?? 0;
+    if (activePeerStats) conversationCount = activeCount;
+    const statObj = rawStat && typeof rawStat === "object" ? rawStat : null;
     out.push({
       peerId,
       label: (typeof parsed.label === "string" && parsed.label.trim()) || peerId,
@@ -403,6 +449,12 @@ export function readPeerSyncStatuses(
       status,
       conversationCount,
       hasLifetimeBaseline,
+      ...(statObj
+        ? {
+            totalTokens: statObj.totalTokens,
+            estimatedCostUsd: Math.round(statObj.estimatedCostUsd * 10000) / 10000,
+          }
+        : {}),
     });
   }
   return out.sort((a, b) => a.peerId.localeCompare(b.peerId));

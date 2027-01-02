@@ -1,5 +1,5 @@
 /**
- * Input: Node 22 内置 http/fs/path/crypto/zlib 模块、./claudePool.mjs、./peerMerge.mjs、./peerStore.mjs、./snapshotStorage.mjs、./snapshotOps.mjs、./familyStore.mjs、环境变量（VIEW_PASSWORD/PUSH_TOKEN/COOKIE_SECRET 及可选 ADMIN_PASSWORD/COOKIE_NAME/PEER_LABEL_OVERRIDES/GCS_BUCKET/SNAPSHOT_FILE）、sw.js 与 dist/ 构建产物。
+ * Input: Node 22 内置 http/fs/path/crypto/zlib 模块、./claudePool.mjs、./localPeerScope.mjs、./peerMerge.mjs、./peerStore.mjs、./snapshotStorage.mjs、./snapshotOps.mjs、./familyStore.mjs、环境变量（VIEW_PASSWORD/PUSH_TOKEN/COOKIE_SECRET 及可选 ADMIN_PASSWORD/COOKIE_NAME/PEER_LABEL_OVERRIDES/GCS_BUCKET/SNAPSHOT_FILE）、sw.js 与 dist/ 构建产物。
  * Output: 启动带口令门禁、SW 秒开 App Shell、增量快照接收（条件补写与读回核对、限量缓存）、实时官方 liveQuota 叠加只读周校准、独立 Claude 订阅池视图隔离直出、服务端副机别名覆写、1~N 人家庭拼车分摊与成员令牌管控及非阻塞双模式持久化（GCP GCS 或 VPS 本地磁盘）的 MiTok 远程看板 HTTP 服务。
  * Pos: 可直接部署至 GCP Cloud Run 或任意自有 VPS/Docker 的通用脱敏远程看板服务端模板（deploy/remote-board/server.mjs）。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
@@ -11,6 +11,7 @@ import crypto from "node:crypto";
 import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { isClaudeSourceId } from "./claudePool.mjs";
+import { attachClaudeSourceCards, buildLocalScopedView, computeHostDeviceSummary } from "./localPeerScope.mjs";
 import { buildEmptyPeerViewShell, createPeerLedgerStore, findPeerConversationDetail, handlePeerLedgerRoute, mergePeerLedgersIntoSources, mergePeerLedgersIntoSummary } from "./peerMerge.mjs";
 import { createAuthLimiter, createWriteQueue, decodeJsonBody, encodeStorageJson, fetchGcsGeneration, gunzipSafe, gzipAsync, parseCookies, readBody, readGcsObject, safeDecodeSegment, writeDiskAtomic } from "./peerStore.mjs";
 import { applyDeltaSnapshot, applySyncLabel, buildPeerScopedViewShell, buildRemotePeerSyncStatuses, buildSyntheticConversationDetail, extractEntryAssetUrls, filterSummaryInMemory, finalizePeerScopedView, formatBeijingTime, optimizeAppHtml, overlayLiveCalibrations, parseSealedWindowBounds, resolveSummaryViewKey, sendCompressedHtml, slimSummaryForWire, stampFullViewRevs } from "./snapshotOps.mjs";
@@ -280,17 +281,27 @@ function computeSummaryPayload(snap, peerState, params) {
   }
   let merged;
   const scopeResets = snap?.resets?.[effSource]?.resets || snap?.resets?.all?.resets || [];
-  if (peerParam) {
+  const isIsolatedPeerShell = effSource.startsWith("peer:") || isClaudeSourceId(effSource);
+  const hydratedBase = isIsolatedPeerShell
+    ? buildEmptyPeerViewShell(templateBase, filterSources, syncLabel, cycle, effSource)
+    : { ...templateBase, sources: filterSources, health: { ...(snap.health?.[effSource] || templateBase.health || {}), dataDir: syncLabel } };
+  if (peerParam === "local") {
+    merged = attachClaudeSourceCards(
+      buildLocalScopedView(hydratedBase, peerState, { sourceParam: effSource, model, sourceWindows }),
+      peerState,
+      { qwMode: cycle || "7d", model }
+    );
+  } else if (peerParam) {
     const singlePeer = peerState?.peers?.[peerParam];
     const scopedPeerState = { ...(peerState || {}), peers: singlePeer ? { [peerParam]: singlePeer } : {} };
     const shell = buildPeerScopedViewShell(templateBase, filterSources, syncLabel);
-    merged = finalizePeerScopedView(mergePeerLedgersIntoSummary(shell, scopedPeerState, { sourceParam: effSource, model, sourceWindows, resets: scopeResets }));
+    merged = attachClaudeSourceCards(
+      finalizePeerScopedView(mergePeerLedgersIntoSummary(shell, scopedPeerState, { sourceParam: effSource, model, sourceWindows, resets: scopeResets })),
+      peerState,
+      { qwMode: cycle || "7d", model }
+    );
   } else {
-    const isIsolatedPeerShell = effSource.startsWith("peer:") || isClaudeSourceId(effSource);
-    const hydrated = isIsolatedPeerShell
-      ? buildEmptyPeerViewShell(templateBase, filterSources, syncLabel, cycle, effSource)
-      : { ...templateBase, sources: filterSources, health: { ...(snap.health?.[effSource] || templateBase.health || {}), dataDir: syncLabel } };
-    merged = mergePeerLedgersIntoSummary(hydrated, peerState, { sourceParam: effSource, model: isClaudeSourceId(effSource) && model === "pool:gemini" ? "" : model, sourceWindows, resets: scopeResets });
+    merged = mergePeerLedgersIntoSummary(hydratedBase, peerState, { sourceParam: effSource, model: isClaudeSourceId(effSource) && model === "pool:gemini" ? "" : model, sourceWindows, resets: scopeResets });
   }
   const peerStatuses = buildRemotePeerSyncStatuses(peerState, Date.now(), {
     sourceParam: effSource,
@@ -300,7 +311,10 @@ function computeSummaryPayload(snap, peerState, params) {
     sourceWindows,
     mergedConversations: peerParam ? null : merged.conversations,
   });
-  const withPeers = peerStatuses.length > 0 ? { ...merged, peerStatuses } : merged;
+  const hostDevice = peerStatuses.length > 0
+    ? computeHostDeviceSummary(peerParam ? hydratedBase : merged, peerStatuses)
+    : undefined;
+  const withPeers = peerStatuses.length > 0 ? { ...merged, peerStatuses, ...(hostDevice ? { hostDevice } : {}) } : merged;
   return slimSummaryForWire(filterSummaryInMemory(withPeers, workspace, search, includeArchived, nodeLimit));
 }
 

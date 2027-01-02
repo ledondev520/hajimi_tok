@@ -1,7 +1,7 @@
 /**
  * Input: 副机账本状态 peerState、可选步预索引函数 getConvIndex 与周期参数。
  * Output: 导出 CLAUDE_POOL_SOURCE_ID、CLAUDE_POOL_LABEL、isClaudeSourceId、isClaudePeerAcc、isClaudeOnlyPeer、resolveClaudeAccountSourceId、resolveClaudeAccountLabel、resolveEffectiveClaudeSource、normalizeClaudeAccountQuota、aggregateClaudePoolQuota、resolveClaudeCycleWindow、buildClaudeAvailable7dCycles、buildClaudeAccountSummaryCards、buildClaudePoolSummaryCard、computeClaudePoolCacheTtl 与 buildClaudeViewExtras。
- * Pos: 零外部依赖的独立 Claude 账号隔离、逐账号独立聚合、5h+7d 双窗口限额与实测缓存 TTL 反推叶模块（deploy/remote-board/claudePool.mjs），彻底隔离于 Antigravity / Gemini 池及“全部”总账。
+ * Pos: 零外部依赖的独立 Claude 账号隔离、逐账号独立聚合、5h+7d 双窗口限额与窗口消耗反算及实测缓存 TTL 反推叶模块（deploy/remote-board/claudePool.mjs），彻底隔离于 Antigravity / Gemini 池及“全部”总账。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 
@@ -180,17 +180,33 @@ export function normalizeClaudeAccountQuota(raw, peer, nowMs = Date.now()) {
   };
 }
 
-/** 汇总目标独立 Claude 账号（或指定 targetSourceId）的 5h + 7d 双窗口限额状态 */
-export function aggregateClaudePoolQuota(peerState, nowMs = Date.now(), targetSourceId = "") {
+/** 汇总目标独立 Claude 账号（或指定 targetSourceId）的 5h + 7d 双窗口限额状态及对应活跃窗口消耗（供反算 5h/7d 预计满额） */
+export function aggregateClaudePoolQuota(peerState, nowMs = Date.now(), targetSourceId = "", opts = {}) {
   const peers = peerState?.peers && typeof peerState.peers === "object" ? Object.values(peerState.peers) : [];
   const filterId = String(targetSourceId || "").trim();
   const useFilter = Boolean(filterId && filterId !== CLAUDE_POOL_SOURCE_ID);
+  const getConvIndex = typeof opts?.getConvIndex === "function" ? opts.getConvIndex : fallbackConvIndex;
   const byHost = new Map();
+  const convsByHost = new Map();
   for (const peer of peers) {
     if (!peer || !Array.isArray(peer.accounts)) continue;
     for (const acc of peer.accounts) {
-      if (!isClaudePeerAcc(acc) || !acc.claudeQuota) continue;
+      if (!isClaudePeerAcc(acc)) continue;
       if (useFilter && resolveClaudeAccountSourceId(acc, peer) !== filterId) continue;
+      const host = String(acc.claudeQuota?.host || peer?.peerId || "claude").trim().slice(0, 24) || "claude";
+      let convMap = convsByHost.get(host);
+      if (!convMap) {
+        convMap = new Map();
+        convsByHost.set(host, convMap);
+      }
+      for (const conv of acc.conversations || []) {
+        if (!conv?.conversationId) continue;
+        const prevConv = convMap.get(conv.conversationId);
+        if (!prevConv || (conv.steps?.length || 0) > (prevConv.steps?.length || 0)) {
+          convMap.set(conv.conversationId, conv);
+        }
+      }
+      if (!acc.claudeQuota) continue;
       const norm = normalizeClaudeAccountQuota(acc.claudeQuota, peer, nowMs);
       if (!norm) continue;
       const prev = byHost.get(norm.host);
@@ -201,14 +217,61 @@ export function aggregateClaudePoolQuota(peerState, nowMs = Date.now(), targetSo
   }
   if (byHost.size === 0) return null;
 
-  const accounts = [...byHost.values()].sort((a, b) => a.host.localeCompare(b.host));
+  const roundUsd = (v) => Math.round(v * 10000) / 10000;
+  const accounts = [...byHost.values()]
+    .sort((a, b) => a.host.localeCompare(b.host))
+    .map((acc) => {
+      const convMap = convsByHost.get(acc.host);
+      const singleQ = {
+        accounts: [acc],
+        ...(acc.sessionResetsAt ? { earliestSessionResetAt: acc.sessionResetsAt } : {}),
+        ...(acc.weekResetsAt ? { earliestWeekResetAt: acc.weekResetsAt } : {}),
+      };
+      const w5 = resolveClaudeCycleWindow("5h", nowMs, singleQ);
+      const w7 = resolveClaudeCycleWindow("7d", nowMs, singleQ);
+      let sCost = 0;
+      let sTok = 0;
+      let wCost = 0;
+      let wTok = 0;
+      if (convMap && convMap.size > 0) {
+        for (const conv of convMap.values()) {
+          const idx = getConvIndex(conv);
+          for (const s of idx.steps) {
+            const inp = Number(s.inputTokens) || 0;
+            const cr = Number(s.cacheReadTokens) || 0;
+            const out = Number(s.outputTokens) || 0;
+            const tok = Number(s.totalTokens) || inp + cr + out;
+            const cost = Number(s.estimatedCostUsd) || 0;
+            if (Number.isFinite(w5.startMs) && Number.isFinite(w5.endMs) && s._ts >= w5.startMs && s._ts < w5.endMs) {
+              sCost += cost;
+              sTok += tok;
+            }
+            if (Number.isFinite(w7.startMs) && Number.isFinite(w7.endMs) && s._ts >= w7.startMs && s._ts < w7.endMs) {
+              wCost += cost;
+              wTok += tok;
+            }
+          }
+        }
+      }
+      return {
+        ...acc,
+        sessionWindowCostUsd: roundUsd(sCost),
+        sessionWindowTokens: sTok,
+        weekWindowCostUsd: roundUsd(wCost),
+        weekWindowTokens: wTok,
+      };
+    });
   const avg = (vals) => (vals.length > 0 ? Math.round((vals.reduce((s, n) => s + n, 0) / vals.length) * 10) / 10 : null);
-  const sRems = accounts.map((a) => a.sessionRemainingPct).filter((v) => v !== null);
-  const wRems = accounts.map((a) => a.weekRemainingPct).filter((v) => v !== null);
-  const sessionRemainingPct = avg(sRems);
-  const weekRemainingPct = avg(wRems);
+  const sAccs = accounts.filter((a) => a.sessionRemainingPct !== null);
+  const wAccs = accounts.filter((a) => a.weekRemainingPct !== null);
+  const sessionRemainingPct = avg(sAccs.map((a) => a.sessionRemainingPct));
+  const weekRemainingPct = avg(wAccs.map((a) => a.weekRemainingPct));
   const sessionUsedPct = sessionRemainingPct !== null ? clampPct(100 - sessionRemainingPct) : null;
   const weekUsedPct = weekRemainingPct !== null ? clampPct(100 - weekRemainingPct) : null;
+  const sessionWindowCostUsd = sAccs.length > 0 ? roundUsd(sAccs.reduce((sum, a) => sum + (a.sessionWindowCostUsd || 0), 0)) : undefined;
+  const sessionWindowTokens = sAccs.length > 0 ? sAccs.reduce((sum, a) => sum + (a.sessionWindowTokens || 0), 0) : undefined;
+  const weekWindowCostUsd = wAccs.length > 0 ? roundUsd(wAccs.reduce((sum, a) => sum + (a.weekWindowCostUsd || 0), 0)) : undefined;
+  const weekWindowTokens = wAccs.length > 0 ? wAccs.reduce((sum, a) => sum + (a.weekWindowTokens || 0), 0) : undefined;
 
   let earliestSessionMs = Infinity;
   let earliestWeekMs = Infinity;
@@ -231,6 +294,8 @@ export function aggregateClaudePoolQuota(peerState, nowMs = Date.now(), targetSo
     weekRemainingPct,
     sessionUsedPct,
     weekUsedPct,
+    ...(sessionWindowCostUsd !== undefined ? { sessionWindowCostUsd, sessionWindowTokens } : {}),
+    ...(weekWindowCostUsd !== undefined ? { weekWindowCostUsd, weekWindowTokens } : {}),
     anyLimitHit: accounts.some((a) => Boolean(a.limitHit)),
     allLimitHit: accounts.length > 0 && accounts.every((a) => Boolean(a.limitHit)),
     ...(Number.isFinite(earliestSessionMs) ? { earliestSessionResetAt: new Date(earliestSessionMs).toISOString() } : {}),
@@ -397,7 +462,7 @@ function summarizeClaudeEntries(entries, { sourceId, label, qwMode = "7d", nowMs
 export function buildClaudeAccountSummaryCards(peerState, { qwMode = "7d", nowMs = Date.now(), getConvIndex = fallbackConvIndex, matchesModel = null } = {}) {
   const groups = groupClaudeAccounts(peerState);
   return groups.map((g) => {
-    const accQuota = aggregateClaudePoolQuota(peerState, nowMs, g.sourceId);
+    const accQuota = aggregateClaudePoolQuota(peerState, nowMs, g.sourceId, { getConvIndex });
     return summarizeClaudeEntries(g.entries, {
       sourceId: g.sourceId,
       label: g.label,

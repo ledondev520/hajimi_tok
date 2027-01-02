@@ -1,15 +1,16 @@
 /**
- * Input: DataSourceInfo、SourcePoolQuotaBadge、ClaudePoolQuotaStatus 与 PeerSyncStatus 类型、@/lib/format 与 @/lib/quotaForecast 格式化工具、@/components/KpiWeeklyQuotaBar 固定周期格式化函数、@/components/ui/tooltip 与 lucide-react 图标。
- * Output: 导出 SourceSwitcherBar 单行横滑极简多账号切换条与多机设备切换条（账号条采用统一横滑交互承载全部、Antigravity、Pi Ultra 与独立分开的各 Claude 账号胶囊，支持邮箱打码/开闭眼切换、就地自定义账号别名持久化、5h/7d 双窗余量直览，且独立 Claude 账号与“全部”总账严格隔离）及可复用的别名/邮箱脱敏读写工具。
+ * Input: DataSourceInfo、HostDeviceSummary、SourcePoolQuotaBadge、ClaudePoolQuotaStatus 与 PeerSyncStatus 类型、@/lib/format 与 @/lib/quotaForecast 格式化及满额反算工具、@/components/DeviceSwitcherRow、@/components/KpiWeeklyQuotaBar 固定周期格式化函数、@/components/ui/tooltip 与 lucide-react 图标。
+ * Output: 导出 SourceSwitcherBar 单行横滑极简多账号切换条与多机设备切换条（默认隐藏已用完的 Pi 池并支持一键按需展开、账号条统一横滑承载全部/Antigravity/Pi/独立 Claude 账号并支持 5h+7d 满额提示、设备条拆显「全部 + 本机 + 各活跃副机」与各自消耗）及可复用的别名/邮箱脱敏读写工具。
  * Pos: 看板顶部紧凑账号与多机双层状态条层（src/components/SourceSwitcherBar.tsx），与家庭车账号选择器共享自定义短名与邮箱隐私开关。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
 import { memo, useEffect, useRef, useState } from "react";
-import { Check, CloudDownload, Eye, EyeOff, Laptop, Layers, Monitor, Pencil, Terminal, Users, X } from "lucide-react";
-import type { DataSourceInfo, PeerSyncStatus, SourcePoolQuotaBadge } from "@/types/telemetry";
+import { Check, Eye, EyeOff, Layers, Monitor, Pencil, Terminal, Users } from "lucide-react";
+import type { DataSourceInfo, HostDeviceSummary, PeerSyncStatus, SourcePoolQuotaBadge } from "@/types/telemetry";
 import { formatDateTime, formatPercent, formatTokens, formatUsd } from "@/lib/format";
-import { formatPeerAgeShort } from "@/lib/quotaForecast";
+import { computeClaudeWindowProjection } from "@/lib/quotaForecast";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { DeviceSwitcherRow } from "@/components/DeviceSwitcherRow";
 import { formatThirdPartyWindowLabel } from "@/components/KpiWeeklyQuotaBar";
 
 /** SourceSwitcherBar 组件入参 */
@@ -19,13 +20,15 @@ export interface SourceSwitcherBarProps {
   onSelectSource: (sourceId: string) => void; // 切换数据源回调
   activeModel?: string; // 可选：顶栏当前激活的模型/配额池筛选（非空时隐藏当前筛选下零流量的非选中账号）
   peerStatuses?: PeerSyncStatus[]; // 可选：远端副机实时同步健康状态清单
-  activePeer?: string; // 可选：当前单独聚焦查看的远端副机 peerId（空串表示全部设备汇总）
-  onSelectPeer?: (peerId: string) => void; // 可选：点击副机徽标切换单机视角或再次点击返回全部汇总
-  localTotalTokens?: number; // 可选：当前视图主看板本机消耗 Token（用于多机条悬浮提示本机已计入）
+  hostDevice?: HostDeviceSummary; // 可选：本机（宿主主机）在窗消耗摘要（存在副机时用于拆显「本机」胶囊）
+  activePeer?: string; // 可选：当前单独聚焦查看的设备（"local" 为本机、peerId 为副机、空串为全部设备）
+  onSelectPeer?: (peerId: string) => void; // 可选：点击本机/副机徽标切换单机视角或再次点击返回全部汇总
+  localTotalTokens?: number; // 可选：当前视图主看板本机消耗 Token（兼容旧快照无 hostDevice 时兜底）
 }
 
 const SOURCE_ALIAS_STORAGE_KEY = "mitok_source_aliases_v1";
 const SOURCE_EMAIL_VISIBLE_KEY = "mitok_source_show_email_v1";
+const SOURCE_SHOW_EXHAUSTED_PI_KEY = "mitok_show_exhausted_pi_v1";
 export const SOURCE_PREFS_EVENT = "mitok-source-prefs-changed";
 
 /** 对邮箱执行隐私打码（如 alice123456@example.com -> al***@example.com） */
@@ -76,6 +79,16 @@ export function writeStoredShowEmail(next: boolean): void {
   if (typeof window === "undefined") return;
   try { window.localStorage.setItem(SOURCE_EMAIL_VISIBLE_KEY, next ? "1" : "0"); } catch { /* ignore */ }
   window.dispatchEvent(new Event(SOURCE_PREFS_EVENT));
+}
+
+function readStoredShowExhaustedPi(): boolean {
+  if (typeof window === "undefined") return false;
+  try { return window.localStorage.getItem(SOURCE_SHOW_EXHAUSTED_PI_KEY) === "1"; } catch { return false; }
+}
+
+function writeStoredShowExhaustedPi(next: boolean): void {
+  if (typeof window === "undefined") return;
+  try { window.localStorage.setItem(SOURCE_SHOW_EXHAUSTED_PI_KEY, next ? "1" : "0"); } catch { /* ignore */ }
 }
 
 /** 将周剩余百分比格式化为紧凑文本（整数去 .0，小数保留 1 位） */
@@ -158,84 +171,6 @@ function InlineQuotaBadge({
   );
 }
 
-/** 单个远端副机同步健康与单机视角切换徽标（常态线性图标、选中态加粗高亮，再次点击退出单机视角） */
-function PeerStatusChip({
-  peer,
-  active = false,
-  onToggle,
-}: {
-  peer: PeerSyncStatus;
-  active?: boolean;
-  onToggle?: () => void;
-}) {
-  const dotCls =
-    peer.status === "online"
-      ? "bg-emerald-500"
-      : peer.status === "stale"
-        ? "bg-amber-500"
-        : "bg-slate-400 dark:bg-slate-500";
-  const statusText =
-    peer.status === "online" ? "在线" : peer.status === "stale" ? "同步滞后" : "离线";
-  const chipCls = active
-    ? "border-[var(--theme-accent-border)] bg-[var(--theme-accent-soft)] text-[var(--theme-text)] shadow-[0_1px_2px_rgba(0,0,0,0.04)]"
-    : "border-[var(--theme-border)] bg-[var(--theme-surface-solid)] text-[var(--theme-text-secondary)] hover:border-[var(--theme-border-strong)] hover:bg-[var(--theme-surface-elevated)]";
-  const content = (
-    <>
-      <span className={`size-1.5 shrink-0 rounded-full ${dotCls}`} />
-      <CloudDownload
-        className={`size-3 shrink-0 ${active ? "text-[var(--theme-accent-ink)]" : "text-[var(--theme-text-muted)]"}`}
-        strokeWidth={active ? 2.3 : 1.75}
-      />
-      <span className={`max-w-[96px] truncate font-sans text-[11px] ${active ? "font-semibold" : "font-medium"} text-[var(--theme-text)]`}>
-        {peer.label}
-      </span>
-      <span className="shrink-0 text-[10px] text-[var(--theme-text-muted)]">
-        {formatPeerAgeShort(peer.ageMs).replace(/前$/, "")}
-      </span>
-      {active && <X className="size-2.5 shrink-0 text-[var(--theme-accent-ink)] opacity-75" strokeWidth={2.2} />}
-    </>
-  );
-  return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        {onToggle ? (
-          <button
-            type="button"
-            aria-pressed={active}
-            aria-label={active ? `退出 ${peer.label} 独立视图` : `查看 ${peer.label} 独立数据`}
-            onClick={onToggle}
-            className={`inline-flex h-7 max-w-full cursor-pointer items-center gap-1.5 rounded-lg border px-2 font-mono text-[10.5px] transition-colors tabular-nums ${chipCls}`}
-          >
-            {content}
-          </button>
-        ) : (
-          <span className={`inline-flex h-7 max-w-full cursor-default items-center gap-1.5 rounded-lg border px-2 font-mono text-[10.5px] tabular-nums ${chipCls}`}>
-            {content}
-          </span>
-        )}
-      </TooltipTrigger>
-      <TooltipContent className="space-y-1 p-2.5 text-[11px] tabular-nums">
-        <div className="flex items-center justify-between gap-4 font-semibold">
-          <span>{peer.label}（{peer.peerId}）</span>
-          <span className="font-mono text-[10px] opacity-80">{statusText}</span>
-        </div>
-        <div className="font-mono text-[10.5px]">
-          最近同步：{peer.syncedAt ? formatDateTime(peer.syncedAt) : "未知"}（{formatPeerAgeShort(peer.ageMs)}）
-        </div>
-        <div className="text-[10.5px] opacity-85">
-          在窗会话 {peer.conversationCount} 条 ·{" "}
-          {peer.hasLifetimeBaseline ? "已同步全历史基线" : "待补充全历史基线（副机拉最新代码推一次即可）"}
-        </div>
-        {onToggle && (
-          <div className="border-t border-white/15 pt-1 text-[10px] opacity-80">
-            {active ? "当前仅显示该设备 · 再次点击返回全部汇总" : "点击单独查看该设备数据"}
-          </div>
-        )}
-      </TooltipContent>
-    </Tooltip>
-  );
-}
-
 /**
  * 职责：渲染上下分离的多账号切换条与多机设备切换条（账号与设备解耦，各自独享整行横滑宽度，绝不互相挤压）。
  * 参数：props — sources 数据源清单、activeSource 当前选中项、onSelectSource 切换回调、可选 peerStatuses 副机状态、activePeer/onSelectPeer 单机切换回调与 localTotalTokens。
@@ -247,12 +182,14 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
   onSelectSource,
   activeModel = "",
   peerStatuses = [],
+  hostDevice,
   activePeer = "",
   onSelectPeer,
   localTotalTokens,
 }: SourceSwitcherBarProps) {
   const [aliases, setAliases] = useState<Record<string, string>>(() => readStoredSourceAliases());
   const [showEmail, setShowEmail] = useState<boolean>(() => readStoredShowEmail());
+  const [showExhaustedPi, setShowExhaustedPi] = useState<boolean>(() => readStoredShowExhaustedPi());
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftName, setDraftName] = useState("");
   const railTrackRef = useRef<HTMLDivElement | null>(null);
@@ -289,22 +226,37 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
   const activeModelKey = (activeModel || "").trim();
   const hasTraffic = (s: DataSourceInfo) =>
     s.totalTokens > 0 || s.callCount > 0 || s.estimatedCostUsd > 0;
-  const visibleSources = activeModelKey
-    ? (sources || []).filter((s) => {
-        if (s.id === activeSource) return true;
-        if (activeModelKey === "pool:claude") {
-          return s.kind === "claude" || hasTraffic(s) || Boolean(s.weeklyQuota?.claude);
-        }
-        if (activeModelKey === "pool:gemini") {
-          if (s.kind === "claude") return false;
-          return hasTraffic(s) || Boolean(s.weeklyQuota?.gemini) || (s.kind === "pi" && Boolean(s.thirdPartyQuota));
-        }
-        return hasTraffic(s);
-      })
-    : (sources || []);
+  const isExhaustedPi = (s: DataSourceInfo) =>
+    s.kind === "pi" && Boolean(s.thirdPartyQuota?.limitReached);
+  const allSources = sources || [];
+  const exhaustedPiRelevant = activeModelKey !== "pool:claude"
+    ? allSources.filter((s) => isExhaustedPi(s))
+    : [];
+  const visibleSources = allSources.filter((s) => {
+    if (s.id === activeSource) return true;
+    if (isExhaustedPi(s) && !showExhaustedPi) return false;
+    if (!activeModelKey) return true;
+    if (activeModelKey === "pool:claude") {
+      return s.kind === "claude" || hasTraffic(s) || Boolean(s.weeklyQuota?.claude);
+    }
+    if (activeModelKey === "pool:gemini") {
+      if (s.kind === "claude") return false;
+      return hasTraffic(s) || Boolean(s.weeklyQuota?.gemini) || (s.kind === "pi" && Boolean(s.thirdPartyQuota && !s.thirdPartyQuota.limitReached));
+    }
+    return hasTraffic(s);
+  });
+  const hiddenExhaustedPiCount = exhaustedPiRelevant.filter((s) => !visibleSources.includes(s)).length;
   const hasMultiSources = Boolean(visibleSources.length > 1 || (activeSource && activeSource !== "all" && visibleSources.length > 0));
   const hasPeers = peerStatuses.length > 0;
   if (!hasMultiSources && !hasPeers) return null;
+
+  const toggleShowExhaustedPi = () => {
+    setShowExhaustedPi((prev) => {
+      const next = !prev;
+      writeStoredShowExhaustedPi(next);
+      return next;
+    });
+  };
 
   const toggleShowEmail = () => {
     setShowEmail((prev) => {
@@ -332,68 +284,27 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
     setDraftName(aliases[src.id] || src.label);
   };
 
-  const renderPeerRow = () => {
-    const isAllDevices = !activePeer;
-    return (
-      <section
-        aria-label="多机设备切换"
-        className="theme-account-rail flex flex-nowrap items-center gap-1 overflow-x-auto rounded-xl border px-1.5 py-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-      >
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <button
-              type="button"
-              aria-pressed={isAllDevices}
-              onClick={onSelectPeer ? () => onSelectPeer("") : undefined}
-              className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg border px-2 text-xs whitespace-nowrap transition-all tabular-nums ${
-                onSelectPeer ? "cursor-pointer" : "cursor-default"
-              } ${
-                isAllDevices
-                  ? "border-[var(--theme-accent-border)] bg-[var(--theme-accent-soft)] font-semibold text-[var(--theme-text)] shadow-[0_1px_2px_rgba(0,0,0,0.04)]"
-                  : "border-transparent text-[var(--theme-text-secondary)] hover:bg-[var(--theme-surface-elevated)] hover:text-[var(--theme-text)]"
-              }`}
-            >
-              <span className={`size-1.5 shrink-0 rounded-full ${isAllDevices ? "bg-[var(--theme-accent)]" : "bg-[var(--theme-border-strong)]"}`} />
-              <Laptop className="size-3.5 shrink-0 text-[var(--theme-text-muted)]" />
-              <span>全部</span>
-            </button>
-          </TooltipTrigger>
-          <TooltipContent className="space-y-1 p-2.5 text-[11px] tabular-nums">
-            <div className="font-semibold">全部设备（本机 + {peerStatuses.length} 台副机）</div>
-            {typeof localTotalTokens === "number" && localTotalTokens > 0 && (
-              <div className="font-mono text-[10.5px]">本机已计入：{formatTokens(localTotalTokens)}</div>
-            )}
-            <div className="text-[10.5px] opacity-80">点副机单看该设备</div>
-          </TooltipContent>
-        </Tooltip>
-
-        <span className="mx-0.5 h-3.5 w-px shrink-0 bg-[var(--theme-border)]" />
-
-        {peerStatuses.map((p) => {
-          const isActive = Boolean(activePeer && activePeer === p.peerId);
-          return (
-            <PeerStatusChip
-              key={p.peerId}
-              peer={p}
-              active={isActive}
-              onToggle={onSelectPeer ? () => onSelectPeer(isActive ? "" : p.peerId) : undefined}
-            />
-          );
-        })}
-      </section>
-    );
-  };
+  const peerRowNode = hasPeers ? (
+    <DeviceSwitcherRow
+      peerStatuses={peerStatuses}
+      hostDevice={hostDevice}
+      activePeer={activePeer}
+      onSelectPeer={onSelectPeer}
+      localTotalTokens={localTotalTokens}
+    />
+  ) : null;
 
   if (!hasMultiSources) {
-    return renderPeerRow();
+    return peerRowNode;
   }
 
   const mainSources = visibleSources.filter((s) => s.kind !== "claude");
   const claudeSources = visibleSources.filter((s) => s.kind === "claude");
-  const allCostUsd = mainSources.reduce((sum, s) => sum + s.estimatedCostUsd, 0);
-  const allTokens = mainSources.reduce((sum, s) => sum + s.totalTokens, 0);
-  const allTodayCostUsd = mainSources.reduce((sum, s) => sum + s.todayEstimatedCostUsd, 0);
-  const allCalls = mainSources.reduce((sum, s) => sum + s.callCount, 0);
+  const allMainScope = allSources.filter((s) => s.kind !== "claude");
+  const allCostUsd = allMainScope.reduce((sum, s) => sum + s.estimatedCostUsd, 0);
+  const allTokens = allMainScope.reduce((sum, s) => sum + s.totalTokens, 0);
+  const allTodayCostUsd = allMainScope.reduce((sum, s) => sum + s.todayEstimatedCostUsd, 0);
+  const allCalls = allMainScope.reduce((sum, s) => sum + s.callCount, 0);
   const isAllActive = !activeSource || activeSource === "all";
   const hasMergedAccount = mainSources.some((s) => s.mergedKinds && s.mergedKinds.length > 1);
   const hasAnyEmail = mainSources.some((s) => Boolean(s.accountEmail));
@@ -603,13 +514,17 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
           {isClaudePool && (
             <div className="space-y-0.5 border-t border-white/15 pt-1 font-mono text-[10px] opacity-90">
               {claudeQ?.accounts?.length ? (
-                claudeQ.accounts.map((acc) => (
-                  <div key={acc.host}>
-                    {claudeQ.accounts.length > 1 ? `${acc.label}：` : ""}5h 余 {acc.sessionRemainingPct !== null ? formatQuotaPct(acc.sessionRemainingPct) : "--"}
-                    {acc.sessionResetsAt ? ` (${formatDateTime(acc.sessionResetsAt).slice(6, 11)})` : ""} · 7d 余 {acc.weekRemainingPct !== null ? formatQuotaPct(acc.weekRemainingPct) : "--"}
-                    {acc.weekResetsAt ? ` (重置 ${formatDateTime(acc.weekResetsAt).slice(0, 11)})` : ""}
-                  </div>
-                ))
+                claudeQ.accounts.map((acc) => {
+                  const sP = computeClaudeWindowProjection(acc.sessionRemainingPct, acc.sessionWindowCostUsd, acc.sessionWindowTokens);
+                  const wP = computeClaudeWindowProjection(acc.weekRemainingPct, acc.weekWindowCostUsd, acc.weekWindowTokens);
+                  return (
+                    <div key={acc.host}>
+                      {claudeQ.accounts.length > 1 ? `${acc.label}：` : ""}5h 余 {acc.sessionRemainingPct !== null ? formatQuotaPct(acc.sessionRemainingPct) : "--"}
+                      {sP ? ` (满≈${formatUsd(sP.fullCostUsd)})` : ""} · 7d 余 {acc.weekRemainingPct !== null ? formatQuotaPct(acc.weekRemainingPct) : "--"}
+                      {wP ? ` (满≈${formatUsd(wP.fullCostUsd)})` : ""}
+                    </div>
+                  );
+                })
               ) : (
                 <div>独立 Claude 订阅账号（等待限额同步）</div>
               )}
@@ -680,6 +595,25 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
           {claudeSources.map(renderSourcePill)}
         </div>
 
+        {(hiddenExhaustedPiCount > 0 || (showExhaustedPi && exhaustedPiRelevant.length > 0)) && (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                aria-pressed={showExhaustedPi}
+                aria-label={showExhaustedPi ? "隐藏已用完的 Pi 池" : `显示 ${hiddenExhaustedPiCount} 个已用完的 Pi 池`}
+                onClick={toggleShowExhaustedPi}
+                className="inline-flex h-7 shrink-0 cursor-pointer items-center rounded-lg border border-transparent px-1.5 font-mono text-[10px] text-[var(--theme-text-muted)] transition-colors hover:border-[var(--theme-border)] hover:bg-[var(--theme-surface-elevated)] hover:text-[var(--theme-text)]"
+              >
+                {showExhaustedPi ? "隐已用完" : `+${hiddenExhaustedPiCount}`}
+              </button>
+            </TooltipTrigger>
+            <TooltipContent className="text-[11px]">
+              {showExhaustedPi ? "点击重新隐藏已用完的 Pi 池" : `已隐藏 ${hiddenExhaustedPiCount} 个已用完的 Pi 池（点击展开查看）`}
+            </TooltipContent>
+          </Tooltip>
+        )}
+
         {hasAnyEmail && (
           <Tooltip>
             <TooltipTrigger asChild>
@@ -699,7 +633,7 @@ export const SourceSwitcherBar = memo(function SourceSwitcherBar({
           </Tooltip>
         )}
       </section>
-      {hasPeers && renderPeerRow()}
+      {peerRowNode}
     </div>
   );
 });

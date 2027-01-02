@@ -171,7 +171,7 @@ export function mergePeerLedgersIntoSummary(baseView, peerState, opts = {}) {
   const baseSources = Array.isArray(baseView.sources) ? baseView.sources : [];
   const keyIdx = buildAccountKeyIndex(baseSources);
   const qwMode = String(baseView.quotaWindow?.mode || "all").trim();
-  const claudeQuota = isClaudeView ? aggregateClaudePoolQuota(peerState, nowMs, sourceParam) : null;
+  const claudeQuota = isClaudeView ? aggregateClaudePoolQuota(peerState, nowMs, sourceParam, { getConvIndex: getPeerConvIndex }) : null;
   const claudeCards = buildClaudeAccountSummaryCards(peerState, { qwMode, nowMs, getConvIndex: getPeerConvIndex, matchesModel: modelQuery ? (mn, mi) => matchesModelQuery(mn, mi, modelQuery) : null });
 
   // 预扫描匹配副机的配额快照，以便在过滤步明细前就确定唯一权威 7d 窗口边界

@@ -9,7 +9,8 @@ import zlib from "node:zlib";
 import { isClaudeOnlyPeer, isClaudePeerAcc, isClaudeSourceId } from "./claudePool.mjs";
 import { matchesModelQuery } from "./modelPools.mjs";
 import { collapseConversationsForWire } from "./summaryWire.mjs";
-export { collapseConversationsForWire };
+import { buildRemotePeerSyncStatuses, buildSourceLookup, resolvePeerAccTargetId } from "./localPeerScope.mjs";
+export { collapseConversationsForWire, buildRemotePeerSyncStatuses };
 
 const SEALED_WINDOW_RE = /^window:(\d+):(\d+)$/;
 const SEALED_GRACE_MS = 5 * 60_000;
@@ -527,120 +528,6 @@ export function buildSyntheticConversationDetail(snap, convId, source) {
     return { ...found, steps, toolUsageCounts: {} };
   }
   return null;
-}
-
-const PEER_ONLINE_MAX_AGE_MS = 30 * 60_000;
-const PEER_STALE_MAX_AGE_MS = 6 * 3_600_000;
-
-function buildSourceLookup(sources) {
-  const keyToSource = new Map();
-  const sourceById = new Map();
-  const cmp = (a, b) => (a.id === b.id ? 0 : a.id === "native" ? -1 : b.id === "native" ? 1 : a.id.localeCompare(b.id));
-  for (const s of Array.isArray(sources) ? sources : []) {
-    if (!s?.id) continue;
-    sourceById.set(s.id, s);
-    const ak = typeof s.accountKey === "string" ? s.accountKey.trim() : "";
-    if (!ak) continue;
-    const prev = keyToSource.get(ak);
-    if (!prev || cmp(s, prev) < 0) keyToSource.set(ak, s);
-  }
-  return { keyToSource, sourceById };
-}
-
-function resolvePeerAccTargetId(acc, peerId, keyToSource, sourceById) {
-  if (acc?.kind === "pi" || String(acc?.sourceId || "").startsWith("pi:")) {
-    return acc.sourceId && sourceById.has(acc.sourceId) ? acc.sourceId : `peer:${peerId}:${acc.sourceId || "pi:google-ai-ultra"}`;
-  }
-  const ak = typeof acc?.accountKey === "string" ? acc.accountKey.trim() : "";
-  if (ak) return keyToSource.has(ak) ? keyToSource.get(ak).id : `peer:${peerId}:${acc.sourceId || "default"}`;
-  if (acc?.targetSourceId && sourceById.has(acc.targetSourceId)) return acc.targetSourceId;
-  if (acc?.sourceId && sourceById.has(acc.sourceId)) return acc.sourceId;
-  return `peer:${peerId}:${acc?.sourceId || "default"}`;
-}
-
-/** 从云端 peerStore 状态提取各台副机的同步健康摘要（与本机 peerLedger.ts 保持一致阈值；传入 scope 时按当前源/周期/模型过滤，仅保留有数据的副机） */
-export function buildRemotePeerSyncStatuses(peerState, nowMs = Date.now(), scope = null) {
-  const peers = peerState?.peers && typeof peerState.peers === "object" ? Object.values(peerState.peers) : [];
-  if (peers.length === 0) return [];
-  const sourceParam = scope ? String(scope.sourceParam || "all").trim() || "all" : "";
-  if (isClaudeSourceId(sourceParam)) return [];
-  const modelQuery = scope ? String(scope.modelQuery || "").trim() : "";
-  const { keyToSource, sourceById } = scope ? buildSourceLookup(scope.baseSources) : { keyToSource: new Map(), sourceById: new Map() };
-  const qw = scope?.quotaWindow;
-  const qwMode = String(qw?.mode || "all").trim();
-  const baseStartMs = qw?.windowStart ? Date.parse(qw.windowStart) : NaN;
-  const baseEndMs = qw?.windowEnd ? Date.parse(qw.windowEnd) : NaN;
-  const isUnboundedIdle = Boolean(scope && qw && qwMode !== "all" && !Number.isFinite(baseStartMs) && !Number.isFinite(baseEndMs));
-  const mergedIdsByPeer = new Map();
-  if (Array.isArray(scope?.mergedConversations)) {
-    for (const c of scope.mergedConversations) {
-      if (!c?.peerId || !c.conversationId) continue;
-      if ((Number(c.totalTokens) || 0) <= 0 && (Number(c.callCount) || 0) <= 0) continue;
-      let set = mergedIdsByPeer.get(c.peerId);
-      if (!set) { set = new Set(); mergedIdsByPeer.set(c.peerId, set); }
-      set.add(c.conversationId);
-    }
-  }
-  const out = [];
-  for (const p of peers) {
-    if (!p || typeof p !== "object" || !Array.isArray(p.accounts) || isClaudeOnlyPeer(p)) continue;
-    const peerId = String(p.peerId || "").trim() || "peer";
-    const syncedAt = typeof p.syncedAt === "string" ? p.syncedAt : "";
-    const syncedMs = Date.parse(syncedAt);
-    const ageMs = Number.isFinite(syncedMs) ? Math.max(0, nowMs - syncedMs) : -1;
-    const status =
-      ageMs >= 0 && ageMs <= PEER_ONLINE_MAX_AGE_MS
-        ? "online"
-        : ageMs >= 0 && ageMs <= PEER_STALE_MAX_AGE_MS
-          ? "stale"
-          : "offline";
-    let conversationCount = 0;
-    let hasLifetimeBaseline = false;
-    if (!scope) {
-      for (const acc of p.accounts) {
-        if (Array.isArray(acc?.conversations)) conversationCount += acc.conversations.length;
-        if (Number.isFinite(Number(acc?.lifetimeTotalTokens)) && Number(acc?.lifetimeTotalTokens) > 0) hasLifetimeBaseline = true;
-      }
-    } else {
-      const matchedIds = new Set(mergedIdsByPeer.get(peerId) || []);
-      for (const acc of p.accounts) {
-        if (isClaudePeerAcc(acc)) continue;
-        if (Number.isFinite(Number(acc?.lifetimeTotalTokens)) && Number(acc?.lifetimeTotalTokens) > 0) hasLifetimeBaseline = true;
-        if (!Array.isArray(acc?.conversations) || acc.conversations.length === 0) continue;
-        const targetId = resolvePeerAccTargetId(acc, peerId, keyToSource, sourceById);
-        if (sourceParam !== "all" && targetId !== sourceParam) continue;
-        const sw = scope.sourceWindows?.[targetId];
-        const sMs = sw && Number.isFinite(sw.startMs) ? sw.startMs : baseStartMs;
-        const eMs = sw && Number.isFinite(sw.endMs) ? sw.endMs : baseEndMs;
-        if (isUnboundedIdle && !Number.isFinite(sMs) && !Number.isFinite(eMs)) continue;
-        for (const conv of acc.conversations) {
-          if (!conv?.conversationId || matchedIds.has(conv.conversationId)) continue;
-          const idx = getPeerConvIndex(conv);
-          if (idx.steps.length === 0) continue;
-          if (Number.isFinite(sMs) && idx.maxTs < sMs) continue;
-          if (Number.isFinite(eMs) && idx.minTs >= eMs) continue;
-          const hit = idx.steps.some((st) => {
-            if (Number.isFinite(sMs) && st._ts < sMs) return false;
-            if (Number.isFinite(eMs) && st._ts >= eMs) return false;
-            return matchesModelQuery(st.modelName || conv.primaryModel || "", st.modelId || "", modelQuery);
-          });
-          if (hit) matchedIds.add(conv.conversationId);
-        }
-      }
-      conversationCount = matchedIds.size;
-      if (conversationCount === 0) continue;
-    }
-    out.push({
-      peerId,
-      label: (typeof p.label === "string" && p.label.trim()) || peerId,
-      syncedAt,
-      ageMs,
-      status,
-      conversationCount,
-      hasLifetimeBaseline,
-    });
-  }
-  return out.sort((a, b) => a.peerId.localeCompare(b.peerId));
 }
 
 /** 剥离同源 /assets/* 上的 crossorigin（避免 Safari 为匿名连接重做跨洋第二次 TLS 握手；保持外链 CSS 独立缓存，确保 GET / 维持 ~2KB 单包直出） */

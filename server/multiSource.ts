@@ -37,7 +37,7 @@ import {
 } from "./multiSourceHelpers";
 import { DEFAULT_MODEL_PRICING } from "./pricing";
 import {
-  buildLifetimeSummaryPatch, createPeerLedgerScanner, getPeerFilesSignature,
+  buildLifetimeSummaryPatch, collectActiveDeviceStats, createPeerLedgerScanner, getPeerFilesSignature,
   hashAccountEmail, readPeerLifetimeExtraTokens, readPeerLiveQuotaSnapshots, readPeerSyncStatuses, resolvePeersDir, type PeerAccountMatch,
 } from "./peerLedger";
 import { computePerPoolQuotaRanges } from "./quotaCycle";
@@ -60,17 +60,6 @@ function mergeAllAvailable7dCycles(lead?: QuotaCycleOption[], merged?: QuotaCycl
   const earliestLead = lead[lead.length - 1].startMs;
   const earlier = (merged ?? []).filter((c) => !c.isCurrent && c.totalTokens > 0 && c.endMs <= earliestLead + 60_000);
   return [...lead, ...earlier];
-}
-
-/** 统计当前视图下有实际消耗的各副机会话数（用于隐藏无数据的空副机徽标） */
-function collectActivePeerCounts(conversations: Array<{ peerId?: string; totalTokens?: number; callCount?: number }>): Map<string, number> {
-  const counts = new Map<string, number>();
-  for (const c of conversations) {
-    if (!c.peerId) continue;
-    if ((c.totalTokens ?? 0) <= 0 && (c.callCount ?? 0) <= 0) continue;
-    counts.set(c.peerId, (counts.get(c.peerId) ?? 0) + 1);
-  }
-  return counts;
 }
 
 /**
@@ -316,9 +305,10 @@ function buildMultiSourceProvider(
         const peerRefConvs = filterOpts.peer
           ? base.getSummary({ ...filterOpts, peer: undefined, nodeLimit: 0 }).conversations
           : s.conversations;
-        const peerStatuses = readPeerSyncStatuses(peersDir, filterOpts.nowMs, collectActivePeerCounts(peerRefConvs));
-        const peerKey = peerStatuses.map((p) => `${p.peerId}:${p.syncedAt}:${p.status}:${p.conversationCount}`).join(",");
-        const cacheKey = `${singleWeeklyKey}|${peerKey}|${tpq?.usedUsd ?? ""}|${tpq?.rateLimit429Count ?? 0}`;
+        const { peerStats, hostDevice } = collectActiveDeviceStats(peerRefConvs);
+        const peerStatuses = readPeerSyncStatuses(peersDir, filterOpts.nowMs, peerStats);
+        const peerKey = peerStatuses.map((p) => `${p.peerId}:${p.syncedAt}:${p.status}:${p.conversationCount}:${p.totalTokens ?? 0}`).join(",");
+        const cacheKey = `${singleWeeklyKey}|${peerKey}|${hostDevice.totalTokens}|${tpq?.usedUsd ?? ""}|${tpq?.rateLimit429Count ?? 0}`;
         const hit = singleAssembledCache.get(s);
         if (hit && hit.key === cacheKey) return hit.payload;
         const lt = singleScanner ? readLifetimePatch(singleScanner.scan(false).conversations, singlePeerMatch ?? { matchAll: true }) : undefined;
@@ -326,7 +316,7 @@ function buildMultiSourceProvider(
           ...s,
           ...(lt ?? {}),
           ...(tpq ? { thirdPartyQuota: tpq } : {}),
-          ...(peerStatuses.length > 0 ? { peerStatuses } : {}),
+          ...(peerStatuses.length > 0 ? { peerStatuses, hostDevice } : {}),
           activeSource: only.id,
           sources: [buildSourceInfo(onlyEntry, s, wq, tpq)],
         };
@@ -684,7 +674,8 @@ function buildMultiSourceProvider(
             : (targetEntry ? targetEntry.provider : mergedProvider).getSummary({ ...baseOpts, peer: undefined, nodeLimit: 0 })
           ).conversations
         : payload.conversations;
-      const peerStatuses = readPeerSyncStatuses(peersDir, nowMs, collectActivePeerCounts(peerRefConvs));
+      const { peerStats, hostDevice } = collectActiveDeviceStats(peerRefConvs);
+      const peerStatuses = readPeerSyncStatuses(peersDir, nowMs, peerStats);
       const activeThirdPartyQuota = targetEntry?.meta.kind === "pi"
         ? getThirdPartyQuotaForEntry(targetEntry, baseOpts.nowMs)
         : undefined;
@@ -692,7 +683,7 @@ function buildMultiSourceProvider(
         ...payload,
         ...lt,
         ...(activeThirdPartyQuota ? { thirdPartyQuota: activeThirdPartyQuota } : {}),
-        ...(peerStatuses.length > 0 ? { peerStatuses } : {}),
+        ...(peerStatuses.length > 0 ? { peerStatuses, hostDevice } : {}),
         activeSource,
         sources,
       };
