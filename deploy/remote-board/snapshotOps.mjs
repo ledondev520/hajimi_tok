@@ -558,14 +558,14 @@ export function buildRemotePeerSyncStatuses(peerState, nowMs = Date.now(), scope
   const baseStartMs = qw?.windowStart ? Date.parse(qw.windowStart) : NaN;
   const baseEndMs = qw?.windowEnd ? Date.parse(qw.windowEnd) : NaN;
   const isUnboundedIdle = Boolean(scope && qw && qwMode !== "all" && !Number.isFinite(baseStartMs) && !Number.isFinite(baseEndMs));
-  const mergedIdsByPeer = new Map();
+  const mergedStatsByPeer = new Map();
   if (Array.isArray(scope?.mergedConversations)) {
     for (const c of scope.mergedConversations) {
       if (!c?.peerId || !c.conversationId) continue;
       if ((Number(c.totalTokens) || 0) <= 0 && (Number(c.callCount) || 0) <= 0) continue;
-      let set = mergedIdsByPeer.get(c.peerId);
-      if (!set) { set = new Set(); mergedIdsByPeer.set(c.peerId, set); }
-      set.add(c.conversationId);
+      let byConv = mergedStatsByPeer.get(c.peerId);
+      if (!byConv) { byConv = new Map(); mergedStatsByPeer.set(c.peerId, byConv); }
+      byConv.set(c.conversationId, { tok: Number(c.totalTokens) || 0, cost: Number(c.estimatedCostUsd) || 0 });
     }
   }
   const out = [];
@@ -583,13 +583,25 @@ export function buildRemotePeerSyncStatuses(peerState, nowMs = Date.now(), scope
           : "offline";
     let conversationCount = 0;
     let hasLifetimeBaseline = false;
+    let peerTokens = 0;
+    let peerCostUsd = 0;
     if (!scope) {
       for (const acc of p.accounts) {
-        if (Array.isArray(acc?.conversations)) conversationCount += acc.conversations.length;
+        if (Array.isArray(acc?.conversations)) {
+          conversationCount += acc.conversations.length;
+          for (const c of acc.conversations) {
+            peerTokens += Number(c?.totalTokens) || 0;
+            peerCostUsd += Number(c?.estimatedCostUsd) || 0;
+          }
+        }
         if (Number.isFinite(Number(acc?.lifetimeTotalTokens)) && Number(acc?.lifetimeTotalTokens) > 0) hasLifetimeBaseline = true;
       }
     } else {
-      const matchedIds = new Set(mergedIdsByPeer.get(peerId) || []);
+      const mergedMap = mergedStatsByPeer.get(peerId);
+      const matchedIds = new Set(mergedMap ? mergedMap.keys() : []);
+      if (mergedMap) {
+        for (const st of mergedMap.values()) { peerTokens += st.tok; peerCostUsd += st.cost; }
+      }
       for (const acc of p.accounts) {
         if (isClaudePeerAcc(acc)) continue;
         if (Number.isFinite(Number(acc?.lifetimeTotalTokens)) && Number(acc?.lifetimeTotalTokens) > 0) hasLifetimeBaseline = true;
@@ -606,12 +618,22 @@ export function buildRemotePeerSyncStatuses(peerState, nowMs = Date.now(), scope
           if (idx.steps.length === 0) continue;
           if (Number.isFinite(sMs) && idx.maxTs < sMs) continue;
           if (Number.isFinite(eMs) && idx.minTs >= eMs) continue;
-          const hit = idx.steps.some((st) => {
-            if (Number.isFinite(sMs) && st._ts < sMs) return false;
-            if (Number.isFinite(eMs) && st._ts >= eMs) return false;
-            return matchesModelQuery(st.modelName || conv.primaryModel || "", st.modelId || "", modelQuery);
-          });
-          if (hit) matchedIds.add(conv.conversationId);
+          let convTok = 0;
+          let convCost = 0;
+          let hit = false;
+          for (const st of idx.steps) {
+            if (Number.isFinite(sMs) && st._ts < sMs) continue;
+            if (Number.isFinite(eMs) && st._ts >= eMs) continue;
+            if (!matchesModelQuery(st.modelName || conv.primaryModel || "", st.modelId || "", modelQuery)) continue;
+            hit = true;
+            convTok += Number(st.totalTokens) || (Number(st.inputTokens) || 0) + (Number(st.cacheReadTokens) || 0) + (Number(st.outputTokens) || 0);
+            convCost += Number(st.estimatedCostUsd) || 0;
+          }
+          if (hit) {
+            matchedIds.add(conv.conversationId);
+            peerTokens += convTok;
+            peerCostUsd += convCost;
+          }
         }
       }
       conversationCount = matchedIds.size;
@@ -625,6 +647,8 @@ export function buildRemotePeerSyncStatuses(peerState, nowMs = Date.now(), scope
       status,
       conversationCount,
       hasLifetimeBaseline,
+      totalTokens: peerTokens,
+      estimatedCostUsd: Math.round(peerCostUsd * 10000) / 10000,
     });
   }
   return out.sort((a, b) => a.peerId.localeCompare(b.peerId));

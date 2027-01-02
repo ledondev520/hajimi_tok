@@ -216,6 +216,8 @@ export interface GlobalKpiTotals {
   totalTokens: number; // 累计总处理 Token
   localTotalTokens?: number; // 当前视图中本机产生的 Token（仅存在副机同步数据时返回）
   peerTotalTokens?: number; // 当前视图中远端副机同步上来的 Token（仅存在副机同步数据时返回）
+  localEstimatedCostUsd?: number; // 当前视图中本机产生的等效 API 成本（USD，仅存在副机同步数据时返回）
+  peerEstimatedCostUsd?: number; // 当前视图中远端副机同步上来的等效 API 成本（USD，仅存在副机同步数据时返回）
   cacheHitRate: number; // 全局 Prompt 缓存命中率（0 ~ 1）
   avgLatencyMs: number; // 平均单步推理耗时（毫秒）
   avgTtftMs: number; // 平均首包延迟 TTFT（毫秒）
@@ -338,6 +340,10 @@ export interface ClaudeAccountQuotaSnapshot {
   limitHit?: "session" | "week" | null; // 当前限流触顶类型
   limitResetsAt?: string; // 限流解除时刻 ISO-8601
   source?: "claude-usage" | "ccusage-fallback"; // 采样来源（官方 CLI / 本地兜底）
+  sessionWindowCostUsd?: number; // 当前活跃 5h 窗口（对齐官方重置）累计等效成本（USD）
+  sessionWindowTokens?: number; // 当前活跃 5h 窗口累计总 Token
+  weekWindowCostUsd?: number; // 当前活跃 7d 窗口（对齐官方重置）累计等效成本（USD）
+  weekWindowTokens?: number; // 当前活跃 7d 窗口累计总 Token
   updatedAt: string; // 采样时刻 ISO-8601
 }
 
@@ -347,6 +353,10 @@ export interface ClaudePoolQuotaStatus {
   weekRemainingPct: number | null; // 合并 7d 剩余百分比（各有效账号均值）
   sessionUsedPct: number | null; // 合并 5h 已用百分比
   weekUsedPct: number | null; // 合并 7d 已用百分比
+  sessionWindowCostUsd?: number; // 当前活跃 5h 窗口累计等效成本（USD，供反算 5h 预计满额）
+  sessionWindowTokens?: number; // 当前活跃 5h 窗口累计总 Token
+  weekWindowCostUsd?: number; // 当前活跃 7d 窗口累计等效成本（USD，供反算 7d 预计满额）
+  weekWindowTokens?: number; // 当前活跃 7d 窗口累计总 Token
   anyLimitHit: boolean; // 任一账号处于触顶暂停态
   allLimitHit: boolean; // 全部账号均已触顶暂停
   earliestSessionResetAt?: string; // 最早 5h 重置时刻 ISO-8601
@@ -436,6 +446,15 @@ export interface PeerSyncStatus {
   status: "online" | "stale" | "offline"; // <=30m 在线 / <=6h 滞后 / >6h 离线
   conversationCount: number; // 当前同步在窗会话数
   hasLifetimeBaseline: boolean; // 是否已上报超出明细窗的全历史累计基线
+  totalTokens?: number; // 当前视图下该副机在窗总 Token
+  estimatedCostUsd?: number; // 当前视图下该副机在窗等效成本（USD）
+}
+
+/** 当前视图下本机（宿主主机）的独立汇总摘要（存在副机设备栏时透出，供本机/副机拆分切换） */
+export interface HostDeviceSummary {
+  conversationCount: number; // 当前视图下本机在窗会话数
+  totalTokens: number; // 当前视图下本机在窗总 Token
+  estimatedCostUsd: number; // 当前视图下本机在窗等效成本（USD）
 }
 
 /** /api/summary 返回的完整看板载荷 */
@@ -444,6 +463,7 @@ export interface DashboardSummaryPayload {
   totals: GlobalKpiTotals; // 顶部核心指标
   prevCycleComparison?: CycleComparisonSummary; // 当前 7d 周期相对上一 7d 周期的环比指标
   peerStatuses?: PeerSyncStatus[]; // 远端副机实时同步健康状态清单
+  hostDevice?: HostDeviceSummary; // 存在副机设备栏时透出的本机在窗消耗摘要
   lifetimeTotalTokens?: number; // 全机全账号全历史累计总 Token（含本机、副机与本机停用历史，专供全局成就头像解锁）
   lifetimeBreakdown?: LifetimeTokenBreakdown; // 全机成就累计按本机/同步/停用历史拆解
   quotaWindow?: QuotaCycleInfo; // 当前选中配额池的 5h/7d 周期窗口与预计重置信息

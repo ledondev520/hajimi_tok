@@ -274,7 +274,7 @@ export function createTelemetryService(
 
       let subagentCount = 0, callCount = 0, inputTokens = 0, cacheReadTokens = 0, outputTokens = 0;
       let thinkingTokens = 0, responseTokens = 0, latencySum = 0, estimatedCostUsd = 0, cacheSavedUsd = 0;
-      let todayTotalTokens = 0, todayEstimatedCostUsd = 0, peerTotalTokens = 0;
+      let todayTotalTokens = 0, todayEstimatedCostUsd = 0, peerTotalTokens = 0, peerEstimatedCostUsd = 0;
       let timedCalls = 0, ttftSum = 0, timedOut = 0, timedLatMs = 0, streamOut = 0, streamMs = 0;
 
       for (const conv of filtered) {
@@ -285,7 +285,7 @@ export function createTelemetryService(
         outputTokens += conv.outputTokens;
         thinkingTokens += conv.thinkingTokens;
         responseTokens += conv.responseTokens;
-        if (conv.peerId) peerTotalTokens += conv.totalTokens;
+        if (conv.peerId) { peerTotalTokens += conv.totalTokens; peerEstimatedCostUsd += conv.estimatedCostUsd; }
         latencySum += conv.totalLatencyMs;
         estimatedCostUsd += conv.estimatedCostUsd;
         cacheSavedUsd += conv.cacheSavedUsd;
@@ -438,7 +438,7 @@ export function createTelemetryService(
       const totals: GlobalKpiTotals = {
         conversationCount: filtered.length, subagentCount, callCount,
         inputTokens, cacheReadTokens, outputTokens, thinkingTokens, responseTokens, totalTokens,
-        ...(hasAnyPeer ? { localTotalTokens: Math.max(0, totalTokens - peerTotalTokens), peerTotalTokens } : {}),
+        ...(hasAnyPeer ? { localTotalTokens: Math.max(0, totalTokens - peerTotalTokens), peerTotalTokens, localEstimatedCostUsd: Math.max(0, estimatedCostUsd - peerEstimatedCostUsd), peerEstimatedCostUsd } : {}),
         cacheHitRate: promptTotal > 0 ? cacheReadTokens / promptTotal : 0,
         avgLatencyMs:
           timedCalls > 0

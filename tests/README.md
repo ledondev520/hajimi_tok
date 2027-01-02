@@ -35,3 +35,4 @@
 - `nativeMultiAccount.test.ts`｜原生 Antigravity 单目录多账号自动分账集成测试（单号零变化、CLI 日志增量与 >120 份二分回填、`app_storage.json` 仲裁、跨会话与中途换号按步切片合并及耗尽事件隔离、`legacyStateOwnerEmail` 锁定与 `live-quota.json` 归档镜像、5s 热重绑、Hook 探针、`native:<hash>` 官方配额刷新、`peer-push` 脱敏拆源与 T3+原生混合归并）
 - `midCycleRefill.test.ts`｜同到期中途重置（`keepCycleEnd`）与周期准确性回归测试（周期终点继承、零值历史周过滤与自动校准跳升拒覆盖、防 `filterContradictedSharedResets` 误删与已证实 7d 锚点对屏蔽历史共识、`+15pp` 自动补满检测与墓碑尊重、补满后自然到期防误标提前重置及旧误标自愈、新校准隔离、重置日历继承单条即将到期标记、Supabase `p_keep_cycle_end` 上报/解析、多源单活跃账号 `all` 视图窗口对齐与历史周合并及远端 `peerMerge` 窗口裁剪 / `overlayLiveCalibrations` 防倒跳覆盖）
 - `stitchUxUpgrades.test.tsx`｜周校准防互踩、极简单行配额底栏、60s 顶栏倒计时、远程只读重置日历隐藏删除按钮、远程筛选重算与跨账号校准隔离、云端家庭车瞬断保预算与 502 返回及多活跃日图表防重叠回归测试
+- `quotaAndDeviceBar.test.tsx`｜独立 Claude 5h+7d 窗口消耗聚合与预计满额反算/底栏渲染、Gemini/全部视图默认隐藏已用完 Pi 池与展开切换、多机设备栏拆分「全部 + 本机 + 副机」及云端 `?peer=local` 无损裁剪回归测试

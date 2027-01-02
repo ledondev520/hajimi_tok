@@ -1,6 +1,6 @@
 /**
- * Input: 周配额校准/官方剩余百分比、反算周满额与当前 7d 窗口起止时间。
- * Output: 导出 QuotaBurnForecast 类型、computeQuotaBurnForecast 燃尽速率预测函数、formatRunwayShort 时长格式化与 formatDeltaText 环比文本格式化。
+ * Input: 周配额校准/官方剩余百分比、独立 Claude 5h/7d 窗口消耗、反算周满额与当前 7d 窗口起止时间。
+ * Output: 导出 QuotaBurnForecast / ClaudeWindowQuotaProjection 类型、computeQuotaBurnForecast 燃尽速率预测函数、computeClaudeWindowProjection 独立 Claude 窗口满额反算函数、formatRunwayShort 时长格式化与 formatDeltaText 环比文本格式化。
  * Pos: 前端配额燃尽预测与周期环比纯计算层（src/lib/quotaForecast.ts），零 DOM 依赖，便于单测与 KpiCards 复用。
  * 我被更新时，必须同步更新本头注释 + 所属目录 README/INDEX。
  */
@@ -98,4 +98,54 @@ export function formatDeltaText(value: number | null | undefined, suffix: "%" | 
   const numStr = suffix === "%" && abs >= 10 ? String(Math.round(abs)) : abs.toFixed(1).replace(/\.0$/, "");
   const cap = Math.abs(value) > 999 ? "+" : "";
   return `${clamped > 0 ? "+" : "-"}${numStr}${cap}${suffix}`;
+}
+
+/** 独立 Claude 5h / 7d 单窗口满额反算结果 */
+export interface ClaudeWindowQuotaProjection {
+  usedPct: number; // 已用百分比（0 < usedPct <= 100）
+  remainingPct: number; // 剩余百分比（0 <= remainingPct < 100）
+  windowCostUsd: number; // 当前窗口累计等效成本（USD）
+  windowTokens: number; // 当前窗口累计总 Token
+  fullCostUsd: number; // 反算 100% 窗口满额等效成本（USD）
+  fullTokens: number; // 反算 100% 窗口满额总 Token
+  remainingCostUsd: number; // 预计当前窗口剩余等效成本（USD）
+  remainingTokens: number; // 预计当前窗口剩余总 Token
+  lowSample: boolean; // 已用比例 < 5% 时提示受整数百分比取整影响估值波动较大
+}
+
+/** 基于独立 Claude 官方 5h/7d 剩余百分比与对应窗口累计消耗反算 100% 窗口预计满额 */
+export function computeClaudeWindowProjection(
+  remainingPct: number | null | undefined,
+  windowCostUsd: number | null | undefined,
+  windowTokens: number | null | undefined = 0
+): ClaudeWindowQuotaProjection | null {
+  if (remainingPct === null || remainingPct === undefined || !Number.isFinite(remainingPct)) return null;
+  if (remainingPct < 0 || remainingPct >= 100) return null;
+  const cost =
+    typeof windowCostUsd === "number" && Number.isFinite(windowCostUsd) && windowCostUsd > 0
+      ? windowCostUsd
+      : 0;
+  const tokens =
+    typeof windowTokens === "number" && Number.isFinite(windowTokens) && windowTokens > 0
+      ? windowTokens
+      : 0;
+  if (cost <= 0 && tokens <= 0) return null;
+
+  const usedPct = Math.round((100 - remainingPct) * 10) / 10;
+  const usedRatio = usedPct / 100;
+  if (usedRatio <= 0) return null;
+
+  const fullCostUsd = cost > 0 ? cost / usedRatio : 0;
+  const fullTokens = tokens > 0 ? tokens / usedRatio : 0;
+  return {
+    usedPct,
+    remainingPct: Math.round(remainingPct * 10) / 10,
+    windowCostUsd: cost,
+    windowTokens: tokens,
+    fullCostUsd,
+    fullTokens,
+    remainingCostUsd: Math.max(0, fullCostUsd - cost),
+    remainingTokens: Math.max(0, fullTokens - tokens),
+    lowSample: usedPct < 5,
+  };
 }

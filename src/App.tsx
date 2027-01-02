@@ -172,7 +172,12 @@ export function App() {
   const applyViewData = useCallback(
     (data: DashboardSummaryPayload, syncSource = false) => {
       const resolvedSource = data.activeSource ?? selectedSource;
-      const peerMissing = Boolean(selectedPeer && (!data.peerStatuses || !data.peerStatuses.some((p) => p.peerId === selectedPeer)));
+      const peerMissing = Boolean(
+        selectedPeer &&
+          (!data.peerStatuses ||
+            data.peerStatuses.length === 0 ||
+            (selectedPeer !== "local" && !data.peerStatuses.some((p) => p.peerId === selectedPeer)))
+      );
       startTransition(() => {
         setSummary(data);
         setAppliedSource(resolvedSource);
@@ -637,6 +642,7 @@ export function App() {
                   activeModel={selectedModel}
                   onSelectSource={handleSelectSource}
                   peerStatuses={summary.peerStatuses}
+                  hostDevice={summary.hostDevice}
                   activePeer={selectedPeer}
                   onSelectPeer={handleSelectPeer}
                   localTotalTokens={summary.totals.localTotalTokens}

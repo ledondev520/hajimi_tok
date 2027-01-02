@@ -2,12 +2,13 @@
 
 - `BrandLogo.tsx`｜MiTok 2D 像素少女明暗双态与全机累计用量 18 档里程碑徽标（日夜装扮自动切换）及 1/2/3 连击极简隐藏彩蛋组件（移动端单行胶囊 30 句短祝福、2 秒自动关闭）
 - `ResetCountdownBadge.tsx`｜顶栏自带 60s 可见态节拍器的重置倒计时胶囊 `ResetCountdownBadge`（防止 304 静默轮询冻结）
-- `SourceSwitcherBar.tsx`｜单行横滑极简多账号切换条（统一承载 `全部`、Antigravity、`Pi Ultra` 与各独立 Claude 账号胶囊，支持开闭眼邮箱隐私打码、就地自定义账号别名持久化、Google / Claude 品牌图标 7d 周剩余配额徽标、第三方 Ultra 池上限徽标与独立 Claude 5h/7d 双窗余量直览，独立 Claude 账号严格不汇入“全部”总账，且顶栏激活模型池筛选时自动隐藏零流量非选中账号）与多机设备切换条（`全部` 与远端副机紧凑徽标）
+- `SourceSwitcherBar.tsx`｜单行横滑极简多账号切换条（统一承载 `全部`、Antigravity、`Pi Ultra` 与各独立 Claude 账号胶囊，默认隐藏已用完的 Pi 池并支持一键按需展开，支持开闭眼邮箱隐私打码、就地自定义账号别名持久化、Google / Claude 品牌图标 7d 周剩余配额徽标、第三方 Ultra 池上限徽标与独立 Claude 5h/7d 双窗余量及预计满额提示，独立 Claude 账号严格不汇入“全部”总账，且顶栏激活模型池筛选时自动隐藏零流量非选中账号）与多机设备切换行接入
+- `DeviceSwitcherRow.tsx`｜多机设备横滑切换条（拆分展示 `全部` + `本机` + 各活跃副机如公司机/Windows 及其在窗等效成本与同步健康状态，支持一键切入单机独立视图与二次点击返回汇总）
 - `FamilyPoolCard.tsx`｜家庭拼车状态钩子（含 ETag/304 协商、未启用零轮询、本机 10s / 远程 30s 轮询、远程镜像首探延迟 600ms 避让首屏 `/api/summary` 与 OAuth/SSO `#access_token=` 回调接管）、顶栏入口按钮与纯 7d 总池百分比平分卡片（收起态摘要显示总池剩余 `%` 与重置倒计时并持久化折叠偏好、每人已用总池 `%`、邀请码一键复制、缓存效率、心跳、车主快捷停手及乘客本机单行视图）
 - `FamilyConfigDialog.tsx`｜极简家庭拼车设置弹窗（统一承载云端同步面板与传统 2~6 人均分 7d 总池百分比及远程口令解锁）
 - `FamilyCloudPanel.tsx`｜家庭拼车云端同步子组件（通用 Supabase/BaaS 服务配置、OAuth/SSO/邮箱登录、8 位邀请码建组/入组、切组状态重置、换码二次确认、花名/校准回车直提、家庭车多选账号合并上报与同步本地自定义别名/邮箱打码、组内席位管理及自愿上榜开关）
 - `KpiCards.tsx`｜一体化建筑级四列核心指标条（含 7d 周期环比徽标、真实内联 Sparkline、3px 占比条、本机/远端同步极简图标拆解、前三格点击跳转至对应图表、按源/池代次隔离的周剩余 `%` 手动刷新与成功回执、悬浮燃尽速率预测及第三方 Ultra 池 $200/429 上限底栏）
-- `KpiWeeklyQuotaBar.tsx`｜KpiCards 配套子组件，承载极简周期环比徽标 `WowDeltaPill`、单池 7d 周剩余校准/另端美元补录/官方刷新/满额反算极简单行底栏（燃尽速率预测收敛在满额悬浮提示内）、第三方 Ultra 池固定周期底栏 `KpiThirdPartyQuotaBar` 及独立 Claude 订阅池 5h+7d 双窗口底栏 `KpiClaudeQuotaBar`
+- `KpiWeeklyQuotaBar.tsx`｜KpiCards 配套子组件，承载极简周期环比徽标 `WowDeltaPill`、单池 7d 周剩余校准/另端美元补录/官方刷新/满额反算极简单行底栏（燃尽速率预测收敛在满额悬浮提示内）、第三方 Ultra 池固定周期底栏 `KpiThirdPartyQuotaBar` 及独立 Claude 订阅池 5h+7d 双窗口余量与预计满额反算底栏 `KpiClaudeQuotaBar`
 - `SvgChartPrimitives.tsx`｜SVG 折线图共享底座（容器宽度监听、路径构造、网格坐标轴、渐变定义、准星与防溢出浮窗）
 - `DailyUsageCard.tsx`｜按日分模型堆叠圆角柱状图（含 Token / 费用 28×28 极简 `$` 图标一键切换与点击反筛主会话）与今日单次消耗折线（四卡统一响应式头部：移动端双行 grid / 桌面端单行 flex）
 - `CacheHitRateCard.tsx`｜缓存命中率（今日 / 按日 / TTL 衰减切换，按日仅含今日单活跃日时默认切至今日，含无冲突模型配色与扁平图例；移动端 TTL 标签简写为 TTL）
